@@ -42,6 +42,7 @@
   <div class="choices">
     <section class="card">
       <h2>{t("startup.continue.title")}</h2>
+      <p class="muted">{t("startup.continue.description")}</p>
       <button
         type="button"
         class="primary"

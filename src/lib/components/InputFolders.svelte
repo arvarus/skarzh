@@ -99,7 +99,6 @@
 
   .count {
     font-size: 0.85em;
-    min-height: 1.4em;
   }
 
   li button {

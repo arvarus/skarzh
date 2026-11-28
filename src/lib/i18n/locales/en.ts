@@ -23,6 +23,8 @@ export const en = {
   "startup.intro":
     "A previous session was found. Pick it up where you left it, or start over with a new one.",
   "startup.continue.title": "Continue the previous session",
+  "startup.continue.description":
+    "Keep the settings above and pick up where you left off.",
   "startup.continue.button": "Continue session",
   "startup.continue.pending": "Opening…",
   "startup.continue.failed": "The previous session could not be opened.",
