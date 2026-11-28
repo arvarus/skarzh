@@ -36,7 +36,9 @@
 //! or sub folder that could not be read this time. A file that cannot be processed gets an
 //! `error` recorded and never aborts the run.
 
+pub mod decode;
 pub mod error;
+pub mod exif;
 pub mod scan;
 
 #[cfg(test)]
