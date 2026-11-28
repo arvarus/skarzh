@@ -1,0 +1,243 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const invokeMock = vi.hoisted(() => vi.fn());
+const listenMock = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+  convertFileSrc: (path: string) => path,
+}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
+
+import { backendError, routeEvents, routeInvoke } from "../test/backend";
+import type { ImageRecord, ScanSummary } from "./library";
+import { LibraryView } from "./library-view.svelte";
+
+function record(id: number): ImageRecord {
+  return {
+    id,
+    path: `C:\\photos\\img-${id}.jpg`,
+    size: 1,
+    width: 4,
+    height: 3,
+    format: "jpeg",
+    dateTaken: null,
+    cameraMake: null,
+    cameraModel: null,
+    orientation: 1,
+    thumbnail: `${id}.jpg`,
+    thumbnailPath: `C:\\thumbs\\${id}.jpg`,
+    dhash: null,
+    error: null,
+    scannedAt: "2024-07-15T10:00:00Z",
+  };
+}
+
+const summary: ScanSummary = {
+  found: 10,
+  new: 10,
+  updated: 0,
+  unchanged: 0,
+  removed: 0,
+  failed: 0,
+  cancelled: false,
+  thumbnailsWritten: 10,
+  warnings: [],
+};
+
+let bus: ReturnType<typeof routeEvents>;
+let total = 0;
+const commands = () => invokeMock.mock.calls.map(([c]) => c as string);
+const count = (command: string) =>
+  commands().filter((c) => c === command).length;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  total = 0;
+  bus = routeEvents(listenMock);
+  routeInvoke(invokeMock, {
+    scan_status: () => ({ state: "idle" }),
+    scan_start: () => undefined,
+    library_stats: () => ({ total, failed: 0, hashed: total }),
+    library_list: (args) => {
+      const { offset, limit } = args as { offset: number; limit: number };
+      return Array.from(
+        { length: Math.max(0, Math.min(limit, total - offset)) },
+        (_, i) => record(offset + i),
+      );
+    },
+  });
+});
+afterEach(() => vi.useRealTimers());
+
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+describe("opening", () => {
+  it("reads the stats, starts the scan and fills the grid", async () => {
+    total = 40;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+
+    await view.open();
+
+    expect(count("library_stats")).toBe(1);
+    expect(count("scan_start")).toBe(1);
+    expect(view.total).toBe(40);
+    expect(view.pages.total).toBe(40);
+
+    view.pages.setWindow(0, 10);
+    await settle();
+    expect(view.pages.get(5)?.id).toBe(5);
+    view.destroy();
+  });
+
+  it("shows the index of a previous run while the scan checks the folders", async () => {
+    total = 5000;
+    routeInvoke(invokeMock, {
+      scan_status: () => ({
+        state: "running",
+        progress: { phase: "scanning", done: 0, total: null },
+        cancelling: false,
+      }),
+      library_stats: () => ({ total, failed: 0, hashed: total }),
+    });
+    const view = new LibraryView();
+    await view.open();
+    expect(view.total).toBe(5000);
+    expect(count("scan_start")).toBe(0);
+    view.destroy();
+  });
+
+  it("shows the failure to read the stats", async () => {
+    routeInvoke(invokeMock, {
+      scan_status: () => ({ state: "idle" }),
+      scan_start: () => undefined,
+      library_stats: () => {
+        throw backendError("index_database");
+      },
+    });
+    const view = new LibraryView();
+    await view.open();
+    expect(view.statsError?.code).toBe("index_database");
+    expect(view.total).toBe(0);
+    view.destroy();
+  });
+});
+
+describe("while the scan runs", () => {
+  it("refreshes the stats at a modest rate, and grows the grid", async () => {
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.pages.setWindow(0, 10);
+    await settle();
+    expect(view.pages.get(0)).toBeUndefined();
+    const statsCalls = count("library_stats");
+
+    // 10 progress events per second for 3 seconds, the index grows meanwhile.
+    for (let i = 1; i <= 30; i++) {
+      total = i * 10;
+      bus.emit("scan://progress", {
+        phase: "indexing",
+        done: i * 10,
+        total: 300,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+    }
+
+    const refreshes = count("library_stats") - statsCalls;
+    expect(refreshes).toBeGreaterThanOrEqual(3);
+    expect(refreshes).toBeLessThanOrEqual(5);
+    expect(view.total).toBeGreaterThan(200);
+    // The visible cells got their records as the index grew.
+    expect(view.pages.get(0)?.id).toBe(0);
+    view.destroy();
+  });
+
+  it("does not drop the records the grid shows when the library grows", async () => {
+    total = 100;
+    const view = new LibraryView({ pages: { pageSize: 50 } });
+    await view.open();
+    view.pages.setWindow(0, 20);
+    await settle();
+    const shown = view.pages.get(3);
+    expect(shown).toBeDefined();
+
+    total = 150;
+    bus.emit("scan://progress", { phase: "indexing", done: 150, total: 300 });
+    await vi.advanceTimersByTimeAsync(1100);
+    bus.emit("scan://progress", { phase: "indexing", done: 150, total: 300 });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(view.total).toBe(150);
+    expect(view.pages.get(3)).toBe(shown);
+    view.destroy();
+  });
+
+  it("refreshes for good when the scan ends, even with the same count", async () => {
+    total = 10;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.pages.setWindow(0, 10);
+    await settle();
+    const listCalls = count("library_list");
+
+    bus.emit("scan://finished", summary);
+    await settle();
+
+    expect(count("library_list")).toBeGreaterThan(listCalls);
+    view.destroy();
+  });
+
+  it("reads the stats once when the scan ends, not through the throttle", async () => {
+    const view = new LibraryView();
+    await view.open();
+    const statsCalls = count("library_stats");
+    bus.emit("scan://finished", summary);
+    await settle();
+    expect(count("library_stats")).toBe(statsCalls + 1);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(count("library_stats")).toBe(statsCalls + 1);
+    view.destroy();
+  });
+
+  it("stops reading after destroy", async () => {
+    const view = new LibraryView();
+    await view.open();
+    bus.emit("scan://progress", { phase: "scanning", done: 1, total: null });
+    view.destroy();
+    const statsCalls = count("library_stats");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(count("library_stats")).toBe(statsCalls);
+  });
+});
+
+describe("sort", () => {
+  it("drops the pages, goes back to the top and loads the new order", async () => {
+    total = 60;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.pages.setWindow(0, 10);
+    await settle();
+    const generation = view.generation;
+
+    view.setSort("dateTaken");
+
+    expect(view.sort).toBe("dateTaken");
+    expect(view.generation).toBe(generation + 1);
+    expect(view.pages.get(0)).toBeUndefined();
+    await settle();
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "library_list",
+      expect.objectContaining({ sort: "dateTaken" }),
+    );
+    view.destroy();
+  });
+
+  it("ignores the sort that is already active", async () => {
+    const view = new LibraryView();
+    await view.open();
+    const generation = view.generation;
+    view.setSort("path");
+    expect(view.generation).toBe(generation);
+    view.destroy();
+  });
+});
