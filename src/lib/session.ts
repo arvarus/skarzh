@@ -75,8 +75,11 @@ export function toAppError(error: unknown): AppError {
   return { code: UNKNOWN_ERROR_CODE, message };
 }
 
-/** Calls a backend command; a failure is always thrown as an {@link AppFailure}. */
-async function call<T>(
+/**
+ * Calls a backend command; a failure is always thrown as an {@link AppFailure}. Shared by the
+ * typed wrappers (`session.ts`, `library.ts`): components never call `invoke` themselves.
+ */
+export async function invokeCommand<T>(
   command: string,
   args?: Record<string, unknown>,
 ): Promise<T> {
@@ -89,37 +92,37 @@ async function call<T>(
 
 /** Tells whether there is no session, a usable one, or an unreadable one. */
 export function getSessionStatus(): Promise<SessionStatus> {
-  return call<SessionStatus>("session_status");
+  return invokeCommand<SessionStatus>("session_status");
 }
 
 /** Creates the session. Fails with `session_already_exists` when one exists. */
 export function createSession(config: SessionConfig): Promise<Session> {
-  return call<Session>("session_create", { config });
+  return invokeCommand<Session>("session_create", { config });
 }
 
 /** Returns the saved session (read only). */
 export function getSession(): Promise<Session> {
-  return call<Session>("session_get");
+  return invokeCommand<Session>("session_get");
 }
 
 /** Returns the saved session to continue it. */
 export function resumeSession(): Promise<Session> {
-  return call<Session>("session_resume");
+  return invokeCommand<Session>("session_resume");
 }
 
 /** Deletes all the application data of the session (never the photos). */
 export function resetSession(): Promise<void> {
-  return call<void>("session_reset");
+  return invokeCommand<void>("session_reset");
 }
 
 /** Validates a path template; resolves with it normalised to `/` separators. */
 export function validatePathTemplate(template: string): Promise<string> {
-  return call<string>("validate_path_template", { template });
+  return invokeCommand<string>("validate_path_template", { template });
 }
 
 /** Validates a path template; resolves with it rendered with a fixed sample. */
 export function previewPathTemplate(template: string): Promise<string> {
-  return call<string>("preview_path_template", { template });
+  return invokeCommand<string>("preview_path_template", { template });
 }
 
 /**

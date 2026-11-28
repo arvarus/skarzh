@@ -2,7 +2,7 @@ import { t, type SimpleKey } from "$lib/i18n";
 import type { AppError } from "./session";
 
 /**
- * Every error code the backend can return (see "Error codes" in the README). Adding a code to the
+ * Every error code the backend can return (see "Error codes" and "Library error codes" in the README). Adding a code to the
  * backend means adding it here, with a message in the catalogue: the type below enforces it, and
  * a test checks the list against the README.
  */
@@ -25,6 +25,12 @@ export type KnownErrorCode =
   | "session_schema_too_new"
   | "reset_unsafe"
   | "io"
+  | "scan_already_running"
+  | "scan_cancel_timeout"
+  | "index_database"
+  | "index_schema_too_new"
+  | "invalid_argument"
+  | "internal_error"
   | "template_empty"
   | "template_unknown_token"
   | "template_unbalanced_braces"
@@ -62,6 +68,12 @@ export const ERROR_MESSAGE_KEYS: Record<KnownErrorCode, SimpleKey> = {
   session_schema_too_new: "error.session_schema_too_new",
   reset_unsafe: "error.reset_unsafe",
   io: "error.io",
+  scan_already_running: "error.scan_already_running",
+  scan_cancel_timeout: "error.scan_cancel_timeout",
+  index_database: "error.index_database",
+  index_schema_too_new: "error.index_schema_too_new",
+  invalid_argument: "error.invalid_argument",
+  internal_error: "error.internal_error",
   template_empty: "error.template_empty",
   template_unknown_token: "error.template_unknown_token",
   template_unbalanced_braces: "error.template_unbalanced_braces",

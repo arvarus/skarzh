@@ -158,6 +158,20 @@ Incremental rules (`library::pipeline::run`): a row whose path, size and modific
 
 The input folders are only ever read. The index must be closed (`IndexStore::close` or dropped) and the run finished before `session_reset` deletes the session directory.
 
+### Library error codes
+
+| Code                   | Meaning                                                                                          |
+| ---------------------- | ------------------------------------------------------------------------------------------------ |
+| `scan_already_running` | `scan_start` while a scan runs                                                                   |
+| `scan_cancel_timeout`  | `session_reset` could not stop the running scan within 10 seconds: nothing was deleted           |
+| `index_database`       | the index database could not be read or written                                                  |
+| `index_schema_too_new` | the index was written by a newer version                                                         |
+| `invalid_argument`     | a parameter is out of range (`maxDistance`)                                                      |
+| `internal_error`       | something that should not happen (a panicking job in a debug build, a thread that did not start) |
+| `io`                   | i/o error on the application data (also in the table above)                                      |
+
+`no_session` (and the other session reading errors) is also returned by `scan_start`, and by a `scan_start` that races with a reset.
+
 ## User interface
 
 Every launch starts from `session_status` (a full reload of the window does too), then shows one of these screens:

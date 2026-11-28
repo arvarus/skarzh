@@ -1,0 +1,208 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  AppFailure,
+  invokeCommand,
+  toAppError,
+  type AppError,
+} from "./session";
+
+/** Step of a scan: walking the folders, then decoding, thumbnails, hashes and index updates. */
+export type ScanPhase = "scanning" | "indexing";
+
+/**
+ * Progress of a scan (`scan://progress`, and `progress` of a running {@link ScanStatus}).
+ * `total` is `null` while it is not known yet (the `scanning` phase).
+ */
+export interface ScanProgress {
+  phase: ScanPhase;
+  done: number;
+  total: number | null;
+}
+
+/** Something the scan could not read; the folder or file it is about is in `path`. */
+export type ScanWarning =
+  | { code: "input_missing"; path: string }
+  | { code: "input_not_a_directory"; path: string }
+  | { code: "unreadable"; path: string; reason: string }
+  | { code: "non_unicode_path"; path: string };
+
+/** What a scan did (`scan://finished`; `cancelled` is set when it was stopped). */
+export interface ScanSummary {
+  /** Supported image files found in the input folders. */
+  found: number;
+  /** Files that were not in the index and were processed. */
+  new: number;
+  /** Files whose row was recomputed. */
+  updated: number;
+  /** Files whose row was reused as is. */
+  unchanged: number;
+  /** Rows deleted because their file is gone. */
+  removed: number;
+  /** Files processed in this run that ended with an error recorded. */
+  failed: number;
+  cancelled: boolean;
+  thumbnailsWritten: number;
+  warnings: ScanWarning[];
+}
+
+/** State of the scan job (`scan_status`). */
+export type ScanStatus =
+  | { state: "idle" }
+  | {
+      state: "running";
+      /** Latest report (not throttled); `null` before the first one. */
+      progress: ScanProgress | null;
+      /** A cancel was requested and the job has not stopped yet. */
+      cancelling: boolean;
+    }
+  | { state: "finished"; summary: ScanSummary }
+  | { state: "failed"; error: AppError }
+  | { state: "cancelled"; summary: ScanSummary };
+
+/** Row counts of the index (`library_stats`). */
+export interface LibraryStats {
+  total: number;
+  /** Images that could not be processed (`error` is set). */
+  failed: number;
+  /** Images with a perceptual hash. */
+  hashed: number;
+}
+
+/** An indexed image (`library_list`, `library_get`). */
+export interface ImageRecord {
+  id: number;
+  /** Absolute path of the photo. */
+  path: string;
+  /** Size in bytes. */
+  size: number;
+  /** Pixel size after the EXIF orientation is applied. */
+  width: number | null;
+  height: number | null;
+  /** `jpeg`, `png`, `webp` or `tiff`. */
+  format: string | null;
+  /** `YYYY-MM-DDTHH:MM:SS`, followed by the UTC offset when the file has one. */
+  dateTaken: string | null;
+  cameraMake: string | null;
+  cameraModel: string | null;
+  /** EXIF orientation, 1 to 8. */
+  orientation: number | null;
+  /** File name of the thumbnail in the session thumbnails folder. */
+  thumbnail: string | null;
+  /** Absolute path of the thumbnail file, for {@link thumbnailUrl}; `null` without thumbnail. */
+  thumbnailPath: string | null;
+  /** Perceptual hash, 16 hexadecimal digits. */
+  dhash: string | null;
+  /** `<code>: <message>` when the image could not be processed. */
+  error: string | null;
+  /** RFC 3339 UTC. */
+  scannedAt: string;
+}
+
+/** Order of {@link listImages}: by path, or by date taken (oldest first, undated last). */
+export type ImageSort = "path" | "dateTaken";
+
+/** Largest page the backend returns; a bigger `limit` is lowered to it. */
+export const MAX_PAGE_SIZE = 1000;
+
+/** Default Hamming distance under which two images are duplicates. */
+export const DEFAULT_MAX_DISTANCE = 5;
+
+/** Names of the events a scan emits. */
+export const SCAN_EVENTS = {
+  progress: "scan://progress",
+  finished: "scan://finished",
+  failed: "scan://failed",
+} as const;
+
+/**
+ * Starts the scan of the current session and resolves at once: follow it with the `onScan*`
+ * helpers or {@link getScanStatus}. Fails with `no_session` or `scan_already_running`.
+ */
+export function startScan(): Promise<void> {
+  return invokeCommand<void>("scan_start");
+}
+
+/** Asks the running scan to stop; it ends with `scan://finished` (`cancelled: true`). */
+export function cancelScan(): Promise<void> {
+  return invokeCommand<void>("scan_cancel");
+}
+
+/** The state of the scan job, with the latest progress while it runs. */
+export function getScanStatus(): Promise<ScanStatus> {
+  return invokeCommand<ScanStatus>("scan_status");
+}
+
+/** Number of images in the index (all zero before the first scan). */
+export function getLibraryStats(): Promise<LibraryStats> {
+  return invokeCommand<LibraryStats>("library_stats");
+}
+
+/**
+ * A page of images: `limit` of them (at most {@link MAX_PAGE_SIZE}) after the first `offset`.
+ * Empty before the first scan. Defaults: sorted by path, from the start, one full page.
+ */
+export function listImages(
+  options: { sort?: ImageSort; offset?: number; limit?: number } = {},
+): Promise<ImageRecord[]> {
+  const { sort, offset, limit } = options;
+  return invokeCommand<ImageRecord[]>("library_list", { sort, offset, limit });
+}
+
+/** One image by id, or `null` when there is none. */
+export function getImage(id: number): Promise<ImageRecord | null> {
+  return invokeCommand<ImageRecord | null>("library_get", { id });
+}
+
+/**
+ * Groups of duplicate images, as lists of ids (largest group first). Two images are duplicates
+ * when their hashes differ by at most `maxDistance` bits (0 to 64, default
+ * {@link DEFAULT_MAX_DISTANCE}); a value out of range fails with `invalid_argument`.
+ */
+export function getDuplicateGroups(maxDistance?: number): Promise<number[][]> {
+  return invokeCommand<number[][]>("duplicate_groups", { maxDistance });
+}
+
+/**
+ * The URL to give to an `<img>` for the thumbnail of an image (served by the asset protocol,
+ * which only reaches the session thumbnails folder), or `null` when it has none.
+ */
+export function thumbnailUrl(
+  image: Pick<ImageRecord, "thumbnailPath">,
+): string | null {
+  return image.thumbnailPath === null
+    ? null
+    : convertFileSrc(image.thumbnailPath);
+}
+
+async function subscribe<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  try {
+    return await listen<T>(event, (message) => handler(message.payload));
+  } catch (error) {
+    throw new AppFailure(toAppError(error));
+  }
+}
+
+/** Listens to the (throttled) progress of the scan. Resolves with the function that stops it. */
+export function onScanProgress(
+  handler: (progress: ScanProgress) => void,
+): Promise<UnlistenFn> {
+  return subscribe(SCAN_EVENTS.progress, handler);
+}
+
+/** Listens to the end of a scan, finished or cancelled (`summary.cancelled`). */
+export function onScanFinished(
+  handler: (summary: ScanSummary) => void,
+): Promise<UnlistenFn> {
+  return subscribe(SCAN_EVENTS.finished, handler);
+}
+
+/** Listens to a scan that failed as a whole (`code` and `message`, see the README). */
+export function onScanFailed(
+  handler: (error: AppError) => void,
+): Promise<UnlistenFn> {
+  return subscribe(SCAN_EVENTS.failed, handler);
+}

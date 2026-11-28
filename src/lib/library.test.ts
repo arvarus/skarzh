@@ -1,0 +1,239 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const invokeMock = vi.hoisted(() => vi.fn());
+const listenMock = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+  convertFileSrc: (path: string) =>
+    `http://asset.localhost/${encodeURIComponent(path)}`,
+}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
+
+import { backendError, routeInvoke } from "../test/backend";
+import {
+  cancelScan,
+  getDuplicateGroups,
+  getImage,
+  getLibraryStats,
+  getScanStatus,
+  listImages,
+  onScanFailed,
+  onScanFinished,
+  onScanProgress,
+  startScan,
+  thumbnailUrl,
+  type ImageRecord,
+  type ScanProgress,
+  type ScanStatus,
+  type ScanSummary,
+} from "./library";
+import { AppFailure } from "./session";
+
+const summary: ScanSummary = {
+  found: 3,
+  new: 3,
+  updated: 0,
+  unchanged: 0,
+  removed: 0,
+  failed: 0,
+  cancelled: false,
+  thumbnailsWritten: 3,
+  warnings: [],
+};
+
+const image: ImageRecord = {
+  id: 7,
+  path: "C:\\photos\\a.jpg",
+  size: 1234,
+  width: 800,
+  height: 600,
+  format: "jpeg",
+  dateTaken: "2024-07-14T10:30:05",
+  cameraMake: "Canon",
+  cameraModel: "Canon EOS R6",
+  orientation: 1,
+  thumbnail: "0123456789abcdef0123456789abcdef.jpg",
+  thumbnailPath:
+    "C:\\Users\\me\\AppData\\Local\\com.arvarus.skarzh\\session\\thumbnails\\0123456789abcdef0123456789abcdef.jpg",
+  dhash: "00000000000000ab",
+  error: null,
+  scannedAt: "2024-07-15T10:00:00Z",
+};
+
+beforeEach(() => {
+  invokeMock.mockReset();
+  listenMock.mockReset();
+});
+
+describe("command wrappers", () => {
+  it.each([
+    ["startScan", () => startScan(), "scan_start", undefined],
+    ["cancelScan", () => cancelScan(), "scan_cancel", undefined],
+    ["getScanStatus", () => getScanStatus(), "scan_status", undefined],
+    ["getLibraryStats", () => getLibraryStats(), "library_stats", undefined],
+    ["getImage", () => getImage(7), "library_get", { id: 7 }],
+    [
+      "getDuplicateGroups",
+      () => getDuplicateGroups(3),
+      "duplicate_groups",
+      { maxDistance: 3 },
+    ],
+  ])("%s calls %s", async (_name, call, command, args) => {
+    invokeMock.mockResolvedValue(null);
+    await call();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith(command, args);
+  });
+
+  it("returns what the backend returns", async () => {
+    const status: ScanStatus = {
+      state: "running",
+      progress: { phase: "indexing", done: 2, total: 10 },
+      cancelling: false,
+    };
+    routeInvoke(invokeMock, {
+      scan_status: () => status,
+      library_stats: () => ({ total: 10, failed: 1, hashed: 9 }),
+      library_get: (args) => (args?.id === 7 ? image : null),
+      duplicate_groups: () => [
+        [1, 2],
+        [3, 4, 5],
+      ],
+    });
+    expect(await getScanStatus()).toEqual(status);
+    expect(await getLibraryStats()).toEqual({
+      total: 10,
+      failed: 1,
+      hashed: 9,
+    });
+    expect(await getImage(7)).toEqual(image);
+    expect(await getImage(8)).toBeNull();
+    expect(await getDuplicateGroups()).toEqual([
+      [1, 2],
+      [3, 4, 5],
+    ]);
+  });
+
+  it("listImages sends the options it was given, and nothing else", async () => {
+    invokeMock.mockResolvedValue([image]);
+    expect(await listImages()).toEqual([image]);
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: undefined,
+      offset: undefined,
+      limit: undefined,
+    });
+    await listImages({ sort: "dateTaken", offset: 100, limit: 50 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: "dateTaken",
+      offset: 100,
+      limit: 50,
+    });
+  });
+
+  it("never sends a path to the backend", async () => {
+    invokeMock.mockResolvedValue(null);
+    await startScan();
+    await listImages({ sort: "path", offset: 0, limit: 10 });
+    for (const [, args] of invokeMock.mock.calls) {
+      expect(JSON.stringify(args ?? {})).not.toMatch(/[\\/]/);
+    }
+  });
+
+  it("throws backend errors as AppFailure with their code", async () => {
+    routeInvoke(invokeMock, {
+      scan_start: () => {
+        throw backendError("scan_already_running", "a scan is already running");
+      },
+      library_list: () => {
+        throw backendError("index_schema_too_new");
+      },
+      duplicate_groups: () => {
+        throw backendError("invalid_argument");
+      },
+    });
+    const failure = await startScan().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AppFailure);
+    expect((failure as AppFailure).code).toBe("scan_already_running");
+    await expect(listImages()).rejects.toMatchObject({
+      code: "index_schema_too_new",
+    });
+    await expect(getDuplicateGroups(65)).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+  });
+
+  it("turns anything else that fails into the unknown code", async () => {
+    invokeMock.mockRejectedValue(new Error("ipc down"));
+    await expect(getLibraryStats()).rejects.toMatchObject({
+      code: "unknown",
+      message: "ipc down",
+    });
+  });
+});
+
+describe("thumbnailUrl", () => {
+  it("goes through the asset protocol", () => {
+    const url = thumbnailUrl(image);
+    expect(url).toBe(
+      `http://asset.localhost/${encodeURIComponent(image.thumbnailPath!)}`,
+    );
+  });
+
+  it("is null without a thumbnail", () => {
+    expect(thumbnailUrl({ ...image, thumbnailPath: null })).toBeNull();
+  });
+});
+
+describe("event subscriptions", () => {
+  it.each([
+    ["onScanProgress", onScanProgress, "scan://progress"],
+    ["onScanFinished", onScanFinished, "scan://finished"],
+    ["onScanFailed", onScanFailed, "scan://failed"],
+  ] as const)("%s listens to %s", async (_name, subscribe, eventName) => {
+    const unlisten = vi.fn();
+    listenMock.mockResolvedValue(unlisten);
+    const result = await (subscribe as (h: () => void) => Promise<unknown>)(
+      () => {},
+    );
+    expect(listenMock).toHaveBeenCalledWith(eventName, expect.any(Function));
+    expect(result).toBe(unlisten);
+  });
+
+  it("gives the handler the payload, not the whole event", async () => {
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    listenMock.mockImplementation(
+      async (name: string, handler: (event: { payload: unknown }) => void) => {
+        handlers.set(name, handler);
+        return () => handlers.delete(name);
+      },
+    );
+    const progress: ScanProgress[] = [];
+    const finished: ScanSummary[] = [];
+    const failed: { code: string; message: string }[] = [];
+    const stopProgress = await onScanProgress((p) => progress.push(p));
+    await onScanFinished((s) => finished.push(s));
+    await onScanFailed((e) => failed.push(e));
+
+    handlers.get("scan://progress")!({
+      payload: { phase: "scanning", done: 256, total: null },
+    });
+    handlers.get("scan://finished")!({
+      payload: { ...summary, cancelled: true },
+    });
+    handlers.get("scan://failed")!({
+      payload: { code: "io", message: "disk" },
+    });
+    expect(progress).toEqual([{ phase: "scanning", done: 256, total: null }]);
+    expect(finished).toEqual([{ ...summary, cancelled: true }]);
+    expect(failed).toEqual([{ code: "io", message: "disk" }]);
+
+    // The returned function stops the listening.
+    stopProgress();
+    expect(handlers.has("scan://progress")).toBe(false);
+  });
+
+  it("throws a failing subscription as AppFailure", async () => {
+    listenMock.mockRejectedValue(new Error("no event system"));
+    await expect(onScanProgress(() => {})).rejects.toBeInstanceOf(AppFailure);
+  });
+});
