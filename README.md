@@ -4,7 +4,7 @@ Desktop photo tool built with [Tauri 2](https://tauri.app) (Rust backend, system
 
 Target platform: Windows (macOS possibly later).
 
-> Status: early development. The window offers the session screens (first-run setup, continue or start a new session); scanning, thumbnails and the review screens are added in later tickets.
+> Status: early development. The window offers the session screens (first-run setup, continue or start a new session); the scan job, the thumbnails grid and the review screens are added in later tickets (the Rust building blocks for scanning, EXIF, thumbnails and hashes exist, see Library).
 
 ## Prerequisites (Windows)
 
@@ -57,8 +57,8 @@ Everything is under the application local data directory (`%LOCALAPPDATA%\com.ar
 ```text
 session/
   session.json   schemaVersion, config, createdAt, updatedAt (RFC 3339 UTC); written atomically
-  thumbnails/    reserved for the thumbnail cache
-  cache/         reserved for hashes, scan data, review decisions...
+  thumbnails/    thumbnail cache: <key>.jpg (see Library)
+  cache/         index.db: the image index (see Library); later: review decisions...
 ```
 
 `session.json` is written to a temporary file in the same directory, flushed, then renamed over the target, so a crash never leaves a partial file. A file that is corrupted, or written by a newer schema version, is reported as `unreadable` and never overwritten: the only way out is a reset. Resuming changes nothing on disk. All data derived from a session must live under `session/`, so that a reset wipes it.
@@ -141,6 +141,23 @@ A template is a relative path built from literal text and tokens, for example `{
 
 Applying a template to real files is not implemented yet.
 
+## Library (scan, EXIF, thumbnails, hashes)
+
+`src-tauri/src/library/` holds the building blocks that index the photos of a session. They are plain Rust (unit-tested on temporary directories, no Tauri type) and not exposed as commands yet: the background job, its events and the front-end wrappers come in a later ticket.
+
+What it does, for the images found below the input folders:
+
+- **Formats**: JPEG, PNG, WebP and TIFF, recognised by extension (`.jpg .jpeg .png .webp .tif .tiff`, case-insensitive) and then by content (a `.jpg` that is really a GIF is recorded as an error). HEIC and RAW are not supported.
+- **Scan**: a read-only walk of the input folders. Symbolic links and junctions are skipped (no loop, no escape from the inputs); other files are ignored. A missing or unreadable folder is a warning, not an error, and the index rows below it are kept.
+- **EXIF**: date taken (`DateTimeOriginal`, else `DateTimeDigitized`, else `DateTime`), camera make and model, orientation. Missing or damaged EXIF just leaves the fields empty. GPS is not read or stored. The date is stored as written by the camera, `YYYY-MM-DDTHH:MM:SS`, followed by the UTC offset (`+02:00`) when the file has one.
+- **Thumbnails**: at most 256 px on the longest side (aspect ratio kept, never upscaled), EXIF orientation applied, transparency flattened on white, JPEG quality 80, stored flat as `session/thumbnails/<key>.jpg`. The key is the first 128 bits of the SHA-256 of the lower-cased path, the modification time and the size, in hexadecimal, so a changed file gets a new thumbnail and an unchanged one finds its own.
+- **Perceptual hash**: 64-bit dHash (`image_hasher`, gradient 8x8) of the orientation-corrected thumbnail, so a resized, recompressed or rotated copy stays close. Two images are duplicates when the Hamming distance of their hashes is at most 5 (a parameter); duplicates are grouped transitively (connected components), by comparing every pair, which is fine up to about 20 000 images.
+- **Index**: SQLite (`rusqlite`, bundled) in `session/cache/index.db`, WAL mode, schema version in `PRAGMA user_version` (migrations are applied in order, a newer schema is refused). One row per image: path (unique), size, modification time (ns), pixel size after orientation, format, date taken, camera make and model, orientation, thumbnail file name, hash, `error` (`<code>: <message>` when the file could not be processed) and scan time.
+
+Incremental rules (`library::pipeline::run`): a row whose path, size and modification time are unchanged, and whose thumbnail file still exists, is reused without reading the file (an unchanged file with an error is not retried). A changed file is recomputed in place (same id) and its previous thumbnail removed. A row whose file is gone is deleted with its thumbnail, except below a folder that could not be read in that run. Thumbnail files that no row refers to are removed. A file that cannot be decoded gets its `error` recorded and never stops the run; images over 200 megapixels are refused the same way. The work is done by a `rayon` pool of cores - 1 threads (at least 1), one image decoded at a time per worker; a cancel token is checked between files and a progress callback (`scanning` then `indexing`, `done` of `total`) is called from the calling thread. A cancelled run keeps a consistent index and prunes nothing.
+
+The input folders are only ever read. The index must be closed (`IndexStore::close` or dropped) and the run finished before `session_reset` deletes the session directory.
+
 ## User interface
 
 Every launch starts from `session_status` (a full reload of the window does too), then shows one of these screens:
@@ -183,7 +200,7 @@ The release workflow needs a `RELEASE_PLEASE_TOKEN` repository secret (a fine-gr
 ## Project layout
 
 - `src/`: Svelte front end. `routes/` holds the single page (the startup screens), `lib/` the typed backend wrappers (`session.ts`), the state classes (`session-flow.svelte.ts`, `wizard.svelte.ts`), `errors.ts`, `i18n/` (catalogues and helpers) and `components/`; tests sit next to the code (`*.test.ts`), shared test helpers in `test/`.
-- `src-tauri/`: Rust backend (`src/lib.rs` holds the commands, `src/session/` the session logic, `tauri.conf.json` the app configuration, `capabilities/` the permissions granted to the front end).
+- `src-tauri/`: Rust backend (`src/lib.rs` holds the commands, `src/session/` the session logic, `src/library/` the scan, EXIF, thumbnail, hash and index logic, `tauri.conf.json` the app configuration, `capabilities/` the permissions granted to the front end).
 
 ## License
 

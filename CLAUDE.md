@@ -26,6 +26,11 @@ Rust tools live in the rustup/cargo bin directory; make sure `cargo` is on the P
   - Session logic never modifies or deletes anything in the input and output folders.
   - `session.json` is only written through `fsutil::write_atomic`, and an unreadable one (corrupted, newer schema) is never overwritten: it is reset.
   - Background jobs (scan, thumbnails, hashing) must be cancelled before `session_reset`.
+- `src-tauri/src/library/`: what is derived from the images of a session (plain Rust, no Tauri type, every function takes directories as parameters so tests use temp dirs). Submodules: `scan` (walkdir, read only, links/junctions skipped, `ScanWarning` for unreadable folders), `exif` (tolerant reading of date, camera, orientation), `decode` (open with a pixel limit, apply orientation), `thumbnail` (render, stable SHA-256 key, atomic JPEG write), `hash` (dHash as `u64`, Hamming, `group_duplicates`), `index` (`IndexStore`: SQLite `cache/index.db`, versioned with `user_version`), `pipeline` (`run` / `run_in_dirs`: incremental, rayon pool, `CancelToken`, `Progress` callback, `Summary`), `error` (`LibraryError`, per-image `ImageError` recorded as `<code>: <message>`), `testutil` (generated fixtures, test only). Commands, jobs and events on top of it come in a later ticket.
+  - Derived data lives under the session directory: the index in `SessionPaths::cache_dir()/index.db`, thumbnails in `SessionPaths::thumbnails_dir()/<key>.jpg`. Never write anywhere else, and never write in the input folders.
+  - Close the `IndexStore` (drop it) and make sure no run is in progress before `session_reset`: an open connection or a running job would keep or recreate files in the directory being deleted (WAL files too).
+  - A row is reused when path, size and mtime are unchanged; changing the hash algorithm, the thumbnail size or the key derivation needs a new schema version (migration or reset of the index) so that old rows are recomputed.
+  - Release builds use `panic = "abort"`: a decoder panic on a hostile file would end the process, so keep decoding behind the pixel limit and prefer returning errors.
 - `src-tauri/capabilities/`: permissions granted to the webview. Grant only what is used. Today: `core:default` and `dialog:allow-open` (`tauri-plugin-dialog`, registered in `run()`, used by `pickFolders` in `src/lib/session.ts` for the directory picker); no other dialog, fs or shell permission.
 - Tests: Vitest next to the code (`*.test.ts`, mock `@tauri-apps/api/core` and `@tauri-apps/plugin-dialog`; `src/test/backend.ts` routes mocked commands by name). Component tests use `@testing-library/svelte` with jsdom through a `// @vitest-environment jsdom` docblock (the default environment is node; `src/test/setup.ts` adds jest-dom and a `<dialog>` polyfill). Rust unit tests in `#[cfg(test)]` modules.
 
@@ -33,7 +38,7 @@ Rust tools live in the rustup/cargo bin directory; make sure `cargo` is on the P
 
 - npm is the package manager; `package-lock.json` and `src-tauri/Cargo.lock` are committed.
 - Svelte + SvelteKit static SPA as provided by `create-tauri-app` (`svelte-ts` template); do not switch frameworks.
-- Bundle config is the scaffold default; no installer, signing or CI licence checks yet, and releases only tag and create a GitHub release without attaching an installer (planned in later tickets, as are folder scan, EXIF, thumbnails, perceptual hashes and the virtualised grid).
+- Bundle config is the scaffold default; no installer, signing or CI licence checks yet, and releases only tag and create a GitHub release without attaching an installer (planned in later tickets, as are the scan job and commands, the thumbnails grid and the virtualised grid).
 - Package and crate are `private`/`publish = false`; license `MIT`; identifier `com.arvarus.skarzh`.
 
 ## CI and releases
