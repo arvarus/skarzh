@@ -4,7 +4,7 @@ Desktop photo tool built with [Tauri 2](https://tauri.app) (Rust backend, system
 
 Target platform: Windows (macOS possibly later).
 
-> Status: early development. The window offers the session screens (first-run setup, continue or start a new session); the scan job, the thumbnails grid and the review screens are added in later tickets (the Rust building blocks for scanning, EXIF, thumbnails and hashes exist, see Library).
+> Status: early development. The window offers the session screens (first-run setup, continue or start a new session); the thumbnails grid and the review screens are added in later tickets (the backend scan job, its commands and events, and the typed front-end wrappers exist, see Library).
 
 ## Prerequisites (Windows)
 
@@ -30,7 +30,7 @@ The first run compiles the Rust dependencies, which takes a few minutes. Vite se
 npm run tauri build -- --no-bundle
 ```
 
-This produces the executable at `src-tauri/target/release/skarzh.exe` without generating an installer. Installer packaging is not configured yet.
+This produces the executable at `src-tauri/target/release/skarzh.exe` without generating an installer (about 5 minutes from scratch on a quiet 20-thread machine; the release profile uses `lto = true` and `codegen-units = 1`). Installer packaging is not configured yet.
 
 ## Checks
 
@@ -63,7 +63,7 @@ session/
 
 `session.json` is written to a temporary file in the same directory, flushed, then renamed over the target, so a crash never leaves a partial file. A file that is corrupted, or written by a newer schema version, is reported as `unreadable` and never overwritten: the only way out is a reset. Resuming changes nothing on disk. All data derived from a session must live under `session/`, so that a reset wipes it.
 
-A reset deletes `session/` recursively. It refuses (`reset_unsafe`, nothing touched) unless the directory is exactly `<app data>/session`, is not a filesystem root, and neither contains nor lies inside any configured input or output folder. Links (symlinks, junctions) are never followed: a link found inside is removed itself, its target is left alone. Backend jobs added later (scan, thumbnails, hashing) must be cancelled before `session_reset`.
+A reset deletes `session/` recursively. It refuses (`reset_unsafe`, nothing touched) unless the directory is exactly `<app data>/session`, is not a filesystem root, and neither contains nor lies inside any configured input or output folder. Links (symlinks, junctions) are never followed: a link found inside is removed itself, its target is left alone. A running scan job is cancelled and awaited before anything is deleted (see Library: Scan job); backend jobs added later must be wired the same way.
 
 ### Commands
 
@@ -74,7 +74,7 @@ On failure every command returns an error `{ "code": string, "message": string }
 | `session_status()`                     | `{ state: "none" }`, `{ state: "existing", summary }` or `{ state: "unreadable", reason }`        |
 | `session_create({ config })`           | the created `Session`; `session_already_exists` when anything (even unreadable) is already there  |
 | `session_get()` / `session_resume()`   | the saved `Session` (`no_session`, `session_corrupted`, `session_schema_too_new`...)              |
-| `session_reset()`                      | nothing; idempotent (no session is not an error)                                                  |
+| `session_reset()`                      | nothing; idempotent (no session is not an error); cancels the scan first, `scan_cancel_timeout`   |
 | `validate_path_template({ template })` | the template normalised to `/` separators                                                         |
 | `preview_path_template({ template })`  | the template rendered with a fixed sample: 2024-07-14, `Canon EOS R6`, `Holidays`, `IMG_0042.jpg` |
 
@@ -143,7 +143,7 @@ Applying a template to real files is not implemented yet.
 
 ## Library (scan, EXIF, thumbnails, hashes)
 
-`src-tauri/src/library/` holds the building blocks that index the photos of a session. They are plain Rust (unit-tested on temporary directories, no Tauri type) and not exposed as commands yet: the background job, its events and the front-end wrappers come in a later ticket.
+`src-tauri/src/library/` indexes the photos of a session. The building blocks are plain Rust (unit-tested on temporary directories, no Tauri type); `src-tauri/src/library_commands.rs` is the thin Tauri layer (commands and events) and `src/lib/library.ts` the typed front-end wrappers. There is no screen for it yet.
 
 What it does, for the images found below the input folders:
 
@@ -156,7 +156,47 @@ What it does, for the images found below the input folders:
 
 Incremental rules (`library::pipeline::run`): a row whose path, size and modification time are unchanged, and whose thumbnail file still exists, is reused without reading the file (an unchanged file with an error is not retried). A changed file is recomputed in place (same id) and its previous thumbnail removed. A row whose file is gone is deleted with its thumbnail, except below a folder that could not be read in that run. Thumbnail files that no row refers to are removed. A file that cannot be decoded gets its `error` recorded and never stops the run; images over 100 megapixels (still enough for large panoramas, and it bounds the memory used by the parallel workers) are refused the same way. The work is done by a `rayon` pool of cores - 1 threads (at least 1), one image decoded at a time per worker; a cancel token is checked between files and a progress callback (`scanning` then `indexing`, `done` of `total`) is called from the calling thread. A cancelled run keeps a consistent index and prunes nothing.
 
-The input folders are only ever read. The index must be closed (`IndexStore::close` or dropped) and the run finished before `session_reset` deletes the session directory.
+The input folders are only ever read. The index must be closed (`IndexStore::close` or dropped) and the run finished before the session directory is deleted: `session_reset` takes care of it (see Scan job).
+
+### Scan job
+
+One scan runs at a time, on its own OS thread (`std::thread`: neither the main thread nor an async worker), so the window never blocks; the images are processed by the `rayon` pool described above. The Tauri-free core is `library::job::LibraryJob` (managed state), `src-tauri/src/library_commands.rs` forwards its events to the window.
+
+- `scan_start` reads the **current session** (input folders, cache and thumbnails folders): the front end never gives a path. It returns at once. It fails with `no_session` (or the reading error of an unreadable session) and with `scan_already_running` while a job runs.
+- `scan_cancel` sets the cancel token; the job notices it between two files, keeps the index consistent, prunes nothing and ends with the status `cancelled`.
+- A second `scan_start` after a complete run is a quick no-op for the data: every row is reused without reading the photos (only the folder walk and the checks are repeated).
+- A job that fails as a whole (index database, i/o) ends with `failed` and the `scan://failed` event; a damaged photo never does, it is recorded in its row. In debug and test builds a panic in the job is caught and becomes `failed` with `internal_error`; with the release profile (`panic = "abort"`) a panic ends the process, which is why decoding is guarded by the pixel limit and returns errors. The job state sits behind a mutex that is never held while working, and a poisoned lock is taken over, so a job can not block the UI.
+- **Reset**: `session_reset` first cancels the running job and waits for its thread (up to 10 seconds: on a timeout it returns `scan_cancel_timeout` and deletes nothing), waits for the queries in flight (they hold a read gate while their index connection is open), blocks new jobs (`no_session`) and queries during the deletion, deletes the session directory (no index handle is left open, which Windows would not allow), then sets the status back to `idle`. `session_create` also leaves the status `idle`.
+
+### Commands
+
+Errors are `{ code, message }` (see the error codes below); the arguments are named like the properties below.
+
+| Command                                 | Result                                                                                        |
+| --------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `scan_start()`                          | nothing; starts the job and returns at once                                                   |
+| `scan_cancel()`                         | nothing; stops the running job (nothing happens when there is none)                           |
+| `scan_status()`                         | `ScanStatus`: `idle`, `running` (+ latest progress), `finished`, `failed`, `cancelled`        |
+| `library_stats()`                       | `{ total, failed, hashed }`                                                                   |
+| `library_list({ sort, offset, limit })` | `ImageRecord[]`: `sort` is `"path"` (default) or `"dateTaken"`; `limit` is capped at 1000     |
+| `library_get({ id })`                   | the `ImageRecord`, or `null`                                                                  |
+| `duplicate_groups({ maxDistance })`     | `number[][]`: groups of image ids; `maxDistance` 0 to 64 (default 5), else `invalid_argument` |
+
+The queries open their own short-lived read-only connection on `cache/index.db`, so they work while a job writes. Before the first scan (no index yet) they return an empty result, not an error; they never create anything.
+
+An `ImageRecord` has the fields of the index row (`id`, `path`, `size`, `width`, `height`, `format`, `dateTaken`, `cameraMake`, `cameraModel`, `orientation`, `thumbnail`, `dhash` as 16 hexadecimal digits, `error`, `scannedAt`) plus `thumbnailPath`: the absolute Windows path of the thumbnail file, or `null`. It is built from the session thumbnails folder and the stored name only when that name is exactly `<32 lower-case hex>.jpg`, so nothing outside the folder can be produced.
+
+### Events
+
+Emitted to the window with `app.emit`, payloads in camelCase:
+
+| Event             | Payload                                                                                                                   | When                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `scan://progress` | `{ phase: "scanning" \| "indexing", done, total }` (`total` is `null` while scanning)                                     | at most about 10 per second; the first and the last report of a phase are always sent |
+| `scan://finished` | the `Summary` (`found`, `new`, `updated`, `unchanged`, `removed`, `failed`, `cancelled`, `thumbnailsWritten`, `warnings`) | the job ended, also when it was cancelled (`cancelled: true`)                         |
+| `scan://failed`   | `{ code, message }`                                                                                                       | the job failed as a whole                                                             |
+
+`scan_status` always tells the truth (including the latest, unthrottled progress while running), so a window that was reloaded can resynchronise from it.
 
 ### Library error codes
 
@@ -171,6 +211,18 @@ The input folders are only ever read. The index must be closed (`IndexStore::clo
 | `io`                   | i/o error on the application data (also in the table above)                                      |
 
 `no_session` (and the other session reading errors) is also returned by `scan_start`, and by a `scan_start` that races with a reset.
+
+### Thumbnails and the asset protocol
+
+The thumbnails are served to the window by Tauri's asset protocol (no base64 through the IPC): the front end turns `thumbnailPath` into a URL with `convertFileSrc` (`thumbnailUrl(image)` in `src/lib/library.ts`) and uses it as the `src` of an `<img>`.
+
+- The protocol is enabled in `src-tauri/tauri.conf.json` (`app.security.assetProtocol`, cargo feature `protocol-asset` of `tauri`) with a scope limited to the thumbnails folder of the session, `$APPLOCALDATA/session/thumbnails/*` (that is `%LOCALAPPDATA%/com.arvarus.skarzh/session/thumbnails`; the folder is flat). Any other path is refused (403) by the protocol.
+- The `fs` plugin is not used and no `fs` permission is granted to the window: the capabilities stay `core:default` and `dialog:allow-open`.
+- The content security policy is restrictive (see `app.security.csp`): same-origin only, images from `self`, `asset:` and `http://asset.localhost`, IPC through `ipc:` and `http://ipc.localhost`, no object, no framing, scripts and style sheets only from the application itself (inline `style` attributes are allowed through `style-src-attr`). Tauri adds the hashes of the inline scripts of the built pages. The policy is only enforced by the packaged application: with `npm run tauri dev` the page is served by Vite and Tauri injects nothing (a `devCsp` setting has no effect there), so check a release build (`npm run tauri build -- --no-bundle`) when changing it. Images are loaded through `<img>` (the policy does not allow `fetch` of `asset:` URLs).
+
+### Front-end wrappers
+
+`src/lib/library.ts` (no screen yet; components never call `invoke`): `startScan`, `cancelScan`, `getScanStatus`, `getLibraryStats`, `listImages({ sort, offset, limit })`, `getImage(id)`, `getDuplicateGroups(maxDistance?)`, the event helpers `onScanProgress`, `onScanFinished` and `onScanFailed` (each resolves with the function that stops listening), and `thumbnailUrl(image)` (`null` without thumbnail). Types: `ImageRecord`, `LibraryStats`, `ScanSummary`, `ScanProgress`, `ScanStatus`. Failures are thrown as `AppFailure` like in `src/lib/session.ts`, and every error code above has a message in `src/lib/errors.ts` (a test keeps the two in sync).
 
 ## User interface
 
@@ -213,8 +265,8 @@ The release workflow needs a `RELEASE_PLEASE_TOKEN` repository secret (a fine-gr
 
 ## Project layout
 
-- `src/`: Svelte front end. `routes/` holds the single page (the startup screens), `lib/` the typed backend wrappers (`session.ts`), the state classes (`session-flow.svelte.ts`, `wizard.svelte.ts`), `errors.ts`, `i18n/` (catalogues and helpers) and `components/`; tests sit next to the code (`*.test.ts`), shared test helpers in `test/`.
-- `src-tauri/`: Rust backend (`src/lib.rs` holds the commands, `src/session/` the session logic, `src/library/` the scan, EXIF, thumbnail, hash and index logic, `tauri.conf.json` the app configuration, `capabilities/` the permissions granted to the front end).
+- `src/`: Svelte front end. `routes/` holds the single page (the startup screens), `lib/` the typed backend wrappers (`session.ts`, `library.ts`), the state classes (`session-flow.svelte.ts`, `wizard.svelte.ts`), `errors.ts`, `i18n/` (catalogues and helpers) and `components/`; tests sit next to the code (`*.test.ts`), shared test helpers in `test/`.
+- `src-tauri/`: Rust backend (`src/lib.rs` holds the session commands, `src/library_commands.rs` the scan and query commands and events, `src/session/` the session logic, `src/library/` the scan, EXIF, thumbnail, hash and index logic, `tauri.conf.json` the app configuration, `capabilities/` the permissions granted to the front end).
 
 ## License
 
