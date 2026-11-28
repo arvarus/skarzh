@@ -41,6 +41,7 @@ pub mod error;
 pub mod exif;
 pub mod hash;
 pub mod index;
+pub mod pipeline;
 pub mod scan;
 pub mod thumbnail;
 
@@ -55,6 +56,7 @@ use serde::Serialize;
 pub use error::{ImageError, LibraryError};
 pub use hash::{DEFAULT_MAX_DISTANCE, group_duplicates, hamming};
 pub use index::{ImageData, ImageRecord, IndexStore, SortKey};
+pub use pipeline::{Options, Summary, run, run_in_dirs};
 pub use scan::ScanWarning;
 
 /// Cooperative cancellation flag, cheap to clone and shared between the thread that runs a job
