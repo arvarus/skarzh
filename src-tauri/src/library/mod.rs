@@ -39,6 +39,7 @@
 pub mod decode;
 pub mod error;
 pub mod exif;
+pub mod hash;
 pub mod scan;
 pub mod thumbnail;
 
@@ -51,6 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 
 pub use error::{ImageError, LibraryError};
+pub use hash::{DEFAULT_MAX_DISTANCE, group_duplicates, hamming};
 pub use scan::ScanWarning;
 
 /// Cooperative cancellation flag, cheap to clone and shared between the thread that runs a job
