@@ -25,6 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
+tauri-plugin-dialog = "2"
 
 [dev-dependencies]
 tempfile = "3"
