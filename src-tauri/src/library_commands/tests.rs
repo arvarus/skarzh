@@ -1,0 +1,415 @@
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::Instant;
+
+use super::*;
+use crate::library::testutil::{blob_image, write_jpeg};
+use crate::library::{Phase, Summary};
+use crate::session::{SessionStatus, SessionStore};
+
+/// An application data folder, a tree of photos and the managed states built on them.
+struct Fixture {
+    tmp: tempfile::TempDir,
+    session: SessionState,
+    job: LibraryJob,
+}
+
+impl Fixture {
+    fn new(images: u64) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in 0..images {
+            write_jpeg(
+                &tmp.path().join("photos").join(format!("img{n:03}.jpg")),
+                &blob_image(64, 48, n + 1),
+            );
+        }
+        fs::create_dir_all(tmp.path().join("photos")).unwrap();
+        let session = SessionState::new(SessionStore::new(tmp.path().join("appdata")));
+        Self {
+            tmp,
+            session,
+            job: LibraryJob::new(),
+        }
+    }
+
+    fn config(&self) -> SessionConfig {
+        SessionConfig {
+            input_folders: vec![self.tmp.path().join("photos")],
+            output_folder: self.tmp.path().join("sorted"),
+            path_template: "{year}/{filename}".to_string(),
+        }
+    }
+
+    fn create(&self) {
+        create_session(&self.session, &self.job, self.config()).unwrap();
+    }
+
+    fn session_dir(&self) -> PathBuf {
+        self.tmp.path().join("appdata").join("session")
+    }
+
+    fn dirs(&self) -> Dirs {
+        Dirs::of(&self.session)
+    }
+
+    fn start(&self) -> Result<(), CommandError> {
+        start_scan(&self.session, &self.job, silent_sink())
+    }
+
+    fn wait(&self) -> ScanStatus {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = self.job.status();
+            if !matches!(status, ScanStatus::Running { .. }) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "timeout");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn silent_sink() -> EventSink {
+    Arc::new(|_| {})
+}
+
+/// A sink that holds the job on its first indexing progress report until released.
+struct Hold {
+    reached: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+fn holding_sink() -> (EventSink, Hold) {
+    let (reached_tx, reached) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let held = AtomicBool::new(false);
+    let sink: EventSink = Arc::new(move |event| {
+        if matches!(&event, ScanEvent::Progress(p) if p.phase == Phase::Indexing)
+            && !held.swap(true, Ordering::SeqCst)
+        {
+            let _ = reached_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv();
+        }
+    });
+    (sink, Hold { reached, release })
+}
+
+fn error_code<T: std::fmt::Debug>(result: Result<T, CommandError>) -> &'static str {
+    result.unwrap_err().code()
+}
+
+// --- scan_start -----------------------------------------------------------------------------
+
+#[test]
+fn starting_without_a_session_is_refused() {
+    let fixture = Fixture::new(1);
+    assert_eq!(error_code(fixture.start()), "no_session");
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+    // Nothing was created.
+    assert!(!fixture.session_dir().exists());
+}
+
+#[test]
+fn starting_with_an_unreadable_session_reports_why() {
+    let fixture = Fixture::new(1);
+    fs::create_dir_all(fixture.session_dir()).unwrap();
+    fs::write(fixture.session_dir().join("session.json"), b"{ broken").unwrap();
+    assert_eq!(error_code(fixture.start()), "session_corrupted");
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+}
+
+#[test]
+fn scans_the_inputs_of_the_session_and_the_queries_see_the_result() {
+    let fixture = Fixture::new(6);
+    fixture.create();
+    fixture.start().unwrap();
+    let ScanStatus::Finished { summary } = fixture.wait() else {
+        panic!("not finished");
+    };
+    assert_eq!((summary.found, summary.new, summary.failed), (6, 6, 0));
+
+    let dirs = fixture.dirs();
+    let counts = stats_in(&fixture.job, &dirs).unwrap();
+    assert_eq!((counts.total, counts.failed, counts.hashed), (6, 0, 6));
+
+    let page = list_in(&fixture.job, &dirs, Sort::Path, 0, 4).unwrap();
+    assert_eq!(page.len(), 4);
+    assert!(page[0].record.data.path.ends_with("img000.jpg"));
+    for view in &page {
+        let thumbnail = view.thumbnail_path.as_deref().unwrap();
+        assert!(Path::new(thumbnail).starts_with(&dirs.thumbnails));
+        assert!(Path::new(thumbnail).is_file(), "{thumbnail}");
+    }
+    let one = get_in(&fixture.job, &dirs, page[1].record.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(one, page[1]);
+    assert_eq!(get_in(&fixture.job, &dirs, 9999).unwrap(), None);
+    assert_eq!(
+        error_code(duplicates_in(&fixture.job, &dirs, Some(65))),
+        "invalid_argument"
+    );
+    duplicates_in(&fixture.job, &dirs, None).unwrap();
+}
+
+#[test]
+fn a_second_start_is_a_quick_no_op() {
+    let fixture = Fixture::new(5);
+    fixture.create();
+    fixture.start().unwrap();
+    fixture.wait();
+    let started = Instant::now();
+    fixture.start().unwrap();
+    let ScanStatus::Finished { summary } = fixture.wait() else {
+        panic!("not finished");
+    };
+    assert_eq!((summary.new, summary.updated, summary.unchanged), (0, 0, 5));
+    assert_eq!(summary.thumbnails_written, 0);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_scan_cannot_start_twice_at_once() {
+    let fixture = Fixture::new(3);
+    fixture.create();
+    let (sink, hold) = holding_sink();
+    start_scan(&fixture.session, &fixture.job, sink).unwrap();
+    hold.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(error_code(fixture.start()), "scan_already_running");
+    // The queries work while the job is running.
+    let dirs = fixture.dirs();
+    stats_in(&fixture.job, &dirs).unwrap();
+    list_in(&fixture.job, &dirs, Sort::DateTaken, 0, 10).unwrap();
+    hold.release.send(()).unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+}
+
+// --- Queries without an index ---------------------------------------------------------------
+
+#[test]
+fn the_queries_of_a_session_without_an_index_are_empty() {
+    let fixture = Fixture::new(2);
+    fixture.create();
+    let dirs = fixture.dirs();
+    assert_eq!(stats_in(&fixture.job, &dirs).unwrap(), Counts::default());
+    assert!(
+        list_in(&fixture.job, &dirs, Sort::Path, 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(get_in(&fixture.job, &dirs, 1).unwrap(), None);
+    assert!(duplicates_in(&fixture.job, &dirs, None).unwrap().is_empty());
+    // Reading never creates the index.
+    assert!(!dirs.cache.join("index.db").exists());
+}
+
+#[test]
+fn the_queries_after_a_reset_are_empty_and_recreate_nothing() {
+    let fixture = Fixture::new(2);
+    fixture.create();
+    let dirs = fixture.dirs();
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+    assert_eq!(stats_in(&fixture.job, &dirs).unwrap(), Counts::default());
+    assert!(
+        list_in(&fixture.job, &dirs, Sort::Path, 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!fixture.session_dir().exists());
+}
+
+// --- Reset ----------------------------------------------------------------------------------
+
+#[test]
+fn a_reset_during_a_scan_cancels_it_and_deletes_everything() {
+    let fixture = Fixture::new(20);
+    fixture.create();
+    let (sink, hold) = holding_sink();
+    start_scan(&fixture.session, &fixture.job, sink).unwrap();
+    hold.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(fixture.dirs().cache.join("index.db").is_file());
+
+    let release = hold.release.clone();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+    });
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(30)).unwrap();
+    releaser.join().unwrap();
+
+    // The whole session directory is gone (on Windows an index connection left open would have
+    // made the deletion fail), the job is idle and nothing was recreated.
+    assert!(!fixture.session_dir().exists());
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+    assert_eq!(fixture.session.lock().status(), SessionStatus::None);
+    thread::sleep(Duration::from_millis(100));
+    assert!(!fixture.session_dir().exists());
+    // The photos are untouched.
+    assert_eq!(
+        fs::read_dir(fixture.tmp.path().join("photos"))
+            .unwrap()
+            .count(),
+        20
+    );
+
+    // A new session can be created and scanned.
+    fixture.create();
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+}
+
+#[test]
+fn a_reset_that_cannot_stop_the_scan_deletes_nothing() {
+    let fixture = Fixture::new(3);
+    fixture.create();
+    let (sink, hold) = holding_sink();
+    start_scan(&fixture.session, &fixture.job, sink).unwrap();
+    hold.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let error = reset_session(&fixture.session, &fixture.job, Duration::from_millis(150));
+    assert_eq!(error_code(error), "scan_cancel_timeout");
+    assert!(fixture.session_dir().join("session.json").is_file());
+    assert!(matches!(
+        fixture.session.lock().status(),
+        SessionStatus::Existing { .. }
+    ));
+
+    hold.release.send(()).unwrap();
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(30)).unwrap();
+    assert!(!fixture.session_dir().exists());
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+}
+
+#[test]
+fn a_reset_without_a_session_is_not_an_error() {
+    let fixture = Fixture::new(0);
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(1)).unwrap();
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(1)).unwrap();
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+}
+
+#[test]
+fn a_reset_clears_the_result_of_a_finished_job() {
+    let fixture = Fixture::new(2);
+    fixture.create();
+    fixture.start().unwrap();
+    fixture.wait();
+    assert!(matches!(fixture.job.status(), ScanStatus::Finished { .. }));
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+}
+
+#[test]
+fn creating_a_session_leaves_the_job_idle() {
+    let fixture = Fixture::new(2);
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    // The session data disappears behind the application's back; the stale result must not
+    // survive into the new session.
+    fs::remove_dir_all(fixture.session_dir()).unwrap();
+    assert!(matches!(fixture.job.status(), ScanStatus::Finished { .. }));
+    fixture.create();
+    assert_eq!(fixture.job.status(), ScanStatus::Idle);
+
+    // A refused creation changes nothing.
+    fixture.start().unwrap();
+    fixture.wait();
+    let error = create_session(&fixture.session, &fixture.job, fixture.config()).unwrap_err();
+    assert_eq!(error.code(), "session_already_exists");
+    assert!(matches!(fixture.job.status(), ScanStatus::Finished { .. }));
+}
+
+// --- Errors and events ----------------------------------------------------------------------
+
+#[test]
+fn errors_serialise_with_the_code_of_what_failed() {
+    let cases: Vec<(CommandError, &str)> = vec![
+        (SessionError::NoSession.into(), "no_session"),
+        (JobError::AlreadyRunning.into(), "scan_already_running"),
+        (JobError::CancelTimeout.into(), "scan_cancel_timeout"),
+        (JobError::Spawn("x".into()).into(), "internal_error"),
+        (
+            QueryError::InvalidArgument("bad".into()).into(),
+            "invalid_argument",
+        ),
+        (LibraryError::Database("x".into()).into(), "index_database"),
+        (
+            LibraryError::SchemaTooNew {
+                found: 9,
+                supported: 1,
+            }
+            .into(),
+            "index_schema_too_new",
+        ),
+        (LibraryError::Io("x".into()).into(), "io"),
+        (CommandError::Internal("x".into()), "internal_error"),
+    ];
+    for (error, code) in cases {
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["code"], code);
+        assert!(json["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+}
+
+#[test]
+fn event_names_are_the_documented_ones() {
+    assert_eq!(PROGRESS_EVENT, "scan://progress");
+    assert_eq!(FINISHED_EVENT, "scan://finished");
+    assert_eq!(FAILED_EVENT, "scan://failed");
+}
+
+#[test]
+fn payloads_are_the_documented_ones() {
+    let progress = serde_json::to_value(crate::library::Progress {
+        phase: Phase::Indexing,
+        done: 3,
+        total: Some(10),
+    })
+    .unwrap();
+    assert_eq!(
+        progress,
+        serde_json::json!({ "phase": "indexing", "done": 3, "total": 10 })
+    );
+    let finished = serde_json::to_value(Summary {
+        cancelled: true,
+        ..Summary::default()
+    })
+    .unwrap();
+    for key in [
+        "found",
+        "new",
+        "updated",
+        "unchanged",
+        "removed",
+        "failed",
+        "cancelled",
+        "thumbnailsWritten",
+        "warnings",
+    ] {
+        assert!(finished.get(key).is_some(), "{key}");
+    }
+    assert_eq!(finished["cancelled"], true);
+    let failed = serde_json::to_value(crate::library::job::JobFailure {
+        code: "io".into(),
+        message: "disk".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        failed,
+        serde_json::json!({ "code": "io", "message": "disk" })
+    );
+}

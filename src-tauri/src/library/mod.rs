@@ -52,7 +52,7 @@ pub mod scan;
 pub mod thumbnail;
 
 #[cfg(test)]
-mod testutil;
+pub(crate) mod testutil;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

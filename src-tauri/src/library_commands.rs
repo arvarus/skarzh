@@ -1,0 +1,313 @@
+//! The Tauri layer of the library: commands, events, and the places where the library meets the
+//! session (creating and resetting one).
+//!
+//! The work is done by plain functions that take the managed states as parameters, so that they
+//! are tested without a Tauri runtime; the `#[tauri::command]` functions only fetch the states
+//! and move blocking work off the main thread.
+//!
+//! Events (`app.emit`, payloads in camelCase):
+//!
+//! - [`PROGRESS_EVENT`] `scan://progress`: [`Progress`](crate::library::Progress), throttled;
+//! - [`FINISHED_EVENT`] `scan://finished`: [`Summary`](crate::library::Summary), also for a
+//!   cancelled job (`cancelled: true`);
+//! - [`FAILED_EVENT`] `scan://failed`: [`JobFailure`](crate::library::job::JobFailure) `{ code, message }`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::ser::{SerializeStruct, Serializer};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::SessionState;
+use crate::library::job::{
+    EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
+};
+use crate::library::query::{self, ImageView, QueryError, Sort};
+use crate::library::{Counts, LibraryError, Options};
+use crate::session::{Session, SessionConfig, SessionError};
+
+pub const PROGRESS_EVENT: &str = "scan://progress";
+pub const FINISHED_EVENT: &str = "scan://finished";
+pub const FAILED_EVENT: &str = "scan://failed";
+
+/// What a library or session command can fail with. Serialises to `{ "code", "message" }` like
+/// the other errors; the code is the one of the wrapped error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CommandError {
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error(transparent)]
+    Job(#[from] JobError),
+    #[error(transparent)]
+    Library(#[from] LibraryError),
+    #[error(transparent)]
+    Query(#[from] QueryError),
+    /// Something that should not happen (a blocking task that did not complete...).
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl CommandError {
+    /// Stable machine-readable code of the error.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Session(error) => error.code(),
+            Self::Job(error) => error.code(),
+            Self::Library(error) => error.code(),
+            Self::Query(error) => error.code(),
+            Self::Internal(_) => "internal_error",
+        }
+    }
+}
+
+impl Serialize for CommandError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("CommandError", 2)?;
+        state.serialize_field("code", self.code())?;
+        state.serialize_field("message", &self.to_string())?;
+        state.end()
+    }
+}
+
+/// The folders the queries read, taken from the session.
+#[derive(Debug, Clone)]
+pub struct Dirs {
+    pub cache: PathBuf,
+    pub thumbnails: PathBuf,
+}
+
+impl Dirs {
+    fn of(session: &SessionState) -> Self {
+        let store = session.lock();
+        let paths = store.paths();
+        Self {
+            cache: paths.cache_dir(),
+            thumbnails: paths.thumbnails_dir(),
+        }
+    }
+}
+
+// --- Plain functions ------------------------------------------------------------------------
+
+/// Starts a scan of the current session: its input folders, its cache and thumbnails folders
+/// (the front end gives none of them). Fails with `no_session` (or the reading error of an
+/// unreadable session) and `scan_already_running`.
+///
+/// The session lock is held until the job is registered, so that a reset cannot delete the
+/// session between reading it and starting the job.
+pub fn start_scan(
+    session: &SessionState,
+    job: &LibraryJob,
+    sink: EventSink,
+) -> Result<(), CommandError> {
+    let store = session.lock();
+    let current = store.get()?;
+    let paths = store.paths();
+    job.start(
+        ScanRequest {
+            inputs: current.config.input_folders,
+            cache_dir: paths.cache_dir(),
+            thumbnails_dir: paths.thumbnails_dir(),
+            options: Options::default(),
+        },
+        sink,
+    )?;
+    Ok(())
+}
+
+/// Creates the session; a new session starts with an idle job.
+pub fn create_session(
+    session: &SessionState,
+    job: &LibraryJob,
+    config: SessionConfig,
+) -> Result<Session, SessionError> {
+    let created = session.lock().create(config)?;
+    job.mark_idle();
+    Ok(created)
+}
+
+/// Deletes the session data: first cancels the running job and waits for it (up to `timeout`;
+/// on a timeout nothing is deleted and `scan_cancel_timeout` is returned), makes sure no query
+/// has the index open, then deletes the session directory. The job status goes back to `idle`.
+pub fn reset_session(
+    session: &SessionState,
+    job: &LibraryJob,
+    timeout: Duration,
+) -> Result<(), CommandError> {
+    let guard = job.begin_reset(timeout)?;
+    let result = session.lock().reset();
+    drop(guard);
+    Ok(result?)
+}
+
+pub fn stats_in(job: &LibraryJob, dirs: &Dirs) -> Result<Counts, CommandError> {
+    let _access = job.read_access();
+    Ok(query::stats(&dirs.cache)?)
+}
+
+pub fn list_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    sort: Sort,
+    offset: u64,
+    limit: u64,
+) -> Result<Vec<ImageView>, CommandError> {
+    let _access = job.read_access();
+    Ok(query::list(
+        &dirs.cache,
+        &dirs.thumbnails,
+        sort,
+        offset,
+        limit,
+    )?)
+}
+
+pub fn get_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<Option<ImageView>, CommandError> {
+    let _access = job.read_access();
+    Ok(query::get(&dirs.cache, &dirs.thumbnails, id)?)
+}
+
+pub fn duplicates_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    max_distance: Option<i64>,
+) -> Result<Vec<Vec<i64>>, CommandError> {
+    let _access = job.read_access();
+    Ok(query::duplicate_groups(&dirs.cache, max_distance)?)
+}
+
+// --- Tauri layer ----------------------------------------------------------------------------
+
+/// Forwards the events of a job to the front end.
+fn emitter(app: AppHandle) -> EventSink {
+    Arc::new(move |event| {
+        // A failed emit (window closed...) is of no use to the job.
+        let _ = match event {
+            ScanEvent::Progress(progress) => app.emit(PROGRESS_EVENT, progress),
+            ScanEvent::Finished(summary) => app.emit(FINISHED_EVENT, summary),
+            ScanEvent::Failed(failure) => app.emit(FAILED_EVENT, failure),
+        };
+    })
+}
+
+/// Runs blocking work (SQLite, deletion, waiting for the job) on the blocking thread pool, so
+/// that neither the main thread nor an async worker waits for it.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, CommandError> + Send + 'static,
+) -> Result<T, CommandError> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| CommandError::Internal(error.to_string()))?
+}
+
+/// Starts the scan job and returns at once: follow it with the `scan://*` events or
+/// `scan_status`.
+#[tauri::command]
+pub fn scan_start(
+    app: AppHandle,
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+) -> Result<(), CommandError> {
+    start_scan(&session, &job, emitter(app))
+}
+
+/// Asks the running scan to stop (it ends with `scan://finished`, `cancelled: true`). Does
+/// nothing when no scan runs.
+#[tauri::command]
+pub fn scan_cancel(job: State<'_, LibraryJob>) {
+    job.cancel();
+}
+
+/// The status of the scan job: `idle`, `running` (with the latest progress), `finished`, `failed`
+/// or `cancelled`.
+#[tauri::command]
+pub fn scan_status(job: State<'_, LibraryJob>) -> ScanStatus {
+    job.status()
+}
+
+/// Number of images in the index: `{ total, failed, hashed }` (all zero before the first scan).
+#[tauri::command]
+pub async fn library_stats(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+) -> Result<Counts, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || stats_in(&job, &dirs)).await
+}
+
+/// A page of images, `sort` being `path` (default) or `dateTaken`; at most 1000 per call.
+#[tauri::command]
+pub async fn library_list(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    sort: Option<Sort>,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<Vec<ImageView>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || {
+        list_in(
+            &job,
+            &dirs,
+            sort.unwrap_or(Sort::Path),
+            offset.unwrap_or(0),
+            limit.unwrap_or(query::MAX_PAGE_SIZE),
+        )
+    })
+    .await
+}
+
+/// One image by id, or `null` when there is none.
+#[tauri::command]
+pub async fn library_get(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    id: i64,
+) -> Result<Option<ImageView>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || get_in(&job, &dirs, id)).await
+}
+
+/// The groups of duplicate images (ids), for a Hamming distance of at most `maxDistance`
+/// (0 to 64, default 5).
+#[tauri::command]
+pub async fn duplicate_groups(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    max_distance: Option<i64>,
+) -> Result<Vec<Vec<i64>>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || duplicates_in(&job, &dirs, max_distance)).await
+}
+
+/// Creates the session (refused when one exists); the scan job starts from `idle`.
+#[tauri::command]
+pub fn session_create(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    config: SessionConfig,
+) -> Result<Session, SessionError> {
+    create_session(&session, &job, config)
+}
+
+/// Deletes all the application data of the session. A running scan is cancelled and awaited
+/// first (`scan_cancel_timeout` and nothing deleted when it does not stop within
+/// [`RESET_TIMEOUT`]).
+#[tauri::command]
+pub async fn session_reset(app: AppHandle) -> Result<(), CommandError> {
+    blocking(move || {
+        let session = app.state::<SessionState>();
+        let job = app.state::<LibraryJob>();
+        reset_session(&session, &job, RESET_TIMEOUT)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

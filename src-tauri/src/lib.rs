@@ -1,4 +1,5 @@
 pub mod library;
+pub mod library_commands;
 pub mod session;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -6,7 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 use tauri::{Manager, State};
 
-use session::{Session, SessionConfig, SessionError, SessionStatus, SessionStore, template};
+use library::LibraryJob;
+use session::{Session, SessionError, SessionStatus, SessionStore, template};
 
 /// Static information about the running application, exposed to the front end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -36,8 +38,9 @@ fn app_info() -> AppInfo {
 /// operations are serialised.
 ///
 /// Long-running backend jobs (scan, thumbnails, hashing) must be cancelled and awaited before
-/// `session_reset` runs, otherwise they would recreate files in the directory being wiped. There
-/// are no such jobs yet: the ticket that adds them wires the cancellation.
+/// the session directory is deleted, otherwise they would recreate files in it:
+/// [`library_commands::reset_session`] does it for the scan job (`session_reset` calls it), and
+/// any new job must be wired there too.
 pub struct SessionState(Mutex<SessionStore>);
 
 impl SessionState {
@@ -58,15 +61,6 @@ fn session_status(state: State<'_, SessionState>) -> Result<SessionStatus, Sessi
     Ok(state.lock().status())
 }
 
-/// Creates the session from the configuration (refused when one exists).
-#[tauri::command]
-fn session_create(
-    state: State<'_, SessionState>,
-    config: SessionConfig,
-) -> Result<Session, SessionError> {
-    state.lock().create(config)
-}
-
 /// Returns the saved session.
 #[tauri::command]
 fn session_get(state: State<'_, SessionState>) -> Result<Session, SessionError> {
@@ -77,12 +71,6 @@ fn session_get(state: State<'_, SessionState>) -> Result<Session, SessionError> 
 #[tauri::command]
 fn session_resume(state: State<'_, SessionState>) -> Result<Session, SessionError> {
     state.lock().resume()
-}
-
-/// Deletes all the application data of the session.
-#[tauri::command]
-fn session_reset(state: State<'_, SessionState>) -> Result<(), SessionError> {
-    state.lock().reset()
 }
 
 /// Validates a path template and returns it normalised (`/` separators).
@@ -105,17 +93,25 @@ pub fn run() {
         .setup(|app| {
             let root = app.path().app_local_data_dir()?;
             app.manage(SessionState::new(SessionStore::new(root)));
+            app.manage(LibraryJob::new());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
             session_status,
-            session_create,
+            library_commands::session_create,
             session_get,
             session_resume,
-            session_reset,
+            library_commands::session_reset,
             validate_path_template,
-            preview_path_template
+            preview_path_template,
+            library_commands::scan_start,
+            library_commands::scan_cancel,
+            library_commands::scan_status,
+            library_commands::library_stats,
+            library_commands::library_list,
+            library_commands::library_get,
+            library_commands::duplicate_groups
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
