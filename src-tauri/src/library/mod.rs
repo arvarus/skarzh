@@ -40,6 +40,7 @@ pub mod decode;
 pub mod error;
 pub mod exif;
 pub mod scan;
+pub mod thumbnail;
 
 #[cfg(test)]
 mod testutil;
