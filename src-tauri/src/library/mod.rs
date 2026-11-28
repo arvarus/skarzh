@@ -18,6 +18,10 @@
 //! - [`index`]: the SQLite store, `<session>/cache/index.db`.
 //! - [`pipeline`]: orchestrates all of it incrementally, in parallel, with cancellation and
 //!   progress reporting.
+//! - [`job`]: runs the pipeline in the background, one job at a time, with a status, throttled
+//!   progress events and a safe way to cancel it before a session reset.
+//! - [`query`]: the reads behind the commands (statistics, pages of images with their thumbnail
+//!   path, duplicate groups) on short-lived read-only connections.
 //!
 //! # Where things live
 //!
@@ -41,7 +45,9 @@ pub mod error;
 pub mod exif;
 pub mod hash;
 pub mod index;
+pub mod job;
 pub mod pipeline;
+pub mod query;
 pub mod scan;
 pub mod thumbnail;
 
@@ -55,7 +61,8 @@ use serde::Serialize;
 
 pub use error::{ImageError, LibraryError};
 pub use hash::{DEFAULT_MAX_DISTANCE, group_duplicates, hamming};
-pub use index::{ImageData, ImageRecord, IndexStore, SortKey};
+pub use index::{Counts, ImageData, ImageRecord, IndexStore, SortKey};
+pub use job::{LibraryJob, ScanStatus};
 pub use pipeline::{Options, Summary, run, run_in_dirs};
 pub use scan::ScanWarning;
 

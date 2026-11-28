@@ -1,0 +1,154 @@
+//! The reads behind the front-end commands: statistics, pages of images and duplicate groups.
+//!
+//! Every function opens its own short-lived read-only connection on the index of a session cache
+//! directory (so it works while a scan writes, and it never creates anything) and closes it
+//! before returning. When there is no index yet, the result is empty, not an error.
+//!
+//! The callers hold [`LibraryJob::read_access`](super::job::LibraryJob::read_access) while they
+//! run, so that a session reset waits for them.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::error::LibraryError;
+use super::hash::{self, DEFAULT_MAX_DISTANCE};
+use super::index::{Counts, ImageRecord, IndexStore, SortKey};
+use super::thumbnail;
+
+/// The most images a page may hold; a bigger `limit` is lowered to this.
+pub const MAX_PAGE_SIZE: u64 = 1000;
+
+/// The largest Hamming distance that makes sense for a 64-bit hash.
+pub const MAX_DISTANCE_LIMIT: u32 = 64;
+
+/// Why a query failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QueryError {
+    /// A parameter is out of range (the code is `invalid_argument`).
+    #[error("{0}")]
+    InvalidArgument(String),
+    #[error(transparent)]
+    Library(#[from] LibraryError),
+}
+
+impl QueryError {
+    /// Stable machine-readable code of the error.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidArgument(_) => "invalid_argument",
+            Self::Library(error) => error.code(),
+        }
+    }
+}
+
+/// How `list` orders the images, as the front end writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Sort {
+    Path,
+    DateTaken,
+}
+
+impl From<Sort> for SortKey {
+    fn from(sort: Sort) -> Self {
+        match sort {
+            Sort::Path => SortKey::Path,
+            Sort::DateTaken => SortKey::DateTaken,
+        }
+    }
+}
+
+/// An image as the front end gets it: the index row plus a ready-to-use thumbnail path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageView {
+    #[serde(flatten)]
+    pub record: ImageRecord,
+    /// Absolute path of the thumbnail file (to give to `convertFileSrc`), `None` when the image
+    /// has no thumbnail.
+    pub thumbnail_path: Option<String>,
+}
+
+/// The absolute path of a thumbnail, or `None` when `name` is absent or is not exactly the name
+/// of a stored thumbnail (`<32 hex>.jpg`): a name that could point outside `thumbnails_dir`
+/// never produces a path, whatever the index says.
+pub fn thumbnail_path(thumbnails_dir: &Path, name: Option<&str>) -> Option<String> {
+    let name = name.filter(|name| thumbnail::is_thumbnail_file_name(name))?;
+    thumbnails_dir.join(name).to_str().map(str::to_owned)
+}
+
+fn view(record: ImageRecord, thumbnails_dir: &Path) -> ImageView {
+    let thumbnail_path = thumbnail_path(thumbnails_dir, record.thumbnail.as_deref());
+    ImageView {
+        record,
+        thumbnail_path,
+    }
+}
+
+/// Row counts; all zero when there is no index.
+pub fn stats(cache_dir: &Path) -> Result<Counts, LibraryError> {
+    match IndexStore::open_read_only(cache_dir)? {
+        Some(index) => index.counts(),
+        None => Ok(Counts::default()),
+    }
+}
+
+/// A page of images: `limit` (at most [`MAX_PAGE_SIZE`]) images after the first `offset`, in the
+/// given order. Empty when there is no index.
+pub fn list(
+    cache_dir: &Path,
+    thumbnails_dir: &Path,
+    sort: Sort,
+    offset: u64,
+    limit: u64,
+) -> Result<Vec<ImageView>, LibraryError> {
+    let Some(index) = IndexStore::open_read_only(cache_dir)? else {
+        return Ok(Vec::new());
+    };
+    let records = index.list(sort.into(), offset, limit.min(MAX_PAGE_SIZE))?;
+    Ok(records
+        .into_iter()
+        .map(|record| view(record, thumbnails_dir))
+        .collect())
+}
+
+/// One image by id; `None` when there is no such image or no index.
+pub fn get(
+    cache_dir: &Path,
+    thumbnails_dir: &Path,
+    id: i64,
+) -> Result<Option<ImageView>, LibraryError> {
+    let Some(index) = IndexStore::open_read_only(cache_dir)? else {
+        return Ok(None);
+    };
+    Ok(index.get(id)?.map(|record| view(record, thumbnails_dir)))
+}
+
+/// The groups of duplicate images (ids, see [`hash::group_duplicates`]), comparing the hashes
+/// with a Hamming distance of at most `max_distance` ([`DEFAULT_MAX_DISTANCE`] by default, 0 to
+/// [`MAX_DISTANCE_LIMIT`] allowed, anything else is an `invalid_argument` error). Empty when
+/// there is no index.
+pub fn duplicate_groups(
+    cache_dir: &Path,
+    max_distance: Option<i64>,
+) -> Result<Vec<Vec<i64>>, QueryError> {
+    let max_distance = match max_distance {
+        None => DEFAULT_MAX_DISTANCE,
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|value| *value <= MAX_DISTANCE_LIMIT)
+            .ok_or_else(|| {
+                QueryError::InvalidArgument(format!(
+                    "maxDistance must be between 0 and {MAX_DISTANCE_LIMIT}, got {value}"
+                ))
+            })?,
+    };
+    let Some(index) = IndexStore::open_read_only(cache_dir)? else {
+        return Ok(Vec::new());
+    };
+    Ok(hash::group_duplicates(&index.all_hashes()?, max_distance))
+}
+
+#[cfg(test)]
+mod tests;

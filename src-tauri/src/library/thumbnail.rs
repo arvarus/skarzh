@@ -50,6 +50,13 @@ pub fn file_name(key: &str) -> String {
     format!("{key}.{EXTENSION}")
 }
 
+/// Tells whether `name` has exactly the shape of a stored thumbnail, `<32 lower-case hex>.jpg`:
+/// no separator, no `..`, no temporary suffix. A name that passes can be joined to the
+/// thumbnails folder without leaving it.
+pub fn is_thumbnail_file_name(name: &str) -> bool {
+    is_managed_file_name(name) && !name.ends_with(TEMP_SUFFIX)
+}
+
 /// Tells whether a file name in the thumbnails folder was written by this module (a thumbnail or
 /// the leftover of an interrupted write), as opposed to a foreign file that must be left alone.
 pub fn is_managed_file_name(name: &str) -> bool {
@@ -224,6 +231,11 @@ mod tests {
         let key = key("x", 1, 2);
         assert!(is_managed_file_name(&file_name(&key)));
         assert!(is_managed_file_name(&format!("{}.tmp", file_name(&key))));
+        assert!(is_thumbnail_file_name(&file_name(&key)));
+        assert!(!is_thumbnail_file_name(&format!("{}.tmp", file_name(&key))));
+        assert!(!is_thumbnail_file_name(&format!("..\\{}", file_name(&key))));
+        assert!(!is_thumbnail_file_name(&format!("sub/{}", file_name(&key))));
+        assert!(!is_thumbnail_file_name(""));
         assert!(!is_managed_file_name("notes.txt"));
         assert!(!is_managed_file_name("photo.jpg"));
         assert!(!is_managed_file_name(&format!("{}.png", key)));

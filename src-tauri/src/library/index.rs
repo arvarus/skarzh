@@ -15,7 +15,7 @@ use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Serialize, Serializer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -170,6 +170,36 @@ impl IndexStore {
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Opens the index of a session cache directory for reading only, for the short-lived
+    /// connections of the queries (they work while a scan writes, thanks to the WAL mode).
+    ///
+    /// Never creates anything: returns `None` when there is no index file yet, and also when the
+    /// file is not at the current schema version yet (empty file just created by a scan that is
+    /// starting, or an older schema that the next scan will migrate), so that such an index reads
+    /// as empty. A newer schema is an error.
+    pub fn open_read_only(cache_dir: &Path) -> Result<Option<Self>, LibraryError> {
+        let path = index_path(cache_dir);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let store = Self { conn };
+        let found = store.schema_version()?;
+        if found > SCHEMA_VERSION {
+            return Err(LibraryError::SchemaTooNew {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        Ok((found == SCHEMA_VERSION).then_some(store))
     }
 
     fn migrate(&self) -> Result<(), LibraryError> {
@@ -422,6 +452,42 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = IndexStore::open_in(&tmp.path().join("cache")).unwrap();
         (tmp, store)
+    }
+
+    #[test]
+    fn read_only_open_never_creates_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        assert!(IndexStore::open_read_only(&cache).unwrap().is_none());
+        assert!(!cache.exists());
+        // An empty file (what a scan that is starting may leave) reads as "no index".
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(index_path(&cache), b"").unwrap();
+        assert!(IndexStore::open_read_only(&cache).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_only_open_reads_while_a_writer_is_open_and_cannot_write() {
+        let (tmp, writer) = open_temp();
+        writer.upsert(&image(r"C:\a.jpg")).unwrap();
+        let reader = IndexStore::open_read_only(&tmp.path().join("cache"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.count().unwrap(), 1);
+        assert!(reader.upsert(&image(r"C:\b.jpg")).is_err());
+        reader.close().unwrap();
+        writer.close().unwrap();
+        // Everything is released: the folder can be deleted.
+        fs::remove_dir_all(tmp.path().join("cache")).unwrap();
+    }
+
+    #[test]
+    fn read_only_open_refuses_a_newer_schema() {
+        let (tmp, store) = open_temp();
+        store.conn.pragma_update(None, "user_version", 99).unwrap();
+        store.close().unwrap();
+        let error = IndexStore::open_read_only(&tmp.path().join("cache")).unwrap_err();
+        assert_eq!(error.code(), "index_schema_too_new");
     }
 
     #[test]
