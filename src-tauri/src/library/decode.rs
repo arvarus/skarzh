@@ -14,9 +14,11 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use super::error::ImageError;
 use super::exif::{self, ExifInfo};
 
-/// Images with more pixels than this are refused (an error is recorded) instead of risking an
-/// out-of-memory abort.
-pub const MAX_PIXELS: u64 = 200_000_000;
+/// Images with more pixels than this (100 megapixels, which still covers large panoramas) are
+/// refused (an error is recorded) instead of risking an out-of-memory abort: with
+/// `panic = "abort"` and one decoded image per worker (cores - 1), the worst case is about
+/// `workers * 4 bytes * MAX_PIXELS`.
+pub const MAX_PIXELS: u64 = 100_000_000;
 
 /// Upper bound of the memory a decoder may allocate.
 const MAX_ALLOC_BYTES: u64 = 1 << 30;
@@ -184,6 +186,59 @@ mod tests {
                 height: 30
             }
         );
+    }
+
+    /// A PNG that is only a signature, an IHDR chunk announcing `width` x `height` pixels and an empty
+    /// IDAT chunk: enough for the size check, which happens before any pixel is decoded.
+    fn png_header_only(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut body = name.to_vec();
+            body.extend_from_slice(data);
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+            out
+        }
+        let mut header = Vec::new();
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]); // 8 bits, RGB, no interlace
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.extend(chunk(b"IHDR", &header));
+        bytes.extend(chunk(b"IDAT", &[]));
+        bytes
+    }
+
+    #[test]
+    fn the_pixel_limit_is_100_megapixels() {
+        assert_eq!(MAX_PIXELS, 100_000_000);
+        // 12000 x 9000 is 108 megapixels: refused before decoding.
+        let error = decode_bytes(png_header_only(12_000, 9_000)).unwrap_err();
+        assert_eq!(
+            error,
+            ImageError::TooLarge {
+                width: 12_000,
+                height: 9_000
+            }
+        );
+        // 10000 x 10000 is exactly the limit: accepted by the size check (the missing pixel data
+        // then makes the decoding itself fail, which is a different error).
+        let error = decode_bytes(png_header_only(10_000, 10_000)).unwrap_err();
+        assert!(!matches!(error, ImageError::TooLarge { .. }), "{error:?}");
     }
 
     #[test]
