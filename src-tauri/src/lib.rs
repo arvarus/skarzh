@@ -100,6 +100,7 @@ fn preview_path_template(template: String) -> Result<String, SessionError> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let root = app.path().app_local_data_dir()?;
             app.manage(SessionState::new(SessionStore::new(root)));

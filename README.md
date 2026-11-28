@@ -4,7 +4,7 @@ Desktop photo tool built with [Tauri 2](https://tauri.app) (Rust backend, system
 
 Target platform: Windows (macOS possibly later).
 
-> Status: project skeleton. The window shows the application name and version, read from the Rust backend through a Tauri command. Features are added in later tickets.
+> Status: early development. The window offers the session screens (first-run setup, continue or start a new session); scanning, thumbnails and the review screens are added in later tickets.
 
 ## Prerequisites (Windows)
 
@@ -141,6 +141,35 @@ A template is a relative path built from literal text and tokens, for example `{
 
 Applying a template to real files is not implemented yet.
 
+## User interface
+
+Every launch starts from `session_status` (a full reload of the window does too), then shows one of these screens:
+
+| Status       | Screen                                                                                                                                                   |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (reading)    | A short loading message. If `session_status` fails, an error with a **Try again** button.                                                                |
+| `none`       | The **setup wizard** (first run, or after a reset).                                                                                                      |
+| `existing`   | A summary of the previous session (input folders, output folder, path template, creation date) and two choices: **Continue session** or **New session**. |
+| `unreadable` | An explanation that the previous session cannot be resumed (corrupted, or written by a newer version), with **New session** as the only choice.          |
+
+- **Setup wizard**: add one or more input folders (native folder picker, several folders at once, duplicates ignored, each one removable), choose the output folder (it is created when missing), and edit the path template (suggested: `{year}/{month}/{filename}`). The template is checked as you type with `validate_path_template` / `preview_path_template`: the error of the current rule is shown, or a preview built from the sample photo. The tokens are listed and can be inserted at the caret. **Create session** is disabled until there is at least one input folder, an output folder and a valid template. A refusal by `session_create` (`input_not_found`, `nested_inputs`, `output_inside_input`...) is shown next to the field it is about.
+- **New session** always asks for a confirmation that lists what is deleted (the settings, the thumbnails cache, the computed hashes, the scan data) and states that the photos in the input and output folders are never touched. Cancelling keeps the session; confirming calls `session_reset` and opens the wizard.
+- **Session ready**: after creating or continuing a session, a placeholder screen shows its summary. The screens that use the session come in later tickets.
+
+The native folder picker comes from `tauri-plugin-dialog`; the only permission granted to the window for it is `dialog:allow-open` (see `src-tauri/capabilities/default.json`).
+
+### Languages
+
+The interface is ready for several languages but only English is shipped. No user-facing text is written in a component: every string comes from a message catalogue through `t()` (plain message) or `tn()` (message with plural forms), from `$lib/i18n`. Dates go through `formatDateTime()` (`Intl.DateTimeFormat`) and plurals through `Intl.PluralRules`. The raw `message` of a backend error is never displayed: `src/lib/errors.ts` maps each error `code` (all the codes listed above, a test checks it against this README) to a message key, and an unknown code falls back to a generic message.
+
+To add a language, for example French:
+
+1. Create `src/lib/i18n/locales/fr.ts` exporting a `PartialCatalogue` (`import type { PartialCatalogue } from "../catalogue"`) with the same keys as `en.ts`. A key that does not exist in `en.ts` is a type error, and a message left out falls back to English. A message with plural forms is an object (`{ one: "...", other: "..." }`) using the categories of the language.
+2. Register it in `src/lib/i18n/locales/index.ts` (`export const catalogues = { en, fr }`).
+3. Switch to it with `setLocale("fr")` from `$lib/i18n`. There is no language switcher and no detection of the system language yet.
+
+When adding a message: add the key to `en.ts` first (it defines the `MessageKey` type), then use it. `{name}` placeholders are replaced by the parameters of the call; a placeholder without a parameter is left as written (the template tokens such as `{filename}` are plain text in the messages that mention them).
+
 ## Continuous integration and releases
 
 GitHub Actions workflows (`.github/workflows/`):
@@ -153,7 +182,7 @@ The release workflow needs a `RELEASE_PLEASE_TOKEN` repository secret (a fine-gr
 
 ## Project layout
 
-- `src/`: Svelte front end (`routes/` for pages, `lib/` for shared code and its tests).
+- `src/`: Svelte front end. `routes/` holds the single page (the startup screens), `lib/` the typed backend wrappers (`session.ts`), the state classes (`session-flow.svelte.ts`, `wizard.svelte.ts`), `errors.ts`, `i18n/` (catalogues and helpers) and `components/`; tests sit next to the code (`*.test.ts`), shared test helpers in `test/`.
 - `src-tauri/`: Rust backend (`src/lib.rs` holds the commands, `src/session/` the session logic, `tauri.conf.json` the app configuration, `capabilities/` the permissions granted to the front end).
 
 ## License
