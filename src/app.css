@@ -1,0 +1,177 @@
+/* Global styles: design tokens (light and dark) and the few elements shared by every screen. */
+
+:root {
+  color-scheme: light dark;
+
+  --bg: #f5f5f7;
+  --surface: #ffffff;
+  --surface-muted: #eef0f3;
+  --text: #1b1d21;
+  --text-muted: #5a606b;
+  --border: #c9ced6;
+  --accent: #1f5fd1;
+  --accent-hover: #174aa6;
+  --accent-text: #ffffff;
+  --danger: #b3261e;
+  --danger-hover: #8c1d17;
+  --danger-bg: #fdecea;
+  --success: #1b6e3c;
+  --focus: #1f5fd1;
+
+  --radius: 8px;
+  --gap: 16px;
+
+  font-family:
+    "Segoe UI",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text);
+  background-color: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1e22;
+    --surface: #26292e;
+    --surface-muted: #2f3339;
+    --text: #eceef1;
+    --text-muted: #a4abb6;
+    --border: #454b54;
+    --accent: #6ea0ff;
+    --accent-hover: #8db3ff;
+    --accent-text: #0d1b36;
+    --danger: #ff8a80;
+    --danger-hover: #ffaaa3;
+    --danger-bg: #3d2523;
+    --success: #6fd495;
+    --focus: #8db3ff;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.25;
+  margin: 0;
+}
+
+h1 {
+  font-size: 1.6rem;
+}
+
+h2 {
+  font-size: 1.1rem;
+}
+
+p {
+  margin: 0;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Headings receive the focus when a screen changes, without a visible ring. */
+[tabindex="-1"]:focus {
+  outline: none;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  min-height: 36px;
+  padding: 6px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: var(--surface-muted);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+button.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button.danger:hover:not(:disabled) {
+  background: var(--danger-hover);
+  border-color: var(--danger-hover);
+}
+
+input[type="text"] {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+/* Shared page frame: a centered column that scrolls with the window. */
+.screen {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 28px 24px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}

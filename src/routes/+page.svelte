@@ -1,57 +1,55 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { fetchAppInfo, formatAppInfo } from "$lib/app-info";
+  import ConfirmResetDialog from "$lib/components/ConfirmResetDialog.svelte";
+  import LoadingScreen from "$lib/components/LoadingScreen.svelte";
+  import ReadyScreen from "$lib/components/ReadyScreen.svelte";
+  import StartupScreen from "$lib/components/StartupScreen.svelte";
+  import StatusErrorScreen from "$lib/components/StatusErrorScreen.svelte";
+  import UnreadableScreen from "$lib/components/UnreadableScreen.svelte";
+  import Wizard from "$lib/components/Wizard.svelte";
+  import { SessionFlow } from "$lib/session-flow.svelte";
 
-  let appInfo = $state("");
-  let error = $state("");
+  // A full reload always starts again here, from `session_status`.
+  const flow = new SessionFlow();
 
-  onMount(async () => {
-    try {
-      appInfo = formatAppInfo(await fetchAppInfo());
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
-    }
+  onMount(() => {
+    void flow.start();
   });
+
+  const screen = $derived(flow.screen);
 </script>
 
-<main class="container">
-  <h1>skarzh</h1>
-  {#if error}
-    <p class="error">Could not reach the backend: {error}</p>
+<main>
+  {#if screen.kind === "loading"}
+    <LoadingScreen />
+  {:else if screen.kind === "error"}
+    <StatusErrorScreen error={screen.error} onRetry={() => flow.retry()} />
+  {:else if screen.kind === "wizard"}
+    <Wizard onCreated={(session) => flow.sessionCreated(session)} />
+  {:else if screen.kind === "startup"}
+    <StartupScreen
+      summary={screen.summary}
+      pathTemplate={screen.pathTemplate}
+      resuming={flow.resuming}
+      resumeError={flow.resumeError}
+      onResume={() => flow.resume()}
+      onNewSession={() => flow.requestReset()}
+    />
+  {:else if screen.kind === "unreadable"}
+    <UnreadableScreen
+      reason={screen.reason}
+      onNewSession={() => flow.requestReset()}
+    />
   {:else}
-    <p>{appInfo}</p>
+    <ReadyScreen session={screen.session} />
+  {/if}
+
+  {#if flow.confirmingReset}
+    <ConfirmResetDialog
+      pending={flow.resetting}
+      error={flow.resetError}
+      onConfirm={() => flow.confirmReset()}
+      onCancel={() => flow.cancelReset()}
+    />
   {/if}
 </main>
-
-<style>
-  :root {
-    font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-    font-size: 16px;
-    line-height: 24px;
-    font-weight: 400;
-    color: #0f0f0f;
-    background-color: #f6f6f6;
-    font-synthesis: none;
-    text-rendering: optimizeLegibility;
-  }
-
-  .container {
-    padding-top: 10vh;
-    text-align: center;
-  }
-
-  .error {
-    color: #b00020;
-  }
-
-  @media (prefers-color-scheme: dark) {
-    :root {
-      color: #f6f6f6;
-      background-color: #2f2f2f;
-    }
-
-    .error {
-      color: #ff6b81;
-    }
-  }
-</style>
