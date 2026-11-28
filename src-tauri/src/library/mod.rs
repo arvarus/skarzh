@@ -1,0 +1,106 @@
+//! The library: the images found in the session's input folders and what is derived from them.
+//!
+//! For every supported image (JPEG, PNG, WebP, TIFF; extensions `.jpg .jpeg .png .webp .tif
+//! .tiff`, case-insensitive) the [`pipeline`] records in an index database: size, modification
+//! time, pixel size, format, EXIF fields (date taken, camera make and model, orientation), the
+//! thumbnail file name, a 64-bit perceptual hash and, when the file could not be processed, an
+//! error text. Duplicates are found by grouping images whose hashes are close
+//! ([`hash::group_duplicates`]).
+//!
+//! Everything is plain Rust, independent of Tauri, and takes directory paths as parameters:
+//!
+//! - [`scan`]: walks the inputs (read only, links skipped) and lists the supported files.
+//! - [`exif`]: reads the few EXIF fields, tolerating missing or garbage data.
+//! - [`decode`]: opens an image with size limits and applies its EXIF orientation.
+//! - [`thumbnail`]: renders and stores the thumbnails (256 px, JPEG quality 80), named by a
+//!   stable key derived from the path, modification time and size.
+//! - [`hash`]: dHash (gradient, 8x8) as a `u64`, Hamming distance and duplicate grouping.
+//! - [`index`]: the SQLite store, `<session>/cache/index.db`.
+//! - [`pipeline`]: orchestrates all of it incrementally, in parallel, with cancellation and
+//!   progress reporting.
+//! - [`job`]: runs the pipeline in the background, one job at a time, with a status, throttled
+//!   progress events and a safe way to cancel it before a session reset.
+//! - [`query`]: the reads behind the commands (statistics, pages of images with their thumbnail
+//!   path, duplicate groups) on short-lived read-only connections.
+//!
+//! # Where things live
+//!
+//! Everything is derived data and lives under the session directory (see
+//! [`SessionPaths`](crate::session::SessionPaths)): the index in `cache/index.db`, the thumbnails
+//! in `thumbnails/<key>.jpg`. The input folders are only ever read. The index must be closed
+//! ([`index::IndexStore::close`] or dropped) before the session is reset, and the pipeline must
+//! be cancelled and finished first, otherwise they would recreate files in the directory being
+//! wiped.
+//!
+//! # Incremental rules
+//!
+//! A row whose path, size and modification time are unchanged is reused as is (no decoding, no
+//! hashing), provided its thumbnail file still exists. A changed file is recomputed. A row whose
+//! file is no longer found is deleted together with its thumbnail, except below an input folder
+//! or sub folder that could not be read this time. A file that cannot be processed gets an
+//! `error` recorded and never aborts the run.
+
+pub mod decode;
+pub mod error;
+pub mod exif;
+pub mod hash;
+pub mod index;
+pub mod job;
+pub mod pipeline;
+pub mod query;
+pub mod scan;
+pub mod thumbnail;
+
+#[cfg(test)]
+pub(crate) mod testutil;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Serialize;
+
+pub use error::{ImageError, LibraryError};
+pub use hash::{DEFAULT_MAX_DISTANCE, group_duplicates, hamming};
+pub use index::{Counts, ImageData, ImageRecord, IndexStore, SortKey};
+pub use job::{LibraryJob, ScanStatus};
+pub use pipeline::{Options, Summary, run, run_in_dirs};
+pub use scan::ScanWarning;
+
+/// Cooperative cancellation flag, cheap to clone and shared between the thread that runs a job
+/// and the one that stops it.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the work to stop as soon as possible.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The step a run is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    /// Walking the folders: `done` files found, `total` unknown.
+    Scanning,
+    /// Decoding, thumbnails, hashes and index updates: `done` of `total` files handled.
+    Indexing,
+}
+
+/// A progress report of a run. `done` never decreases within a phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Progress {
+    pub phase: Phase,
+    pub done: u64,
+    /// `None` while it is not known yet (the scanning phase).
+    pub total: Option<u64>,
+}

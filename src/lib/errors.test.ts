@@ -9,38 +9,46 @@ import {
 import { en } from "./i18n/locales/en";
 
 /**
- * The error codes documented in the README: the first cell of each row of the two code tables
- * ("Error codes" and "Path template"), where the codes are in backticks.
+ * The error codes documented in the README: the first cell of each row of the three code tables
+ * ("Error codes", "Path template" and "Library error codes"), where the codes are in backticks.
  */
 function readmeErrorCodes(): string[] {
   const readme = readFileSync(
     new URL("../../README.md", import.meta.url),
     "utf8",
   );
-  const start = readme.indexOf("`session_create` validates");
-  const end = readme.indexOf("Applying a template");
-  expect(start).toBeGreaterThan(-1);
-  expect(end).toBeGreaterThan(start);
+  const sections: [string, string][] = [
+    ["`session_create` validates", "Applying a template"],
+    ["### Library error codes", "\n##"],
+  ];
 
-  const codes: string[] = [];
-  for (const line of readme.slice(start, end).split("\n")) {
-    const firstCell = /^\|([^|]*)\|/.exec(line)?.[1] ?? "";
-    for (const [, token] of firstCell.matchAll(/`([^`]+)`/g)) {
-      if (/^[a-z][a-z_]*$/.test(token) && token !== "template_*") {
-        codes.push(token);
+  const codes = new Set<string>();
+  for (const [from, until] of sections) {
+    const start = readme.indexOf(from);
+    expect(start, from).toBeGreaterThan(-1);
+    const end = readme.indexOf(until, start + from.length);
+    expect(end, until).toBeGreaterThan(start);
+    for (const line of readme.slice(start, end).split("\n")) {
+      const firstCell = /^\|([^|]*)\|/.exec(line)?.[1] ?? "";
+      for (const [, token] of firstCell.matchAll(/`([^`]+)`/g)) {
+        if (/^[a-z][a-z_]*$/.test(token) && token !== "template_*") {
+          codes.add(token);
+        }
       }
     }
   }
-  return codes;
+  return [...codes];
 }
 
 describe("error messages", () => {
   const documented = readmeErrorCodes();
 
   it("finds the documented codes (sanity check of the README parser)", () => {
-    expect(documented.length).toBeGreaterThanOrEqual(34);
+    expect(documented.length).toBeGreaterThanOrEqual(40);
     expect(documented).toContain("input_not_found");
     expect(documented).toContain("template_too_long");
+    expect(documented).toContain("scan_already_running");
+    expect(documented).toContain("index_schema_too_new");
   });
 
   it("has a message key for every error code listed in the README", () => {

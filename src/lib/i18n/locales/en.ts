@@ -149,6 +149,15 @@ export const en = {
     "For safety, skarzh refused to delete the session data. Nothing was deleted.",
   "error.io":
     "A file system error occurred. Check that the application data folder is accessible, then try again.",
+  "error.scan_already_running": "A scan is already running.",
+  "error.scan_cancel_timeout":
+    "The running scan did not stop in time. Nothing was deleted: try again in a moment.",
+  "error.index_database":
+    "The photo index could not be read or written. Try again, or start a new session.",
+  "error.index_schema_too_new":
+    "The photo index was created by a newer version of skarzh.",
+  "error.invalid_argument": "A value sent to the application is out of range.",
+  "error.internal_error": "An unexpected error occurred. Please try again.",
   "error.template_invalid": "The path template is not valid.",
   "error.template_empty": "The path template is empty.",
   "error.template_unknown_token":

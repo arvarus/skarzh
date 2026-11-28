@@ -1,0 +1,596 @@
+use std::fs::File;
+use std::time::SystemTime;
+
+use image::imageops::{self, FilterType};
+
+use super::*;
+use crate::library::hash::{DEFAULT_MAX_DISTANCE, group_duplicates};
+use crate::library::index::{ImageRecord, SortKey};
+use crate::library::testutil::{
+    ExifSpec, blob_image, png_bytes, snapshot, write_jpeg, write_jpeg_with_exif, write_png,
+};
+use crate::session::SessionPaths;
+
+/// A tree of inputs and a session directory, both under one temporary directory.
+struct Fixture {
+    tmp: tempfile::TempDir,
+    inputs: PathBuf,
+    paths: SessionPaths,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let inputs = tmp.path().join("inputs");
+        fs::create_dir_all(&inputs).unwrap();
+        let paths = SessionPaths::new(tmp.path().join("appdata"));
+        Self { tmp, inputs, paths }
+    }
+
+    /// Six images: a photo with EXIF, a smaller recompressed copy of it, a PNG, a small photo,
+    /// a file with garbage content and a truncated PNG; plus a text file that is not an image.
+    fn populate(&self) {
+        let original = blob_image(800, 600, 1);
+        write_jpeg_with_exif(
+            &self.inputs.join("a.jpg"),
+            &original,
+            &ExifSpec {
+                make: Some("Canon"),
+                model: Some("Canon EOS R6"),
+                date_original: Some("2024:07:14 10:30:05"),
+                ..ExifSpec::default()
+            },
+        );
+        let copy = imageops::resize(&original, 400, 300, FilterType::Triangle);
+        write_jpeg(&self.inputs.join("sub").join("b.jpg"), &copy);
+        write_png(
+            &self.inputs.join("sub").join("c.PNG"),
+            &blob_image(300, 200, 2),
+        );
+        write_jpeg(
+            &self.inputs.join("sub").join("deeper").join("d.jpeg"),
+            &blob_image(100, 80, 3),
+        );
+        fs::write(self.inputs.join("corrupt.jpg"), b"this is not an image").unwrap();
+        let mut truncated = png_bytes(&blob_image(64, 64, 4));
+        truncated.truncate(truncated.len() / 2);
+        fs::write(self.inputs.join("truncated.png"), truncated).unwrap();
+        fs::write(self.inputs.join("notes.txt"), b"not an image").unwrap();
+    }
+
+    fn thumbnails(&self) -> PathBuf {
+        self.paths.thumbnails_dir()
+    }
+
+    fn run(&self, cancel: &CancelToken) -> Summary {
+        self.run_with(cancel, &mut |_| {})
+    }
+
+    fn run_with(&self, cancel: &CancelToken, on_progress: &mut dyn FnMut(Progress)) -> Summary {
+        run_in_dirs(
+            std::slice::from_ref(&self.inputs),
+            &self.paths.cache_dir(),
+            &self.thumbnails(),
+            &Options { threads: Some(2) },
+            cancel,
+            on_progress,
+        )
+        .unwrap()
+    }
+
+    fn open_index(&self) -> IndexStore {
+        IndexStore::open_in(&self.paths.cache_dir()).unwrap()
+    }
+
+    fn thumbnail_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.thumbnails())
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn record(&self, name: &str) -> ImageRecord {
+        let path = name
+            .split('/')
+            .fold(self.inputs.clone(), |path, part| path.join(part))
+            .to_string_lossy()
+            .into_owned();
+        self.open_index().get_by_path(&path).unwrap().unwrap()
+    }
+}
+
+fn set_mtime(path: &Path, mtime: SystemTime) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+fn in_a_minute() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(60)
+}
+
+#[test]
+fn first_run_indexes_everything() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!(
+        summary,
+        Summary {
+            found: 6,
+            new: 6,
+            updated: 0,
+            unchanged: 0,
+            removed: 0,
+            failed: 2,
+            cancelled: false,
+            thumbnails_written: 4,
+            warnings: Vec::new(),
+        }
+    );
+
+    let index = fixture.open_index();
+    let counts = index.counts().unwrap();
+    assert_eq!((counts.total, counts.failed, counts.hashed), (6, 2, 4));
+    assert_eq!(fixture.thumbnail_files().len(), 4);
+
+    let a = fixture.record("a.jpg");
+    assert_eq!((a.width, a.height), (Some(800), Some(600)));
+    assert_eq!(a.format.as_deref(), Some("jpeg"));
+    assert_eq!(a.date_taken.as_deref(), Some("2024-07-14T10:30:05"));
+    assert_eq!(a.camera_model.as_deref(), Some("Canon EOS R6"));
+    assert!(a.error.is_none());
+    let thumbnail = image::open(fixture.thumbnails().join(a.thumbnail.as_ref().unwrap())).unwrap();
+    assert_eq!((thumbnail.width(), thumbnail.height()), (256, 192));
+    let png = fixture.record("sub/c.PNG");
+    assert_eq!(png.format.as_deref(), Some("png"));
+    assert_eq!(png.date_taken, None);
+
+    let corrupt = fixture.record("corrupt.jpg");
+    assert!(
+        corrupt
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("unsupported_format:")
+    );
+    assert_eq!((corrupt.data.thumbnail, corrupt.data.dhash), (None, None));
+    let truncated = fixture.record("truncated.png");
+    let reason = truncated.error.as_deref().unwrap();
+    assert!(
+        reason.starts_with("decode:") || reason.starts_with("io:"),
+        "{reason}"
+    );
+    assert!(truncated.thumbnail.is_none() && truncated.dhash.is_none());
+
+    // The photo and its recompressed copy are the only duplicates.
+    let groups = group_duplicates(&index.all_hashes().unwrap(), DEFAULT_MAX_DISTANCE);
+    let mut pair = vec![a.id, fixture.record("sub/b.jpg").id];
+    pair.sort();
+    assert_eq!(groups, vec![pair]);
+
+    let by_date = index.list(SortKey::DateTaken, 0, 10).unwrap();
+    assert_eq!(by_date[0].id, a.id);
+}
+
+#[test]
+fn a_second_run_does_nothing() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let rows_before = fixture.open_index().list(SortKey::Path, 0, 100).unwrap();
+    let thumbnails_before = snapshot(&fixture.thumbnails());
+    let inputs_before = snapshot(&fixture.inputs);
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!(summary.found, 6);
+    assert_eq!(summary.unchanged, 6);
+    assert_eq!(
+        (
+            summary.new,
+            summary.updated,
+            summary.removed,
+            summary.failed
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(summary.thumbnails_written, 0);
+    assert!(!summary.cancelled);
+
+    // Same rows (scan times included: nothing was recomputed), same thumbnail files with the same
+    // modification times, inputs untouched.
+    assert_eq!(
+        fixture.open_index().list(SortKey::Path, 0, 100).unwrap(),
+        rows_before
+    );
+    assert_eq!(snapshot(&fixture.thumbnails()), thumbnails_before);
+    assert_eq!(snapshot(&fixture.inputs), inputs_before);
+}
+
+#[test]
+fn the_input_folders_are_never_written() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let before = snapshot(&fixture.inputs);
+    fixture.run(&CancelToken::new());
+    assert_eq!(snapshot(&fixture.inputs), before);
+    // Everything derived lives in the session directory.
+    assert!(fixture.paths.cache_dir().join("index.db").is_file());
+    assert!(!fixture.thumbnail_files().is_empty());
+}
+
+#[test]
+fn a_modified_file_is_recomputed_and_its_old_thumbnail_removed() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let before = fixture.record("sub/c.PNG");
+    let old_thumbnail = before.thumbnail.clone().unwrap();
+
+    let path = fixture.inputs.join("sub").join("c.PNG");
+    write_png(&path, &blob_image(300, 200, 77));
+    set_mtime(&path, in_a_minute());
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!((summary.new, summary.updated, summary.unchanged), (0, 1, 5));
+    assert_eq!(summary.thumbnails_written, 1);
+    let after = fixture.record("sub/c.PNG");
+    assert_eq!(after.id, before.id);
+    assert_ne!(after.dhash, before.dhash);
+    assert_ne!(after.thumbnail.as_deref(), Some(old_thumbnail.as_str()));
+    let files = fixture.thumbnail_files();
+    assert!(files.contains(after.thumbnail.as_ref().unwrap()));
+    assert!(!files.contains(&old_thumbnail));
+    assert_eq!(files.len(), 4);
+}
+
+#[test]
+fn a_fixed_file_loses_its_error_and_a_broken_one_gets_one() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    // An unchanged broken file is not retried.
+    let again = fixture.run(&CancelToken::new());
+    assert_eq!((again.failed, again.unchanged), (0, 6));
+
+    let corrupt = fixture.inputs.join("corrupt.jpg");
+    write_jpeg(&corrupt, &blob_image(50, 50, 8));
+    set_mtime(&corrupt, in_a_minute());
+    let d = fixture.inputs.join("sub").join("deeper").join("d.jpeg");
+    fs::write(&d, b"now broken").unwrap();
+    set_mtime(&d, in_a_minute());
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!((summary.updated, summary.failed), (2, 1));
+    assert!(fixture.record("corrupt.jpg").error.is_none());
+    assert!(fixture.record("corrupt.jpg").thumbnail.is_some());
+    let broken = fixture.record("sub/deeper/d.jpeg");
+    assert!(broken.error.is_some());
+    assert_eq!((broken.data.thumbnail, broken.data.dhash), (None, None));
+    // The thumbnail of the file that broke is gone, the fixed one has its own.
+    assert_eq!(fixture.thumbnail_files().len(), 4);
+}
+
+#[test]
+fn deleted_files_are_pruned_with_their_thumbnail() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let b = fixture.record("sub/b.jpg");
+    let b_thumbnail = b.thumbnail.clone().unwrap();
+    fs::remove_file(fixture.inputs.join("sub").join("b.jpg")).unwrap();
+    fs::remove_file(fixture.inputs.join("corrupt.jpg")).unwrap();
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!(
+        (summary.found, summary.removed, summary.unchanged),
+        (4, 2, 4)
+    );
+    let index = fixture.open_index();
+    assert!(index.get(b.id).unwrap().is_none());
+    assert_eq!(index.count().unwrap(), 4);
+    assert!(!fixture.thumbnail_files().contains(&b_thumbnail));
+    assert_eq!(fixture.thumbnail_files().len(), 3);
+}
+
+#[test]
+fn an_unreachable_input_keeps_its_rows() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let other = fixture.tmp.path().join("other");
+    write_jpeg(&other.join("x.jpg"), &blob_image(60, 40, 5));
+    let inputs = [fixture.inputs.clone(), other.clone()];
+    let run = || {
+        run_in_dirs(
+            &inputs,
+            &fixture.paths.cache_dir(),
+            &fixture.thumbnails(),
+            &Options::default(),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap()
+    };
+    assert_eq!(run().new, 7);
+
+    // The folder goes away (an unplugged drive, say): nothing is forgotten.
+    let moved = fixture.tmp.path().join("moved");
+    fs::rename(&other, &moved).unwrap();
+    let summary = run();
+    assert_eq!(
+        (summary.found, summary.removed, summary.unchanged),
+        (6, 0, 6)
+    );
+    assert_eq!(summary.warnings.len(), 1);
+    assert_eq!(summary.warnings[0].path(), other.to_string_lossy());
+    assert_eq!(fixture.open_index().count().unwrap(), 7);
+    assert_eq!(fixture.thumbnail_files().len(), 5);
+
+    // When it is back, the rows are reused.
+    fs::rename(&moved, &other).unwrap();
+    let summary = run();
+    assert_eq!((summary.new, summary.unchanged, summary.removed), (0, 7, 0));
+    assert!(summary.warnings.is_empty());
+}
+
+#[test]
+fn a_missing_thumbnail_file_is_regenerated() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let a = fixture.record("a.jpg");
+    let name = a.thumbnail.clone().unwrap();
+    fs::remove_file(fixture.thumbnails().join(&name)).unwrap();
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!((summary.updated, summary.unchanged), (1, 5));
+    assert_eq!(summary.thumbnails_written, 1);
+    assert!(fixture.thumbnails().join(&name).is_file());
+    assert_eq!(fixture.record("a.jpg").dhash, a.dhash);
+}
+
+#[test]
+fn stray_thumbnail_files_are_swept_but_foreign_files_are_kept() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let orphan = format!("{}.jpg", "0".repeat(32));
+    fs::write(fixture.thumbnails().join(&orphan), b"x").unwrap();
+    fs::write(fixture.thumbnails().join(format!("{orphan}.tmp")), b"x").unwrap();
+    fs::write(fixture.thumbnails().join("keep-me.txt"), b"x").unwrap();
+
+    fixture.run(&CancelToken::new());
+    let files = fixture.thumbnail_files();
+    assert!(!files.contains(&orphan));
+    assert!(files.contains(&"keep-me.txt".to_string()));
+    assert_eq!(files.len(), 5);
+}
+
+#[test]
+fn cancelling_before_the_work_starts_leaves_the_index_alone() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let summary = fixture.run_with(&cancel, &mut |progress| {
+        if progress.phase == Phase::Indexing {
+            token.cancel();
+        }
+    });
+    assert!(summary.cancelled);
+    assert_eq!(summary.found, 6);
+    assert_eq!((summary.new, summary.removed), (0, 0));
+    assert_eq!(fixture.open_index().count().unwrap(), 0);
+    assert!(fixture.thumbnail_files().is_empty());
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!((summary.new, summary.cancelled), (6, false));
+}
+
+#[test]
+fn cancelling_while_scanning_stops_the_walk() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let summary = fixture.run(&cancel);
+    assert!(summary.cancelled);
+    assert_eq!(summary.found, 0);
+    assert_eq!(fixture.open_index().count().unwrap(), 0);
+}
+
+#[test]
+fn cancelling_midway_keeps_a_consistent_index_that_a_new_run_completes() {
+    let fixture = Fixture::new();
+    for n in 0..150u64 {
+        write_jpeg(
+            &fixture.inputs.join(format!("{n:03}.jpg")),
+            &blob_image(300, 200, n),
+        );
+    }
+    // A row for a file that is gone must survive a cancelled run (nothing is pruned).
+    let cache_dir = fixture.paths.cache_dir();
+    let gone = fixture
+        .inputs
+        .join("gone.jpg")
+        .to_string_lossy()
+        .into_owned();
+    let store = IndexStore::open_in(&cache_dir).unwrap();
+    store
+        .upsert(&ImageData {
+            path: gone.clone(),
+            size: 1,
+            mtime_ns: 1,
+            ..ImageData::default()
+        })
+        .unwrap();
+    store.close().unwrap();
+
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let summary = run_in_dirs(
+        std::slice::from_ref(&fixture.inputs),
+        &cache_dir,
+        &fixture.thumbnails(),
+        &Options { threads: Some(1) },
+        &cancel,
+        &mut |progress| {
+            if progress.phase == Phase::Indexing && progress.done > 0 {
+                token.cancel();
+            }
+        },
+    )
+    .unwrap();
+    assert!(summary.cancelled);
+    assert!(summary.new > 0 && summary.new < 150, "new: {}", summary.new);
+    assert_eq!(summary.removed, 0);
+
+    // Every row written is complete and has its thumbnail; nothing else is on disk.
+    let index = fixture.open_index();
+    assert_eq!(index.count().unwrap(), summary.new + 1);
+    for row in index.list(SortKey::Path, 0, 1000).unwrap() {
+        if row.path == gone {
+            continue;
+        }
+        assert!(row.error.is_none() && row.dhash.is_some());
+        assert!(
+            fixture
+                .thumbnails()
+                .join(row.thumbnail.as_ref().unwrap())
+                .is_file()
+        );
+    }
+    assert_eq!(fixture.thumbnail_files().len() as u64, summary.new);
+    drop(index);
+
+    let done = fixture.run(&CancelToken::new());
+    assert!(!done.cancelled);
+    assert_eq!(done.unchanged, summary.new);
+    assert_eq!(done.new, 150 - summary.new);
+    assert_eq!(done.removed, 1);
+    assert_eq!(fixture.open_index().count().unwrap(), 150);
+    assert_eq!(fixture.thumbnail_files().len(), 150);
+}
+
+#[test]
+fn progress_is_monotonic_and_ends_complete() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let mut events = Vec::new();
+    fixture.run_with(&CancelToken::new(), &mut |progress| events.push(progress));
+
+    let first_indexing = events
+        .iter()
+        .position(|event| event.phase == Phase::Indexing)
+        .expect("an indexing event");
+    assert!(first_indexing > 0, "scanning events come first");
+    let (scanning, indexing) = events.split_at(first_indexing);
+    assert!(
+        scanning
+            .iter()
+            .all(|event| event.phase == Phase::Scanning && event.total.is_none())
+    );
+    assert!(indexing.iter().all(|event| event.phase == Phase::Indexing));
+    for phase in [scanning, indexing] {
+        assert!(
+            phase.windows(2).all(|pair| pair[0].done <= pair[1].done),
+            "{phase:?}"
+        );
+    }
+    assert_eq!(scanning.last().unwrap().done, 6);
+    let last = events.last().unwrap();
+    assert_eq!((last.done, last.total), (6, Some(6)));
+
+    // A run with nothing to do still reports both phases; `done` starts at the unchanged files.
+    let mut events = Vec::new();
+    fixture.run_with(&CancelToken::new(), &mut |progress| events.push(progress));
+    let last = events.last().unwrap();
+    assert_eq!(
+        (last.phase, last.done, last.total),
+        (Phase::Indexing, 6, Some(6))
+    );
+}
+
+#[test]
+fn an_empty_or_missing_input_is_not_an_error() {
+    let fixture = Fixture::new();
+    let missing = fixture.tmp.path().join("nowhere");
+    let summary = run_in_dirs(
+        &[fixture.inputs.clone(), missing.clone()],
+        &fixture.paths.cache_dir(),
+        &fixture.thumbnails(),
+        &Options::default(),
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((summary.found, summary.new), (0, 0));
+    assert_eq!(
+        summary.warnings,
+        [ScanWarning::InputMissing {
+            path: missing.to_string_lossy().into_owned()
+        }]
+    );
+}
+
+#[test]
+fn the_session_directory_can_be_deleted_after_a_run() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    fs::remove_dir_all(fixture.paths.dir()).unwrap();
+    assert!(!fixture.paths.dir().exists());
+    // The inputs are still there.
+    assert!(fixture.inputs.join("a.jpg").is_file());
+}
+
+/// Performance smoke test: `cargo test --release --lib perf -- --ignored --nocapture`.
+#[test]
+#[ignore = "slow: generates about 3000 JPEG files; run with --ignored (preferably --release)"]
+fn perf_smoke_3000_images() {
+    let fixture = Fixture::new();
+    let count = 3000u64;
+    let started = Instant::now();
+    for n in 0..count {
+        let dir = fixture.inputs.join(format!("d{:02}", n % 30));
+        write_jpeg(&dir.join(format!("{n:05}.jpg")), &blob_image(800, 600, n));
+    }
+    println!("generated {count} images in {:?}", started.elapsed());
+
+    let started = Instant::now();
+    let first = fixture.run(&CancelToken::new());
+    let first_time = started.elapsed();
+    println!("first run: {first_time:?} {first:?}");
+    assert_eq!((first.found, first.new, first.failed), (count, count, 0));
+
+    let started = Instant::now();
+    let second = fixture.run(&CancelToken::new());
+    let second_time = started.elapsed();
+    println!("second run: {second_time:?} {second:?}");
+    assert_eq!(
+        (second.unchanged, second.new, second.updated),
+        (count, 0, 0)
+    );
+    assert_eq!(second.thumbnails_written, 0);
+    assert!(second_time < first_time / 3);
+    assert!(second_time < Duration::from_secs(10));
+
+    let started = Instant::now();
+    let groups = group_duplicates(
+        &fixture.open_index().all_hashes().unwrap(),
+        DEFAULT_MAX_DISTANCE,
+    );
+    println!(
+        "grouping {count} hashes: {:?}, {} groups",
+        started.elapsed(),
+        groups.len()
+    );
+}

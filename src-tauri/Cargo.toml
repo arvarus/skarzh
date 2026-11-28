@@ -20,12 +20,19 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
 tauri-plugin-dialog = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "tiff"] }
+image_hasher = "3"
+kamadak-exif = "0.6"
+walkdir = "2"
+rayon = "1"
+sha2 = "0.10"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"
