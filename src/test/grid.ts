@@ -1,3 +1,4 @@
+import { tick } from "svelte";
 import { vi } from "vitest";
 
 /**
@@ -48,16 +49,18 @@ export function stubGridViewport(initial: { width: number; height: number }) {
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
 
   return {
-    /** Changes the size of the grid and tells the observers. */
-    resize(width: number, height: number): void {
+    /** Changes the size of the grid, tells the observers and lets Svelte update the DOM. */
+    async resize(width: number, height: number): Promise<void> {
       size.width = width;
       size.height = height;
       callbacks.forEach((callback) => callback());
+      await tick();
     },
-    /** Moves the scroll position of the grid and fires `scroll`. */
-    scrollTo(grid: HTMLElement, top: number): void {
+    /** Moves the scroll position of the grid, fires `scroll` and lets Svelte update the DOM. */
+    async scrollTo(grid: HTMLElement, top: number): Promise<void> {
       grid.scrollTop = top;
       grid.dispatchEvent(new Event("scroll"));
+      await tick();
     },
     restore(): void {
       if (widthDescriptor)
