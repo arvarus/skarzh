@@ -1,13 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import ConfirmResetDialog from "$lib/components/ConfirmResetDialog.svelte";
-  import LoadingScreen from "$lib/components/LoadingScreen.svelte";
-  import LibraryScreen from "$lib/components/LibraryScreen.svelte";
-  import StartupScreen from "$lib/components/StartupScreen.svelte";
-  import StatusErrorScreen from "$lib/components/StatusErrorScreen.svelte";
-  import UnreadableScreen from "$lib/components/UnreadableScreen.svelte";
-  import Wizard from "$lib/components/Wizard.svelte";
-  import { SessionFlow } from "$lib/session-flow.svelte";
+  import ConfirmResetDialog from "#lib/components/ConfirmResetDialog.svelte";
+  import LoadingScreen from "#lib/components/LoadingScreen.svelte";
+  import LibraryScreen from "#lib/components/LibraryScreen.svelte";
+  import StartupScreen from "#lib/components/StartupScreen.svelte";
+  import StatusErrorScreen from "#lib/components/StatusErrorScreen.svelte";
+  import UnreadableScreen from "#lib/components/UnreadableScreen.svelte";
+  import Wizard from "#lib/components/Wizard.svelte";
+  import { SessionFlow } from "#lib/session-flow.svelte.ts";
 
   // A full reload always starts again here, from `session_status`.
   const flow = new SessionFlow();

@@ -1,6 +1,6 @@
 <script lang="ts">
   import "../app.css";
-  import { getLocale } from "$lib/i18n";
+  import { getLocale } from "#lib/i18n/index.ts";
 
   let { children } = $props();
 

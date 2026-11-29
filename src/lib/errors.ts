@@ -1,4 +1,4 @@
-import { t, type SimpleKey } from "$lib/i18n";
+import { t, type SimpleKey } from "#lib/i18n/index.ts";
 import type { AppError } from "./session";
 
 /**

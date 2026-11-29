@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { focusOnMount } from "$lib/actions";
-  import { errorMessage } from "$lib/errors";
-  import { t } from "$lib/i18n";
-  import type { AppError } from "$lib/session";
+  import { focusOnMount } from "#lib/actions.ts";
+  import { errorMessage } from "#lib/errors.ts";
+  import { t } from "#lib/i18n/index.ts";
+  import type { AppError } from "#lib/session.ts";
 
   let { reason, onNewSession }: { reason: AppError; onNewSession: () => void } =
     $props();

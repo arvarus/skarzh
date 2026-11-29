@@ -46,6 +46,10 @@ This produces the executable at `src-tauri/target/release/skarzh.exe` without ge
 
 The licence checks (`npm run licenses:check`, `cargo deny`, `npm run notices:check`) are separate from `verify`: see [Licences](#licences).
 
+### Known `npm audit` findings
+
+`npm audit` reports moderate findings (`glob` GHSA-3g3m-2fjr-6pw4, `minimatch` GHSA-g3hv-75wg-m249 and the packages depending on them: `@npmcli/arborist`, `pacote`, `cacache`, `tuf-js`, `npm-packlist`, ...). They all come from one development tool, `license-checker-rseidelsohn` (used by `npm run licenses:check` to list the licences), through its `@npmcli/arborist` dependency. They are accepted: the tool only runs on a developer machine or in CI on the project's own dependency tree, nothing of it is in the application (the shipped front end contains only svelte, SvelteKit, `devalue`, `@tauri-apps/api` and the dialog plugin, see `THIRD_PARTY_NOTICES.md`), and it handles no untrusted glob pattern. There is no non-breaking fix (`npm audit fix` without `--force` changes nothing); revisit when a release of the tool depends on patched `@npmcli/*` packages.
+
 ## Session
 
 skarzh works on one session at a time. A session is the user's setup (input folders, output folder, path template) plus everything the application derives from it (scan results, thumbnail cache, perceptual hashes, later review decisions). At each launch the user continues the previous session or starts a new one: a new session deletes all the application data of the previous one. The input and output folders belong to the user: the session logic never modifies or deletes anything in them (it only creates the output folder when it is missing).
@@ -281,13 +285,13 @@ The native folder picker comes from `tauri-plugin-dialog`; the only permission g
 
 ### Languages
 
-The interface is ready for several languages but only English is shipped. No user-facing text is written in a component: every string comes from a message catalogue through `t()` (plain message) or `tn()` (message with plural forms), from `$lib/i18n`. Dates go through `formatDateTime()` (`Intl.DateTimeFormat`) and plurals through `Intl.PluralRules`. The raw `message` of a backend error is never displayed: `src/lib/errors.ts` maps each error `code` (all the codes listed above, a test checks it against this README) to a message key, and an unknown code falls back to a generic message.
+The interface is ready for several languages but only English is shipped. No user-facing text is written in a component: every string comes from a message catalogue through `t()` (plain message) or `tn()` (message with plural forms), from `#lib/i18n/index.ts`. Dates go through `formatDateTime()` (`Intl.DateTimeFormat`) and plurals through `Intl.PluralRules`. The raw `message` of a backend error is never displayed: `src/lib/errors.ts` maps each error `code` (all the codes listed above, a test checks it against this README) to a message key, and an unknown code falls back to a generic message.
 
 To add a language, for example French:
 
 1. Create `src/lib/i18n/locales/fr.ts` exporting a `PartialCatalogue` (`import type { PartialCatalogue } from "../catalogue"`) with the same keys as `en.ts`. A key that does not exist in `en.ts` is a type error, and a message left out falls back to English. A message with plural forms is an object (`{ one: "...", other: "..." }`) using the categories of the language.
 2. Register it in `src/lib/i18n/locales/index.ts` (`export const catalogues = { en, fr }`).
-3. Switch to it with `setLocale("fr")` from `$lib/i18n`. There is no language switcher and no detection of the system language yet.
+3. Switch to it with `setLocale("fr")` from `#lib/i18n/index.ts`. There is no language switcher and no detection of the system language yet.
 
 When adding a message: add the key to `en.ts` first (it defines the `MessageKey` type), then use it. `{name}` placeholders are replaced by the parameters of the call; a placeholder without a parameter is left as written (the template tokens such as `{filename}` are plain text in the messages that mention them).
 
@@ -335,7 +339,7 @@ npm run notices:check  # what CI runs
 
 `npm run notices` ([`scripts/notices/`](scripts/notices/)) writes `THIRD_PARTY_NOTICES.md` with the name, version, SPDX licence and licence text of what is shipped:
 
-- the npm packages whose code is rendered in the production client bundle, found by running the real Vite build with a plugin that records the modules of the client chunks (svelte, SvelteKit, `@tauri-apps/api`, the dialog plugin; ESLint, Vitest and the other tooling are not shipped);
+- the npm packages whose code is rendered in the production client bundle, found by running the real Vite build with a plugin that records the modules of the client chunks (svelte, SvelteKit and its `devalue`, `@tauri-apps/api`, the dialog plugin; ESLint, Vitest and the other tooling are not shipped);
 - the Rust crates compiled for Windows, from [cargo-about](https://github.com/EmbarkStudios/cargo-about) (configuration [`src-tauri/about.toml`](src-tauri/about.toml), template [`src-tauri/about.hbs`](src-tauri/about.hbs)), without build-only and test-only dependencies. The sources must be in the cargo cache: the script runs `cargo fetch` first, then cargo-about offline.
 
 The file is deterministic (sorted, no date, no path, LF endings). Commit it together with any dependency change that alters it.

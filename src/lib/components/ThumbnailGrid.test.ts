@@ -6,8 +6,8 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `asset://${encodeURIComponent(path)}`,
 }));
 
-import type { ImageRecord } from "$lib/library";
-import { computeLayout, DEFAULT_GRID_CONFIG } from "$lib/virtual-grid";
+import type { ImageRecord } from "#lib/library.ts";
+import { computeLayout, DEFAULT_GRID_CONFIG } from "#lib/virtual-grid.ts";
 import { stubGridViewport } from "../../test/grid";
 import ThumbnailGrid from "./ThumbnailGrid.svelte";
 

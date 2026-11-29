@@ -1,12 +1,12 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { errorMessage } from "$lib/errors";
-  import { t } from "$lib/i18n";
+  import { errorMessage } from "#lib/errors.ts";
+  import { t } from "#lib/i18n/index.ts";
   import {
     TEMPLATE_TOKENS,
     type TemplateToken,
     type WizardState,
-  } from "$lib/wizard.svelte";
+  } from "#lib/wizard.svelte.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
 
   let { wizard }: { wizard: WizardState } = $props();

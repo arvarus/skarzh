@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { t } from "$lib/i18n";
-  import type { ImageRecord } from "$lib/library";
+  import { t } from "#lib/i18n/index.ts";
+  import type { ImageRecord } from "#lib/library.ts";
   import {
     computeLayout,
     DEFAULT_GRID_CONFIG,
@@ -13,7 +13,7 @@
     scrollTopToReveal,
     visibleRange,
     type GridConfig,
-  } from "$lib/virtual-grid";
+  } from "#lib/virtual-grid.ts";
   import ThumbnailCell from "./ThumbnailCell.svelte";
 
   let {
