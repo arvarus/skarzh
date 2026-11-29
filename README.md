@@ -4,7 +4,7 @@ Desktop photo tool built with [Tauri 2](https://tauri.app) (Rust backend, system
 
 Target platform: Windows (macOS possibly later).
 
-> Status: early development. The window offers the session screens (first-run setup, continue or start a new session); the thumbnails grid and the review screens are added in later tickets (the backend scan job, its commands and events, and the typed front-end wrappers exist, see Library).
+> Status: early development. The window offers the session screens (first-run setup, continue or start a new session) and the library screen (scan progress and a virtualised grid of thumbnails); the review screens are added in later tickets.
 
 ## Prerequisites (Windows)
 
@@ -143,7 +143,7 @@ Applying a template to real files is not implemented yet.
 
 ## Library (scan, EXIF, thumbnails, hashes)
 
-`src-tauri/src/library/` indexes the photos of a session. The building blocks are plain Rust (unit-tested on temporary directories, no Tauri type); `src-tauri/src/library_commands.rs` is the thin Tauri layer (commands and events) and `src/lib/library.ts` the typed front-end wrappers. There is no screen for it yet.
+`src-tauri/src/library/` indexes the photos of a session. The building blocks are plain Rust (unit-tested on temporary directories, no Tauri type); `src-tauri/src/library_commands.rs` is the thin Tauri layer (commands and events) and `src/lib/library.ts` the typed front-end wrappers. The library screen (see User interface) shows the result.
 
 What it does, for the images found below the input folders:
 
@@ -212,6 +212,18 @@ Emitted to the window with `app.emit`, payloads in camelCase:
 
 `no_session` (and the other session reading errors) is also returned by `scan_start`, and by a `scan_start` that races with a reset.
 
+### Image error codes
+
+An image that could not be processed has its `error` recorded as `<code>: <message>`; the front end shows a message chosen from the code only (the message after the colon is for developers). A code the front end does not know gets a generic message.
+
+| Code                 | Meaning                                        |
+| -------------------- | ---------------------------------------------- |
+| `io`                 | the file could not be read                     |
+| `unsupported_format` | the content is not a supported image format    |
+| `too_large`          | over the pixel limit (100 megapixels)          |
+| `decode`             | damaged file, the decoder refused it           |
+| `thumbnail`          | the thumbnail could not be rendered or written |
+
 ### Thumbnails and the asset protocol
 
 The thumbnails are served to the window by Tauri's asset protocol (no base64 through the IPC): the front end turns `thumbnailPath` into a URL with `convertFileSrc` (`thumbnailUrl(image)` in `src/lib/library.ts`) and uses it as the `src` of an `<img>`.
@@ -222,7 +234,7 @@ The thumbnails are served to the window by Tauri's asset protocol (no base64 thr
 
 ### Front-end wrappers
 
-`src/lib/library.ts` (no screen yet; components never call `invoke`): `startScan`, `cancelScan`, `getScanStatus`, `getLibraryStats`, `listImages({ sort, offset, limit })`, `getImage(id)`, `getDuplicateGroups(maxDistance?)`, the event helpers `onScanProgress`, `onScanFinished` and `onScanFailed` (each resolves with the function that stops listening), and `thumbnailUrl(image)` (`null` without thumbnail). Types: `ImageRecord`, `LibraryStats`, `ScanSummary`, `ScanProgress`, `ScanStatus`. Failures are thrown as `AppFailure` like in `src/lib/session.ts`, and every error code above has a message in `src/lib/errors.ts` (a test keeps the two in sync).
+`src/lib/library.ts` (components never call `invoke`; the library screen uses them through `LibraryView`, `ScanState` and `ImagePages`): `startScan`, `cancelScan`, `getScanStatus`, `getLibraryStats`, `listImages({ sort, offset, limit })`, `getImage(id)`, `getDuplicateGroups(maxDistance?)`, the event helpers `onScanProgress`, `onScanFinished` and `onScanFailed` (each resolves with the function that stops listening), and `thumbnailUrl(image)` (`null` without thumbnail). Types: `ImageRecord`, `LibraryStats`, `ScanSummary`, `ScanProgress`, `ScanStatus`. Failures are thrown as `AppFailure` like in `src/lib/session.ts`, and every error code above has a message in `src/lib/errors.ts` (a test keeps the two in sync).
 
 ## User interface
 
@@ -237,7 +249,19 @@ Every launch starts from `session_status` (a full reload of the window does too)
 
 - **Setup wizard**: add one or more input folders (native folder picker, several folders at once, duplicates ignored, each one removable), choose the output folder (it is created when missing), and edit the path template (suggested: `{year}/{month}/{filename}`). The template is checked as you type with `validate_path_template` / `preview_path_template`: the error of the current rule is shown, or a preview built from the sample photo. The tokens are listed and can be inserted at the caret. **Create session** is disabled until there is at least one input folder, an output folder and a valid template. A refusal by `session_create` (`input_not_found`, `nested_inputs`, `output_inside_input`...) is shown next to the field it is about.
 - **New session** always asks for a confirmation that lists what is deleted (the settings, the thumbnails cache, the computed hashes, the scan data) and states that the photos in the input and output folders are never touched. Cancelling keeps the session; confirming calls `session_reset` and opens the wizard.
-- **Session ready**: after creating or continuing a session, a placeholder screen shows its summary. The screens that use the session come in later tickets.
+- **Library**: after creating or continuing a session the window shows the library, see below.
+
+### Library screen
+
+On entering the screen skarzh asks the backend for the state of the scan. With no scan running it starts one by itself (on a session that was scanned before this is quick: unchanged photos are not read again); a scan that is already running is just followed. The header has:
+
+- the **scan state**: while it runs, the step (looking for images, then reading them), a progress bar (indeterminate while the number of images is not known yet, then "done of total") and a **Cancel** button; when it ends, the counts (images found, new, unreadable, removed) with **Scan again**; a cancelled scan keeps what it found; a failed scan shows a message for the error (never the raw backend text) with **Try again**. Warnings (an input folder that does not exist any more, one that cannot be read...) are in a collapsible list.
+- the **number of images** and a **Sort by** control (path, or date taken, oldest first, undated last). Changing the order goes back to the first image. The choice is not remembered between launches.
+- the **session details** (folders, template, creation date) in a collapsible section.
+
+Below, the **thumbnail grid**: square cells of 168 px (176 px with the gap) in as many columns as fit the window, resized with it. Only the rows on screen (plus two above and two below) exist in the page, so a library of thousands of images stays smooth; the scroll bar covers the whole library. The records are loaded on demand, 250 at a time, and a bounded number of pages is kept in memory; a cell whose record is not there yet shows a grey placeholder. An image that could not be processed shows a crossed-out picture; hover it (or focus it) to read why. The file name shows over a thumbnail on hover and when it has the keyboard focus. While a scan runs the number of images is refreshed about once a second and the grid grows as images are indexed, without redrawing the cells that are already showing. With no image at all (once the scan ended) the screen suggests checking the input folders.
+
+Keyboard: the grid is one tab stop (`role="grid"`); once focused, the arrow keys move by one cell or one row, **Home** and **End** go to the first and last image, **Page Up** and **Page Down** move by a screenful. The cell with the focus is outlined and scrolled into view. Clicking a cell moves the focus ring to it. There is no selection yet.
 
 The native folder picker comes from `tauri-plugin-dialog`; the only permission granted to the window for it is `dialog:allow-open` (see `src-tauri/capabilities/default.json`).
 
@@ -265,7 +289,7 @@ The release workflow needs a `RELEASE_PLEASE_TOKEN` repository secret (a fine-gr
 
 ## Project layout
 
-- `src/`: Svelte front end. `routes/` holds the single page (the startup screens), `lib/` the typed backend wrappers (`session.ts`, `library.ts`), the state classes (`session-flow.svelte.ts`, `wizard.svelte.ts`), `errors.ts`, `i18n/` (catalogues and helpers) and `components/`; tests sit next to the code (`*.test.ts`), shared test helpers in `test/`.
+- `src/`: Svelte front end. `routes/` holds the single page (the startup screens and the library screen), `lib/` the typed backend wrappers (`session.ts`, `library.ts`), the state classes (`session-flow.svelte.ts`, `wizard.svelte.ts`, `scan-state.svelte.ts`, `image-pages.svelte.ts`, `library-view.svelte.ts`), the grid layout maths (`virtual-grid.ts`), `errors.ts`, `library-messages.ts`, `i18n/` (catalogues and helpers) and `components/`; tests sit next to the code (`*.test.ts`), shared test helpers in `test/`.
 - `src-tauri/`: Rust backend (`src/lib.rs` holds the session commands, `src/library_commands.rs` the scan and query commands and events, `src/session/` the session logic, `src/library/` the scan, EXIF, thumbnail, hash and index logic, `tauri.conf.json` the app configuration, `capabilities/` the permissions granted to the front end).
 
 ## License
