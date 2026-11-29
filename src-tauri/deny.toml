@@ -1,0 +1,53 @@
+# cargo-deny configuration: licences, sources and bans of the Rust dependencies.
+#
+# Run from the repository root:
+#   cargo deny --manifest-path src-tauri/Cargo.toml check --config src-tauri/deny.toml licenses sources bans
+#
+# skarzh is MIT licensed and distributed as a binary, so every dependency compiled into it must be
+# permissively licensed. Adding a licence to the allow-list below is a conscious decision: justify it
+# in the comment next to the entry, and regenerate THIRD_PARTY_NOTICES.md (`npm run notices`).
+# Vulnerability scanning (`advisories`) is deliberately not part of this configuration.
+
+[graph]
+# The application is Windows only: only the dependency graph of this target counts, so crates that are
+# only pulled in on Linux or macOS (gtk, objc2...) are neither checked nor listed in the notices.
+targets = ["x86_64-pc-windows-msvc"]
+
+[licenses]
+# Only the licences below are accepted (anything else, copyleft or unlicensed, fails the check).
+allow = [
+  # The two licences of the Rust ecosystem: most crates are "MIT OR Apache-2.0".
+  "MIT",
+  "Apache-2.0",
+  # BSD-style licences (kamadak-exif, mutate_once, brotli and its allocator crates): attribution only.
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  # Unicode data and ICU4X crates (icu_*, zerovec, yoke, unicode-ident...): permissive, attribution only.
+  "Unicode-3.0",
+  # zlib licence (foldhash, zlib-rs): permissive, only asks to keep the notice.
+  "Zlib",
+  # MPL-2.0 is a FILE-LEVEL copyleft licence, the only not fully permissive one accepted. It is acceptable
+  # for an MIT application because it only requires that the source of the MPL-covered files themselves
+  # (modified or not) stays available and that their licence notice is kept: no obligation on the rest of
+  # the program. Needed by cssparser, cssparser-macros, selectors, dtoa-short (Tauri's HTML handling) and
+  # option-ext. Never patch or vendor-modify these crates, or the modified files would have to be published.
+  "MPL-2.0",
+]
+# Minimum confidence of the licence detection when a crate has no SPDX expression but a licence file.
+confidence-threshold = 0.93
+# Flag allow-list entries that no dependency uses any more, so the list stays minimal.
+unused-allowed-license = "warn"
+
+[sources]
+# crates.io only: no git dependency, no alternative registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[bans]
+# Several versions of one crate bloat the binary but are not a licensing issue: report only.
+multiple-versions = "warn"
+# `*` version requirements of the project's own crates are refused (a crate we publish must pin a range).
+wildcards = "deny"
+allow-wildcard-paths = true

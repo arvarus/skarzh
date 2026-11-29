@@ -1,0 +1,13 @@
+{{#each licenses}}
+### {{{name}}} ({{id}})
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}} ({{crate.license}})
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}
