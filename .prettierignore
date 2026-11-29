@@ -8,3 +8,5 @@ package-lock.json
 Cargo.lock
 .claude/
 CHANGELOG.md
+THIRD_PARTY_NOTICES.md
+src-tauri/about.hbs

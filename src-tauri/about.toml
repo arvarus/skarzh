@@ -1,0 +1,19 @@
+# cargo-about configuration: lists the Rust crates compiled into the Windows application, with their
+# licence texts, for THIRD_PARTY_NOTICES.md. Run through `npm run notices` (scripts/notices/).
+#
+# Keep `accepted` identical to the `allow` list of deny.toml: cargo-deny is the gate (it fails the pull
+# request), cargo-about only needs to know which licence to pick when a crate offers several (it picks
+# the first accepted one of an `OR` expression).
+
+accepted = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0", "Zlib", "MPL-2.0"]
+
+# Only the dependency graph of the one supported platform.
+targets = ["x86_64-pc-windows-msvc"]
+
+# Crates that only run at build time or in tests are not part of the shipped binary.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# Proc-macro crates are "normal" dependencies for Cargo, so they cannot be told apart and stay listed.
+
+# skarzh itself is not a third-party component.
+private = { ignore = true }
