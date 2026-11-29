@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use serde::ser::{SerializeStruct, Serializer};
+use serde::ser::Serializer;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::SessionState;
@@ -26,14 +26,15 @@ use crate::library::job::{
 };
 use crate::library::query::{self, ImageView, QueryError, Sort};
 use crate::library::{Counts, LibraryError, Options};
-use crate::session::{Session, SessionConfig, SessionError};
+use crate::session::{ErrorContext, Session, SessionConfig, SessionError, serialize_error};
 
 pub const PROGRESS_EVENT: &str = "scan://progress";
 pub const FINISHED_EVENT: &str = "scan://finished";
 pub const FAILED_EVENT: &str = "scan://failed";
 
 /// What a library or session command can fail with. Serialises to `{ "code", "message" }` like
-/// the other errors; the code is the one of the wrapped error.
+/// the other errors, plus the `context` of a wrapped session error that has one; the code is the
+/// one of the wrapped error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CommandError {
     #[error(transparent)]
@@ -64,10 +65,17 @@ impl CommandError {
 
 impl Serialize for CommandError {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("CommandError", 2)?;
-        state.serialize_field("code", self.code())?;
-        state.serialize_field("message", &self.to_string())?;
-        state.end()
+        let context = match self {
+            Self::Session(error) => error.context(),
+            _ => ErrorContext::new(),
+        };
+        serialize_error(
+            serializer,
+            "CommandError",
+            self.code(),
+            &self.to_string(),
+            &context,
+        )
     }
 }
 

@@ -362,7 +362,23 @@ fn errors_serialise_with_the_code_of_what_failed() {
         let json = serde_json::to_value(&error).unwrap();
         assert_eq!(json["code"], code);
         assert!(json["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(json.get("context").is_none(), "{code}");
     }
+}
+
+#[test]
+fn a_wrapped_session_error_keeps_its_context() {
+    let error: CommandError = SessionError::NestedInputs {
+        outer: PathBuf::from(r"C:\a"),
+        inner: PathBuf::from(r"C:\a\b"),
+    }
+    .into();
+    let json = serde_json::to_value(&error).unwrap();
+    assert_eq!(json["code"], "nested_inputs");
+    assert_eq!(
+        json["context"],
+        serde_json::json!({ "path": r"C:\a\b", "otherPath": r"C:\a" })
+    );
 }
 
 #[test]

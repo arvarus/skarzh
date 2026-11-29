@@ -295,6 +295,7 @@ mod tests {
         match f.store.status() {
             SessionStatus::Existing { summary } => {
                 assert_eq!(summary, SessionSummary::from(&created));
+                assert_eq!(summary.path_template, config.path_template);
             }
             other => panic!("unexpected status {other:?}"),
         }
