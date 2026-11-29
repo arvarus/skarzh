@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { focusOnMount } from "$lib/actions";
-  import { t } from "$lib/i18n";
-  import type { Session } from "$lib/session";
-  import { WizardState, type MissingField } from "$lib/wizard.svelte";
+  import { focusOnMount } from "#lib/actions.ts";
+  import { t } from "#lib/i18n/index.ts";
+  import type { Session } from "#lib/session.ts";
+  import { WizardState, type MissingField } from "#lib/wizard.svelte.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
   import InputFolders from "./InputFolders.svelte";
   import OutputFolder from "./OutputFolder.svelte";

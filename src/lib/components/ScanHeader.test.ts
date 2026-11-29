@@ -3,8 +3,8 @@ import { render, screen, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import type { ScanSummary } from "$lib/library";
-import type { ScanView } from "$lib/scan-state.svelte";
+import type { ScanSummary } from "#lib/library.ts";
+import type { ScanView } from "#lib/scan-state.svelte.ts";
 import ScanHeader from "./ScanHeader.svelte";
 
 const summary: ScanSummary = {

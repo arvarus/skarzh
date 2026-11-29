@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
-  import { thumbnailUrl, type ImageRecord } from "$lib/library";
-  import { fileName, imageErrorKey } from "$lib/library-messages";
+  import { t } from "#lib/i18n/index.ts";
+  import { thumbnailUrl, type ImageRecord } from "#lib/library.ts";
+  import { fileName, imageErrorKey } from "#lib/library-messages.ts";
 
   let {
     id,

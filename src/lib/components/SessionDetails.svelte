@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatDateTime, t, tn } from "$lib/i18n";
+  import { formatDateTime, t, tn } from "#lib/i18n/index.ts";
 
   let {
     inputFolders,

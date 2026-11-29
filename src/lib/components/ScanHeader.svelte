@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { t, tn } from "$lib/i18n";
-  import { scanWarningKey } from "$lib/library-messages";
-  import type { ScanView } from "$lib/scan-state.svelte";
+  import { t, tn } from "#lib/i18n/index.ts";
+  import { scanWarningKey } from "#lib/library-messages.ts";
+  import type { ScanView } from "#lib/scan-state.svelte.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
 
   let {

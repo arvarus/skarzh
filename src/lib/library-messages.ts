@@ -1,4 +1,4 @@
-import type { SimpleKey } from "$lib/i18n";
+import type { SimpleKey } from "#lib/i18n/index.ts";
 import type { ScanWarning } from "./library";
 
 /**

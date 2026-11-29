@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { focusOnMount } from "$lib/actions";
-  import { t, tn } from "$lib/i18n";
-  import { LibraryView } from "$lib/library-view.svelte";
-  import type { ImageSort } from "$lib/library";
-  import type { Session } from "$lib/session";
+  import { focusOnMount } from "#lib/actions.ts";
+  import { t, tn } from "#lib/i18n/index.ts";
+  import { LibraryView } from "#lib/library-view.svelte.ts";
+  import type { ImageSort } from "#lib/library.ts";
+  import type { Session } from "#lib/session.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
   import ScanHeader from "./ScanHeader.svelte";
   import SessionDetails from "./SessionDetails.svelte";

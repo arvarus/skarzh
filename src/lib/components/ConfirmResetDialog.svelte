@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
-  import type { AppError } from "$lib/session";
+  import { t } from "#lib/i18n/index.ts";
+  import type { AppError } from "#lib/session.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
 
   let {

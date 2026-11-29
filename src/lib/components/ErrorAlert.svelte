@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { errorMessage } from "$lib/errors";
-  import type { AppError } from "$lib/session";
+  import { errorMessage } from "#lib/errors.ts";
+  import type { AppError } from "#lib/session.ts";
 
   let { error, title, id }: { error: AppError; title?: string; id?: string } =
     $props();

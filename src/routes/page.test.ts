@@ -26,7 +26,7 @@ import {
   session,
   summary,
 } from "../test/backend";
-import type { ScanStatus } from "$lib/library";
+import type { ScanStatus } from "#lib/library.ts";
 import { stubGridViewport } from "../test/grid";
 import Page from "./+page.svelte";
 

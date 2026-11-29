@@ -4,7 +4,7 @@ import type {
   Session,
   SessionConfig,
   SessionSummary,
-} from "$lib/session";
+} from "#lib/session.ts";
 
 type Handler = (args: Record<string, unknown> | undefined) => unknown;
 

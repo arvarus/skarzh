@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
-import { build } from "vite";
+import { createBuilder } from "vite";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -46,16 +46,18 @@ function fenced(text) {
 
 async function shippedModuleIds(root) {
   delete globalThis.__skarzhShippedModules;
-  process.chdir(root); // SvelteKit reads svelte.config.js from the working directory
+  process.chdir(root); // SvelteKit resolves its files from the working directory
   // The SvelteKit adapter prints its progress with console.log, whatever the Vite log level.
   const { log } = console;
   console.log = () => {};
   try {
-    await build({
+    // SvelteKit 3 builds the client and the server as Vite environments: build them all, as `vite build` does.
+    const builder = await createBuilder({
       root,
       configFile: join(here, "collect.vite.config.js"),
       logLevel: "silent",
     });
+    await builder.buildApp();
   } finally {
     console.log = log;
   }

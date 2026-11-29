@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { t, tn } from "$lib/i18n";
-  import type { WizardState } from "$lib/wizard.svelte";
+  import { t, tn } from "#lib/i18n/index.ts";
+  import type { WizardState } from "#lib/wizard.svelte.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
 
   let { wizard }: { wizard: WizardState } = $props();
