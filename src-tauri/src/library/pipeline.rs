@@ -509,4 +509,6 @@ fn remove_orphan_thumbnails(thumbnails_dir: &Path, referenced: &HashSet<String>)
 }
 
 #[cfg(test)]
+mod perf;
+#[cfg(test)]
 mod tests;
