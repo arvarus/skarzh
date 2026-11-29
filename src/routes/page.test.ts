@@ -1,14 +1,33 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor, within } from "@testing-library/svelte";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const openMock = vi.hoisted(() => vi.fn());
-vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+const listenMock = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+  convertFileSrc: (path: string) => `asset://${path}`,
+}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: openMock }));
 
-import { backendError, routeInvoke, session, summary } from "../test/backend";
+import {
+  backendError,
+  routeEvents,
+  routeInvoke,
+  session,
+  summary,
+} from "../test/backend";
+import type { ScanStatus } from "$lib/library";
+import { stubGridViewport } from "../test/grid";
 import Page from "./+page.svelte";
 
 const templateHandlers = {
@@ -31,9 +50,36 @@ const templateHandlers = {
   },
 };
 
+let bus: ReturnType<typeof routeEvents>;
+let scanStatus: ScanStatus = { state: "idle" };
+let indexed = 0;
+
+/** The scan and library commands of the screen that follows a ready session. */
+const libraryHandlers = {
+  scan_status: () => scanStatus,
+  scan_start: () => undefined,
+  scan_cancel: () => undefined,
+  library_stats: () => ({ total: indexed, failed: 0, hashed: indexed }),
+  library_list: (args: Record<string, unknown> | undefined) => {
+    const { offset, limit } = args as { offset: number; limit: number };
+    return Array.from(
+      { length: Math.max(0, Math.min(limit, indexed - offset)) },
+      (_, i) => ({
+        id: offset + i,
+        path: `C:\\photos\\img-${offset + i}.jpg`,
+        thumbnailPath: `C:\\thumbs\\${offset + i}.jpg`,
+        error: null,
+      }),
+    );
+  },
+};
+
 const commands = () => invokeMock.mock.calls.map(([c]) => c as string);
 
 beforeEach(() => {
+  bus = routeEvents(listenMock);
+  scanStatus = { state: "idle" };
+  indexed = 0;
   openMock.mockReset();
   routeInvoke(invokeMock, {});
 });
@@ -84,6 +130,7 @@ describe("startup", () => {
       session_status: () => ({ state: "existing", summary }),
       session_get: () => session,
       session_resume: () => session,
+      ...libraryHandlers,
     });
     render(Page);
 
@@ -93,7 +140,7 @@ describe("startup", () => {
     await user.click(screen.getByRole("button", { name: "Continue session" }));
 
     expect(
-      await screen.findByRole("heading", { name: "Session ready" }),
+      await screen.findByRole("heading", { name: "Library" }),
     ).toBeInTheDocument();
     expect(screen.getByText("E:\\sorted")).toBeInTheDocument();
     expect(commands()).toContain("session_resume");
@@ -200,6 +247,7 @@ describe("wizard", () => {
     routeInvoke(invokeMock, {
       session_status: () => ({ state: "none" }),
       session_create: () => session,
+      ...libraryHandlers,
       ...templateHandlers,
     });
     render(Page);
@@ -248,7 +296,7 @@ describe("wizard", () => {
     await user.click(submitButton());
 
     expect(
-      await screen.findByRole("heading", { name: "Session ready" }),
+      await screen.findByRole("heading", { name: "Library" }),
     ).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith("session_create", {
       config: {
@@ -306,5 +354,132 @@ describe("wizard", () => {
     );
     expect(screen.queryByText(/raw:/)).toBeNull();
     expect(submitButton()).toBeEnabled();
+  });
+});
+
+describe("library screen", () => {
+  let viewport: ReturnType<typeof stubGridViewport>;
+  beforeEach(() => {
+    viewport = stubGridViewport({ width: 800, height: 400 });
+  });
+  afterEach(() => viewport.restore());
+
+  async function openLibrary() {
+    const user = userEvent.setup();
+    routeInvoke(invokeMock, {
+      session_status: () => ({ state: "existing", summary }),
+      session_get: () => session,
+      session_resume: () => session,
+      ...libraryHandlers,
+    });
+    render(Page);
+    await user.click(
+      await screen.findByRole("button", { name: "Continue session" }),
+    );
+    await screen.findByRole("heading", { name: "Library" });
+    return user;
+  }
+
+  it("starts a scan by itself when none is running, and follows it", async () => {
+    await openLibrary();
+
+    await waitFor(() => expect(commands()).toContain("scan_start"));
+    expect(commands().indexOf("scan_status")).toBeLessThan(
+      commands().indexOf("scan_start"),
+    );
+    expect(await screen.findByRole("button", { name: "Cancel" })).toBeEnabled();
+
+    indexed = 3;
+    bus.emit("scan://progress", { phase: "indexing", done: 1, total: 3 });
+    expect(await screen.findByText("1 of 3")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("value", "1");
+    await waitFor(() =>
+      expect(screen.getByText("3 images")).toBeInTheDocument(),
+    );
+    expect(await screen.findAllByRole("gridcell")).toHaveLength(3);
+  });
+
+  it("attaches to a scan that is already running without starting another", async () => {
+    scanStatus = {
+      state: "running",
+      progress: { phase: "scanning", done: 12, total: null },
+      cancelling: false,
+    };
+    indexed = 5;
+    await openLibrary();
+
+    expect(await screen.findByText("12 images found so far")).toBeVisible();
+    expect(commands()).not.toContain("scan_start");
+    expect(await screen.findByText("5 images")).toBeVisible();
+  });
+
+  it("shows the result of the scan and what could not be read", async () => {
+    await openLibrary();
+    await waitFor(() => expect(commands()).toContain("scan_start"));
+
+    bus.emit("scan://finished", {
+      found: 0,
+      new: 0,
+      updated: 0,
+      unchanged: 0,
+      removed: 0,
+      failed: 0,
+      cancelled: false,
+      thumbnailsWritten: 0,
+      warnings: [{ code: "input_missing", path: "D:\\gone" }],
+    });
+
+    expect(await screen.findByText("Scan finished")).toBeVisible();
+    expect(screen.getByText("No image found")).toBeVisible();
+    expect(screen.getByText("1 warning")).toBeVisible();
+    expect(screen.getByText("D:\\gone")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Scan again" }),
+    ).toBeInTheDocument();
+  });
+
+  it("cancels the scan and offers to scan again", async () => {
+    const user = await openLibrary();
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(commands()).toContain("scan_cancel");
+
+    bus.emit("scan://finished", {
+      found: 4,
+      new: 4,
+      updated: 0,
+      unchanged: 0,
+      removed: 0,
+      failed: 0,
+      cancelled: true,
+      thumbnailsWritten: 4,
+      warnings: [],
+    });
+    expect(await screen.findByText("Scan cancelled")).toBeVisible();
+  });
+
+  it("shows a failed scan with a localised message and retries", async () => {
+    const user = await openLibrary();
+    await waitFor(() => expect(commands()).toContain("scan_start"));
+
+    bus.emit("scan://failed", { code: "index_database", message: "C:\\raw" });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The photo index could not be read");
+    expect(alert).not.toHaveTextContent("raw");
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(commands().filter((c) => c === "scan_start")).toHaveLength(2);
+  });
+
+  it("keeps the session summary reachable", async () => {
+    await openLibrary();
+    expect(screen.getByText("Session details")).toBeInTheDocument();
+    expect(screen.getByText("E:\\sorted")).toBeInTheDocument();
+  });
+
+  it("stops listening to the scan when the screen goes away", async () => {
+    const { unmount } = render(Page);
+    unmount();
+    cleanup();
+    expect(bus.listenerCount("scan://progress")).toBe(0);
   });
 });

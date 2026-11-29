@@ -1,0 +1,470 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const invokeMock = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+
+import { backendError, routeInvoke } from "../test/backend";
+import {
+  ImagePages,
+  type PageFetcher,
+  type PageRequest,
+} from "./image-pages.svelte";
+import type { ImageRecord } from "./library";
+
+function record(id: number, extra: Partial<ImageRecord> = {}): ImageRecord {
+  return {
+    id,
+    path: `C:\\photos\\img-${id}.jpg`,
+    size: 1000,
+    width: 800,
+    height: 600,
+    format: "jpeg",
+    dateTaken: null,
+    cameraMake: null,
+    cameraModel: null,
+    orientation: 1,
+    thumbnail: `${id}.jpg`,
+    thumbnailPath: `C:\\thumbs\\${id}.jpg`,
+    dhash: null,
+    error: null,
+    scannedAt: "2024-07-15T10:00:00Z",
+    ...extra,
+  };
+}
+
+interface Pending {
+  request: PageRequest;
+  resolve: (records?: ImageRecord[]) => void;
+  reject: (error: unknown) => void;
+}
+
+/** A fetcher whose answers the test controls; `total` bounds the records it can return. */
+function manualFetcher(total: () => number) {
+  const requests: Pending[] = [];
+  const fetchPage = vi.fn<PageFetcher>((request) => {
+    return new Promise<ImageRecord[]>((resolve, reject) => {
+      requests.push({
+        request,
+        resolve: (records) => resolve(records ?? defaultPage(request, total())),
+        reject,
+      });
+    });
+  });
+  return { fetchPage, requests };
+}
+
+function defaultPage(request: PageRequest, total: number): ImageRecord[] {
+  const end = Math.min(total, request.offset + request.limit);
+  return Array.from({ length: Math.max(0, end - request.offset) }, (_, i) =>
+    record(request.offset + i),
+  );
+}
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+function setup(total: number, options: { maxPages?: number } = {}) {
+  const state = { total };
+  const fetcher = manualFetcher(() => state.total);
+  const pages = new ImagePages({
+    pageSize: 100,
+    maxPages: options.maxPages ?? 4,
+    maxConcurrent: 3,
+    fetchPage: fetcher.fetchPage,
+  });
+  pages.setTotal(total);
+  return { pages, state, ...fetcher };
+}
+
+const offsets = (requests: Pending[]) => requests.map((r) => r.request.offset);
+
+describe("loading on demand", () => {
+  it("requests only the pages of the window, and the next one", async () => {
+    const { pages, requests } = setup(1000);
+
+    pages.setWindow(250, 290); // page 2 (200..299)
+    expect(offsets(requests)).toEqual([200, 300, 100]);
+    expect(requests[0].request).toEqual({
+      sort: "path",
+      offset: 200,
+      limit: 100,
+    });
+
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(250)?.id).toBe(250);
+    expect(pages.get(299)?.id).toBe(299);
+    expect(pages.get(310)?.id).toBe(310); // prefetched
+    expect(pages.get(500)).toBeUndefined();
+    expect(pages.cachedPageCount).toBe(3);
+  });
+
+  it("loads the pages a window spans, the middle one first", () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(150, 450); // pages 1..4
+    // Concurrency 3: the ones nearest to the middle (2.5) go first.
+    expect(offsets(requests)).toEqual([200, 300, 100]);
+  });
+
+  it("does not request the neighbours that do not exist", () => {
+    const { pages, requests } = setup(250); // 3 pages
+    pages.setWindow(0, 50);
+    expect(offsets(requests)).toEqual([0, 100]);
+    pages.setWindow(240, 250);
+    expect(offsets(requests)).toContain(200);
+    expect(offsets(requests).every((offset) => offset < 300)).toBe(true);
+  });
+
+  it("requests nothing for an empty library or window", () => {
+    const empty = setup(0);
+    empty.pages.setWindow(0, 50);
+    expect(empty.fetchPage).not.toHaveBeenCalled();
+
+    const { pages, fetchPage } = setup(100);
+    pages.setWindow(10, 10);
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("serves undefined while a page is loading", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 10);
+    expect(pages.get(0)).toBeUndefined();
+    requests[0].resolve();
+    await flush();
+    expect(pages.get(0)?.id).toBe(0);
+  });
+
+  it("starts loading when the total becomes known", () => {
+    const state = { total: 0 };
+    const { fetchPage, requests } = manualFetcher(() => state.total);
+    const pages = new ImagePages({ pageSize: 100, fetchPage });
+    pages.setWindow(0, 20);
+    expect(fetchPage).not.toHaveBeenCalled();
+    state.total = 500;
+    pages.setTotal(500);
+    expect(offsets(requests)).toEqual([0, 100]);
+  });
+});
+
+describe("de-duplication and stale requests", () => {
+  it("does not request a page that is already in flight", () => {
+    const { pages, fetchPage } = setup(1000);
+    pages.setWindow(0, 50);
+    const calls = fetchPage.mock.calls.length;
+    pages.setWindow(0, 60);
+    pages.setWindow(10, 80);
+    expect(fetchPage.mock.calls.length).toBe(calls);
+    expect(pages.pendingRequests).toBe(calls);
+  });
+
+  it("does not request a page that is loaded", async () => {
+    const { pages, requests, fetchPage } = setup(1000);
+    pages.setWindow(0, 50);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    const calls = fetchPage.mock.calls.length;
+    pages.setWindow(20, 90);
+    expect(fetchPage.mock.calls.length).toBe(calls);
+  });
+
+  it("never starts a page the window left before a slot was free", async () => {
+    const { pages, requests } = setup(10_000);
+    pages.setWindow(0, 50); // pages 0 and 1 in flight
+    pages.setWindow(5000, 5050); // jump: pages 50, 51 and 49 wanted
+    await flush();
+    // 2 slots busy with the old window + 1 free: page 50 (the one in the window).
+    expect(offsets(requests)).toEqual([0, 100, 5000]);
+    requests[0].resolve();
+    await flush();
+    // A slot is free again: the next wanted page, not page 2 of the old window.
+    expect(offsets(requests)).toEqual([0, 100, 5000, 5100]);
+  });
+
+  it("ignores the answer of a request made before a sort change", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    const stale = requests[0];
+
+    pages.setSort("dateTaken");
+    expect(pages.sort).toBe("dateTaken");
+    expect(requests[requests.length - 1].request.sort).toBe("dateTaken");
+
+    // The old answer arrives late: it must not be shown.
+    stale.resolve([record(900), record(901)]);
+    await flush();
+    expect(pages.get(0)).toBeUndefined();
+
+    requests.slice(-2).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(0)?.id).toBe(0);
+  });
+
+  it("ignores an error answering a superseded request", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    pages.reset();
+    requests[0].reject(backendError("io"));
+    await flush();
+    expect(pages.loadError).toBeNull();
+  });
+});
+
+describe("sort change", () => {
+  it("drops everything and loads the window in the new order", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(0)).toBeDefined();
+    const versionBefore = pages.version;
+
+    pages.setSort("dateTaken");
+
+    expect(pages.get(0)).toBeUndefined();
+    expect(pages.cachedPageCount).toBe(0);
+    expect(pages.version).toBeGreaterThan(versionBefore);
+    expect(requests.slice(2).map((r) => r.request.sort)).toEqual([
+      "dateTaken",
+      "dateTaken",
+    ]);
+  });
+
+  it("does nothing when the sort does not change", () => {
+    const { pages, fetchPage } = setup(1000);
+    pages.setWindow(0, 50);
+    const calls = fetchPage.mock.calls.length;
+    pages.setSort("path");
+    expect(fetchPage.mock.calls.length).toBe(calls);
+  });
+});
+
+describe("eviction", () => {
+  it("keeps at most maxPages pages, dropping the least recently wanted", async () => {
+    const { pages, requests } = setup(2000, { maxPages: 4 });
+    const answer = async () => {
+      requests.splice(0).forEach((r) => r.resolve());
+      await flush();
+    };
+
+    for (const start of [0, 300, 600, 900, 1200]) {
+      pages.setWindow(start, start + 10);
+      await answer();
+    }
+
+    expect(pages.cachedPageCount).toBeLessThanOrEqual(4);
+    // The newest window is there, the oldest pages are gone.
+    expect(pages.hasPage(12)).toBe(true);
+    expect(pages.hasPage(0)).toBe(false);
+    expect(pages.hasPage(1)).toBe(false);
+  });
+
+  it("never evicts a page of the window", async () => {
+    const { pages, requests } = setup(2000, { maxPages: 2 });
+    pages.setWindow(0, 250); // pages 0..2 (+3)
+    requests.forEach((r) => r.resolve());
+    await flush();
+    await flush();
+    expect(pages.get(0)).toBeDefined();
+    expect(pages.get(150)).toBeDefined();
+    expect(pages.get(249)).toBeDefined();
+  });
+
+  it("loads again a page that was evicted when it comes back", async () => {
+    const { pages, requests } = setup(2000, { maxPages: 2 });
+    const answer = async () => {
+      requests.splice(0).forEach((r) => r.resolve());
+      await flush();
+    };
+    pages.setWindow(0, 10);
+    await answer();
+    pages.setWindow(1000, 1010);
+    await answer();
+    pages.setWindow(1500, 1510);
+    await answer();
+    expect(pages.hasPage(0)).toBe(false);
+
+    pages.setWindow(0, 10);
+    expect(offsets(requests)).toContain(0);
+  });
+});
+
+describe("growth and invalidation", () => {
+  it("serves the outdated records while the fresh ones are fetched", async () => {
+    const { pages, state, requests } = setup(150);
+    pages.setWindow(0, 50);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    const before = pages.get(10)!;
+    expect(pages.get(120)).toBeDefined();
+
+    // 100 more images are indexed: the page 1 is not complete any more.
+    state.total = 250;
+    pages.setTotal(250);
+    pages.invalidate();
+
+    // Nothing flashes: the old record is still served...
+    expect(pages.get(10)).toBe(before);
+    // ...and the pages of the window are fetched again.
+    expect(offsets(requests)).toEqual([0, 100]);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(220)).toBeUndefined(); // page 2 is out of the window (0..50, next is 1)
+    pages.setWindow(200, 250);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(220)?.id).toBe(220);
+  });
+
+  it("keeps the same object for a record that did not change", async () => {
+    const { pages, requests } = setup(100);
+    pages.setWindow(0, 10);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    const first = pages.get(3)!;
+    const versionBefore = pages.version;
+
+    pages.invalidate();
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+
+    expect(pages.version).toBeGreaterThan(versionBefore);
+    expect(pages.get(3)).toBe(first);
+  });
+
+  it("replaces a record that changed", async () => {
+    const { pages, requests } = setup(100);
+    pages.setWindow(0, 10);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    const first = pages.get(3)!;
+
+    pages.invalidate();
+    requests
+      .splice(0)
+      .forEach((r) =>
+        r.resolve(
+          Array.from({ length: 100 }, (_, i) =>
+            i === 3 ? record(3, { error: "decode: bad" }) : record(i),
+          ),
+        ),
+      );
+    await flush();
+
+    expect(pages.get(3)).not.toBe(first);
+    expect(pages.get(3)?.error).toBe("decode: bad");
+    expect(pages.get(4)).toBeDefined();
+  });
+
+  it("asks again when a request made before the invalidation is in flight", async () => {
+    const { pages, requests } = setup(100);
+    pages.setWindow(0, 10);
+    expect(requests).toHaveLength(1);
+
+    pages.invalidate();
+    expect(requests).toHaveLength(2);
+
+    // The first (outdated) answer is dropped, the second one is used.
+    requests[0].resolve([record(500)]);
+    await flush();
+    expect(pages.get(0)).toBeUndefined();
+    requests[1].resolve();
+    await flush();
+    expect(pages.get(0)?.id).toBe(0);
+  });
+
+  it("does not fetch outdated pages that are out of the window", async () => {
+    const { pages, requests, fetchPage } = setup(1000);
+    pages.setWindow(0, 10);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    pages.setWindow(800, 810);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    fetchPage.mockClear();
+
+    pages.invalidate();
+    // Only the pages around the window are requested (8, and 7 and 9), not page 0.
+    expect(offsets(requests)).not.toContain(0);
+  });
+
+  it("clamps the total and ignores an unchanged one", () => {
+    const { pages, fetchPage } = setup(100);
+    pages.setWindow(0, 10);
+    const calls = fetchPage.mock.calls.length;
+    pages.setTotal(100);
+    expect(fetchPage.mock.calls.length).toBe(calls);
+    pages.setTotal(-5);
+    expect(pages.total).toBe(0);
+  });
+});
+
+describe("failures", () => {
+  it("reports the error, does not retry by itself, and retries on demand", async () => {
+    const { pages, requests, fetchPage } = setup(1000);
+    pages.setWindow(0, 10);
+    requests[0].reject(backendError("index_database"));
+    await flush();
+
+    expect(pages.loadError).toEqual({
+      code: "index_database",
+      message: "index_database",
+    });
+    const calls = fetchPage.mock.calls.length;
+    pages.setWindow(0, 20);
+    expect(fetchPage.mock.calls.length).toBe(calls);
+
+    pages.retry();
+    expect(pages.loadError).toBeNull();
+    expect(fetchPage.mock.calls.length).toBeGreaterThan(calls);
+  });
+
+  it("counts a fetcher that throws as a failed request", async () => {
+    const pages = new ImagePages({
+      pageSize: 100,
+      fetchPage: () => {
+        throw new Error("boom");
+      },
+    });
+    pages.setTotal(10);
+    pages.setWindow(0, 10);
+    await flush();
+    expect(pages.loadError?.message).toBe("boom");
+    expect(pages.pendingRequests).toBe(0);
+  });
+
+  it("an invalidation clears the error and tries again", async () => {
+    const { pages, requests } = setup(100);
+    pages.setWindow(0, 10);
+    requests[0].reject(backendError("io"));
+    await flush();
+    pages.invalidate();
+    expect(pages.loadError).toBeNull();
+    expect(requests).toHaveLength(2);
+  });
+});
+
+describe("default fetcher", () => {
+  beforeEach(() => routeInvoke(invokeMock, {}));
+
+  it("reads the pages through library_list", async () => {
+    routeInvoke(invokeMock, {
+      library_list: (args) => {
+        const { offset, limit } = args as { offset: number; limit: number };
+        return Array.from({ length: Math.min(limit, 5 - offset) }, (_, i) =>
+          record(offset + i),
+        );
+      },
+    });
+    const pages = new ImagePages({ pageSize: 300 });
+    pages.setTotal(5);
+    pages.setWindow(0, 5);
+    await flush();
+
+    expect(invokeMock).toHaveBeenCalledWith("library_list", {
+      sort: "path",
+      offset: 0,
+      limit: 300,
+    });
+    expect(pages.get(4)?.id).toBe(4);
+    expect(pages.get(5)).toBeUndefined();
+  });
+});

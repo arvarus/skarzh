@@ -51,3 +51,31 @@ export const session: Session = {
   createdAt: summary.createdAt,
   updatedAt: summary.updatedAt,
 };
+
+type Listener = (event: { payload: unknown }) => void;
+
+/**
+ * Makes a mocked `listen` (`@tauri-apps/api/event`) keep its listeners, so that a test can emit
+ * the backend events with `emit(name, payload)`. `listenerCount(name)` tells how many are active
+ * (they go when the function returned by `listen` is called).
+ */
+export function routeEvents(listenMock: Mock) {
+  const listeners = new Map<string, Set<Listener>>();
+  listenMock.mockReset();
+  listenMock.mockImplementation(async (name: string, handler: Listener) => {
+    const set = listeners.get(name) ?? new Set<Listener>();
+    listeners.set(name, set);
+    set.add(handler);
+    return () => set.delete(handler);
+  });
+  return {
+    emit(name: string, payload: unknown): void {
+      for (const handler of [...(listeners.get(name) ?? [])]) {
+        handler({ payload });
+      }
+    },
+    listenerCount(name: string): number {
+      return listeners.get(name)?.size ?? 0;
+    },
+  };
+}

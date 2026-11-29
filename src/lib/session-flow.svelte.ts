@@ -21,7 +21,7 @@ export type Screen =
   | { kind: "startup"; summary: SessionSummary; pathTemplate: string }
   /** The previous session cannot be read: the only way out is a new session. */
   | { kind: "unreadable"; reason: AppError }
-  /** A session is open (placeholder until the work screens exist). */
+  /** A session is open: the library screen. */
   | { kind: "ready"; session: Session };
 
 /**

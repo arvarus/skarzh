@@ -1,0 +1,60 @@
+import type { SimpleKey } from "$lib/i18n";
+import type { ScanWarning } from "./library";
+
+/**
+ * Codes the backend gives to an image it could not process (the part before the colon of the
+ * `error` column, see "Index" in the README). Adding one to the backend means adding it here.
+ */
+export type KnownImageErrorCode =
+  "io" | "unsupported_format" | "too_large" | "decode" | "thumbnail";
+
+/** Message of each code of an image error. */
+export const IMAGE_ERROR_KEYS: Record<KnownImageErrorCode, SimpleKey> = {
+  io: "image.error.io",
+  unsupported_format: "image.error.unsupported_format",
+  too_large: "image.error.too_large",
+  decode: "image.error.decode",
+  thumbnail: "image.error.thumbnail",
+};
+
+function isKnownImageError(code: string): code is KnownImageErrorCode {
+  return Object.hasOwn(IMAGE_ERROR_KEYS, code);
+}
+
+/**
+ * The code of the `error` of an image record (`"<code>: <message>"`): `null` when the text does
+ * not have that shape. The message after the colon is a developer text, never shown.
+ */
+export function parseImageError(error: string): string | null {
+  const match = /^([a-z][a-z_]*):/.exec(error);
+  return match ? match[1] : null;
+}
+
+/** Message key of an image error: its code's, the generic one for a code that is not known. */
+export function imageErrorKey(error: string): SimpleKey {
+  const code = parseImageError(error);
+  return code !== null && isKnownImageError(code)
+    ? IMAGE_ERROR_KEYS[code]
+    : "image.error.unknown";
+}
+
+/** Message key of each kind of scan warning. */
+export const SCAN_WARNING_KEYS: Record<ScanWarning["code"], SimpleKey> = {
+  input_missing: "scan.warning.input_missing",
+  input_not_a_directory: "scan.warning.input_not_a_directory",
+  unreadable: "scan.warning.unreadable",
+  non_unicode_path: "scan.warning.non_unicode_path",
+};
+
+/** Message key of a scan warning (the generic one for a code a newer backend may add). */
+export function scanWarningKey(warning: { code: string }): SimpleKey {
+  return Object.hasOwn(SCAN_WARNING_KEYS, warning.code)
+    ? SCAN_WARNING_KEYS[warning.code as ScanWarning["code"]]
+    : "scan.warning.unknown";
+}
+
+/** The name of a file, from its Windows (or POSIX) path. */
+export function fileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
