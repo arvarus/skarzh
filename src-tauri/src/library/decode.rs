@@ -2,7 +2,13 @@
 //!
 //! The file is opened read only and read once: the EXIF block first, then the pixels. The image
 //! is decoded in memory one at a time per worker and dropped by the caller as soon as its
-//! thumbnail and hash exist.
+//! thumbnail exists.
+//!
+//! **Rule: every bulk decode path goes through [`decode_with`] / [`open_with`]**, which ask the
+//! caller for admission (a [`MemoryLimiter`](super::memory::MemoryLimiter) permit) once the
+//! header is read and before any pixel is decoded, and hand the admission back with the image so
+//! that the caller keeps it until the full-size buffers are dropped. [`decode`] does not limit
+//! anything and is meant for one image at a time (tests).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek};
@@ -13,11 +19,12 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use super::error::ImageError;
 use super::exif::{self, ExifInfo};
+use super::memory::estimate_decode_cost;
 
 /// Images with more pixels than this (100 megapixels, which still covers large panoramas) are
-/// refused (an error is recorded) instead of risking an out-of-memory abort: with
-/// `panic = "abort"` and one decoded image per worker (cores - 1), the worst case is about
-/// `workers * 4 bytes * MAX_PIXELS`.
+/// refused (an error is recorded) instead of risking an out-of-memory abort (with
+/// `panic = "abort"`). Together with the memory limiter (the concurrent decodes share a budget,
+/// see [`memory`](super::memory)) it bounds the memory of a run.
 pub const MAX_PIXELS: u64 = 100_000_000;
 
 /// Upper bound of the memory a decoder may allocate.
@@ -63,16 +70,34 @@ pub struct Decoded {
     pub exif: ExifInfo,
 }
 
-/// Opens and decodes the file (limit: [`MAX_PIXELS`]).
-pub fn open(path: &Path) -> Result<Decoded, ImageError> {
+/// Opens the file and decodes it like [`decode_with`] (limit: [`MAX_PIXELS`]).
+pub fn open_with<G>(
+    path: &Path,
+    admit: impl FnOnce(u64) -> Option<G>,
+) -> Result<Option<(Decoded, G)>, ImageError> {
     let file = File::open(path).map_err(|error| ImageError::Io(error.to_string()))?;
-    decode(BufReader::new(file), MAX_PIXELS)
+    decode_with(BufReader::new(file), MAX_PIXELS, admit)
+}
+
+/// Decodes without asking for any admission, see [`decode_with`]. Not for bulk work.
+pub fn decode<R: BufRead + Seek>(reader: R, max_pixels: u64) -> Result<Decoded, ImageError> {
+    let admitted = decode_with(reader, max_pixels, |_| Some(()))?;
+    Ok(admitted.expect("the admission always succeeds").0)
 }
 
 /// Reads the EXIF block, then decodes the pixels and applies the orientation. The format comes
 /// from the content, not from the file name. Images over `max_pixels` are refused before their
 /// pixels are decoded.
-pub fn decode<R: BufRead + Seek>(mut reader: R, max_pixels: u64) -> Result<Decoded, ImageError> {
+///
+/// Once the header is read (and before the pixels are), `admit` is called with the estimated peak
+/// memory of the decode in bytes ([`estimate_decode_cost`]). It returns the admission to hold
+/// until the image is dropped, which is returned with the image, or `None` to give up (the run
+/// is cancelled): `Ok(None)` is returned and nothing is decoded.
+pub fn decode_with<R: BufRead + Seek, G>(
+    mut reader: R,
+    max_pixels: u64,
+    admit: impl FnOnce(u64) -> Option<G>,
+) -> Result<Option<(Decoded, G)>, ImageError> {
     let exif = exif::read(&mut reader);
     reader
         .rewind()
@@ -100,15 +125,22 @@ pub fn decode<R: BufRead + Seek>(mut reader: R, max_pixels: u64) -> Result<Decod
     if u64::from(width) * u64::from(height) > max_pixels {
         return Err(ImageError::TooLarge { width, height });
     }
+    let cost = estimate_decode_cost(width, height, decoder.color_type().bytes_per_pixel());
+    let Some(admission) = admit(cost) else {
+        return Ok(None);
+    };
     let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
     if let Some(orientation) = exif.orientation.and_then(Orientation::from_exif) {
         image.apply_orientation(orientation);
     }
-    Ok(Decoded {
-        image,
-        format,
-        exif,
-    })
+    Ok(Some((
+        Decoded {
+            image,
+            format,
+            exif,
+        },
+        admission,
+    )))
 }
 
 fn map_image_error(error: image::ImageError) -> ImageError {
@@ -242,9 +274,65 @@ mod tests {
     }
 
     #[test]
+    fn asks_for_the_estimated_cost_once_the_header_is_read() {
+        let bytes = jpeg_bytes(&blob_image(40, 30, 3), 90);
+        let mut asked = Vec::new();
+        let (decoded, admission) = decode_with(Cursor::new(bytes), MAX_PIXELS, |cost| {
+            asked.push(cost);
+            Some("held")
+        })
+        .unwrap()
+        .expect("admitted");
+        // 40 x 30 pixels, 3 bytes per pixel, 2 copies.
+        assert_eq!(asked, [7200]);
+        assert_eq!(admission, "held");
+        assert_eq!((decoded.image.width(), decoded.image.height()), (40, 30));
+
+        // The cost comes from the header, before any pixel is decoded: this PNG has no pixel
+        // data, so decoding it fails, but the cost was asked first.
+        let mut asked = Vec::new();
+        let error = decode_with(
+            Cursor::new(png_header_only(10_000, 10_000)),
+            MAX_PIXELS,
+            |cost| {
+                asked.push(cost);
+                Some(())
+            },
+        )
+        .unwrap_err();
+        assert!(!matches!(error, ImageError::TooLarge { .. }), "{error:?}");
+        assert_eq!(asked, [10_000 * 10_000 * 3 * 2]);
+    }
+
+    #[test]
+    fn nothing_is_decoded_when_the_admission_is_declined() {
+        let bytes = png_header_only(10_000, 10_000);
+        // Declining returns `Ok(None)`, without the decoding error the missing pixels would
+        // cause.
+        let declined = decode_with(Cursor::new(bytes), MAX_PIXELS, |_| None::<()>).unwrap();
+        assert!(declined.is_none());
+    }
+
+    #[test]
+    fn the_pixel_limit_is_checked_before_the_admission() {
+        let mut asked = false;
+        let error = decode_with(
+            Cursor::new(png_header_only(12_000, 9_000)),
+            MAX_PIXELS,
+            |_| {
+                asked = true;
+                Some(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, ImageError::TooLarge { .. }));
+        assert!(!asked);
+    }
+
+    #[test]
     fn a_missing_file_is_an_io_error() {
         let tmp = tempfile::tempdir().unwrap();
-        let error = open(&tmp.path().join("nope.jpg")).unwrap_err();
+        let error = open_with(&tmp.path().join("nope.jpg"), |_| Some(())).unwrap_err();
         assert_eq!(error.code(), "io");
     }
 }

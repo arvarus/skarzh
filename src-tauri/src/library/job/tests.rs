@@ -30,7 +30,10 @@ impl Fixture {
             inputs: vec![self.tmp.path().join("inputs")],
             cache_dir: self.tmp.path().join("session").join("cache"),
             thumbnails_dir: self.tmp.path().join("session").join("thumbnails"),
-            options: Options { threads: Some(2) },
+            options: Options {
+                threads: Some(2),
+                ..Options::default()
+            },
         }
     }
 }

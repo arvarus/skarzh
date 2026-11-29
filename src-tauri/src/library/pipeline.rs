@@ -8,8 +8,12 @@
 //! 2. **Indexing**: a file whose row has the same path, size and modification time (and whose
 //!    thumbnail file still exists) is *unchanged* and not read at all. The others are decoded one
 //!    image at a time per worker of a bounded `rayon` pool (cores - 1, at least 1): EXIF,
-//!    orientation, thumbnail, perceptual hash. The results are written to the index in batches by
-//!    the calling thread, which is also the only one that calls the progress callback.
+//!    orientation, thumbnail, perceptual hash. The workers share a memory budget
+//!    ([`MemoryLimiter`]): a worker asks for the estimated cost of its image once the header is
+//!    read, waits when the decodes already running use up the budget, and gives it back as soon
+//!    as the full-size pixels are dropped, so the memory of a run does not grow with the number
+//!    of cores. The results are written to the index in batches by the calling thread, which is
+//!    also the only one that calls the progress callback.
 //! 3. **Pruning** (only when the run was not cancelled): rows whose file is gone are deleted with
 //!    their thumbnail, except below a folder that could not be read during this run; thumbnail
 //!    files that no row refers to are removed.
@@ -26,8 +30,12 @@ use std::time::{Duration, Instant};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::Serialize;
 
+use super::decode::Decoded;
+use super::error::ImageError;
 use super::error::LibraryError;
+use super::exif::ExifInfo;
 use super::index::{ExistingRow, ImageData, IndexStore};
+use super::memory::{self, MemoryLimiter};
 use super::scan::{self, ScanWarning, ScannedFile, is_under};
 use super::{CancelToken, Phase, Progress, decode, hash, thumbnail};
 
@@ -41,6 +49,18 @@ const FLUSH_BATCH: usize = 64;
 pub struct Options {
     /// Number of worker threads. `None`: the number of cores minus one, at least one.
     pub threads: Option<usize>,
+    /// Memory budget, in bytes, shared by the decodes running at the same time (see
+    /// [`memory`]). `None`: a quarter of the physical memory, between 1 and 4 GiB
+    /// ([`memory::default_budget`]). An image whose estimated cost is over the budget is still
+    /// processed, alone. Tests use a tiny value to decode one image at a time.
+    pub memory_budget_bytes: Option<u64>,
+}
+
+/// What the workers of a run share.
+struct Workers<'a> {
+    threads: usize,
+    limiter: &'a MemoryLimiter,
+    cancel: &'a CancelToken,
 }
 
 /// What a run did.
@@ -117,6 +137,32 @@ pub fn run(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Summary, LibraryError> {
+    let limiter = MemoryLimiter::new(
+        options
+            .memory_budget_bytes
+            .unwrap_or_else(memory::default_budget),
+    );
+    run_with_limiter(
+        inputs,
+        thumbnails_dir,
+        index,
+        options,
+        &limiter,
+        cancel,
+        on_progress,
+    )
+}
+
+/// [`run`] with the memory limiter given by the caller (so that tests can look at it).
+fn run_with_limiter(
+    inputs: &[PathBuf],
+    thumbnails_dir: &Path,
+    index: &mut IndexStore,
+    options: &Options,
+    limiter: &MemoryLimiter,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Summary, LibraryError> {
     let mut summary = Summary::default();
 
     // 1. Scanning.
@@ -153,12 +199,16 @@ pub fn run(
         total: Some(total),
     });
 
+    let workers = Workers {
+        threads: options.threads.unwrap_or_else(default_threads).max(1),
+        limiter,
+        cancel,
+    };
     let processed = process_jobs(
         &jobs,
         thumbnails_dir,
         index,
-        options,
-        cancel,
+        &workers,
         &mut summary,
         &mut |done| {
             on_progress(Progress {
@@ -225,8 +275,7 @@ fn process_jobs(
     jobs: &[Job<'_>],
     thumbnails_dir: &Path,
     index: &mut IndexStore,
-    options: &Options,
-    cancel: &CancelToken,
+    workers: &Workers<'_>,
     summary: &mut Summary,
     on_done: &mut dyn FnMut(u64),
 ) -> Result<usize, LibraryError> {
@@ -234,7 +283,7 @@ fn process_jobs(
         return Ok(0);
     }
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.threads.unwrap_or_else(default_threads).max(1))
+        .num_threads(workers.threads)
         .thread_name(|n| format!("skarzh-library-{n}"))
         .build()
         .map_err(|error| LibraryError::Io(format!("cannot start the worker pool: {error}")))?;
@@ -246,11 +295,19 @@ fn process_jobs(
     std::thread::scope(|scope| {
         scope.spawn(|| {
             pool.install(|| {
+                let stop = || {
+                    workers.cancel.is_cancelled()
+                        || abort.load(std::sync::atomic::Ordering::Relaxed)
+                };
                 jobs.par_iter().for_each_with(sender, |sender, job| {
-                    if cancel.is_cancelled() || abort.load(std::sync::atomic::Ordering::Relaxed) {
+                    if stop() {
                         return;
                     }
-                    let _ = sender.send(process_one(job, thumbnails_dir));
+                    // `None`: stopped while waiting for memory, there is nothing to record.
+                    if let Some(outcome) = process_one(job, thumbnails_dir, workers.limiter, &stop)
+                    {
+                        let _ = sender.send(outcome);
+                    }
                 });
             });
         });
@@ -330,50 +387,103 @@ fn write_batch(
     Ok(())
 }
 
-fn process_one(job: &Job<'_>, thumbnails_dir: &Path) -> Outcome {
-    let (data, thumbnail_written) = analyze(job.file, thumbnails_dir);
-    Outcome {
+fn process_one(
+    job: &Job<'_>,
+    thumbnails_dir: &Path,
+    limiter: &MemoryLimiter,
+    stop: &dyn Fn() -> bool,
+) -> Option<Outcome> {
+    let (data, thumbnail_written) = analyze(job.file, thumbnails_dir, limiter, stop)?;
+    Some(Outcome {
         data,
         thumbnail_written,
         was_known: job.previous.is_some(),
         previous_thumbnail: job.previous.and_then(|row| row.thumbnail.clone()),
-    }
+    })
+}
+
+/// What is derived from the pixels of one image.
+struct Derived {
+    width: u32,
+    height: u32,
+    format: decode::SourceFormat,
+    exif: ExifInfo,
+    hash: u64,
+    thumbnail: String,
+    thumbnail_written: bool,
 }
 
 /// Decodes one file and derives its row: EXIF, dimensions, thumbnail, hash. Returns the row and
-/// whether a thumbnail file was written. The decoded image is dropped before returning.
-fn analyze(file: &ScannedFile, thumbnails_dir: &Path) -> (ImageData, bool) {
+/// whether a thumbnail file was written, or `None` when `stop()` ended the wait for memory
+/// before the image was decoded. The full-size image is dropped, and its share of the memory
+/// budget returned, before anything else is done with the thumbnail.
+fn analyze(
+    file: &ScannedFile,
+    thumbnails_dir: &Path,
+    limiter: &MemoryLimiter,
+    stop: &dyn Fn() -> bool,
+) -> Option<(ImageData, bool)> {
     let mut data = ImageData {
         path: file.path.clone(),
         size: file.size,
         mtime_ns: file.mtime_ns,
         ..ImageData::default()
     };
-    let result = decode::open(Path::new(&file.path)).and_then(|decoded| {
-        let thumbnail = thumbnail::render(&decoded.image);
-        let hash = hash::dhash(&thumbnail);
-        let key = thumbnail::key(&file.path, file.mtime_ns, file.size);
-        let (name, written) = thumbnail::store(thumbnails_dir, &key, &thumbnail)?;
-        Ok((decoded, hash, name, written))
-    });
-    match result {
-        Ok((decoded, hash, name, written)) => {
-            data.width = Some(decoded.image.width());
-            data.height = Some(decoded.image.height());
-            data.format = Some(decoded.format.name().to_string());
-            data.date_taken = decoded.exif.date_taken;
-            data.camera_make = decoded.exif.camera_make;
-            data.camera_model = decoded.exif.camera_model;
-            data.orientation = decoded.exif.orientation;
-            data.thumbnail = Some(name);
-            data.dhash = Some(hash);
-            (data, written)
+    match derive(file, thumbnails_dir, limiter, stop) {
+        Ok(None) => None,
+        Ok(Some(derived)) => {
+            data.width = Some(derived.width);
+            data.height = Some(derived.height);
+            data.format = Some(derived.format.name().to_string());
+            data.date_taken = derived.exif.date_taken;
+            data.camera_make = derived.exif.camera_make;
+            data.camera_model = derived.exif.camera_model;
+            data.orientation = derived.exif.orientation;
+            data.thumbnail = Some(derived.thumbnail);
+            data.dhash = Some(derived.hash);
+            Some((data, derived.thumbnail_written))
         }
         Err(error) => {
             data.error = Some(error.to_record());
-            (data, false)
+            Some((data, false))
         }
     }
+}
+
+fn derive(
+    file: &ScannedFile,
+    thumbnails_dir: &Path,
+    limiter: &MemoryLimiter,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Derived>, ImageError> {
+    let Some((decoded, permit)) =
+        decode::open_with(Path::new(&file.path), |cost| limiter.acquire(cost, stop))?
+    else {
+        return Ok(None);
+    };
+    let Decoded {
+        image,
+        format,
+        exif,
+    } = decoded;
+    let (width, height) = (image.width(), image.height());
+    let thumbnail = thumbnail::render(&image);
+    // Nothing needs the full-size pixels any more: give the memory back before hashing and
+    // writing the file, which only use the small thumbnail.
+    drop(image);
+    drop(permit);
+    let hash = hash::dhash(&thumbnail);
+    let key = thumbnail::key(&file.path, file.mtime_ns, file.size);
+    let (name, written) = thumbnail::store(thumbnails_dir, &key, &thumbnail)?;
+    Ok(Some(Derived {
+        width,
+        height,
+        format,
+        exif,
+        hash,
+        thumbnail: name,
+        thumbnail_written: written,
+    }))
 }
 
 fn remove_thumbnail(thumbnails_dir: &Path, name: &str) {

@@ -43,8 +43,8 @@ pub const FALLBACK_BUDGET: u64 = 2 << 30;
 ///
 /// A quarter leaves the rest to the application, the web view, the operating system and the
 /// other programs of the user; the floor keeps a few large photos decoding in parallel on a
-/// small machine; the cap holds 19 workers (a 20-thread machine) decoding 24 megapixel photos (144 MB
-/// each) at once, so with enough memory it is never the limit for ordinary photos.
+/// small machine; the cap holds 19 workers (a 20-thread machine) decoding 24 megapixel photos
+/// (144 MB each) at once, so with enough memory it is never the limit for ordinary photos.
 pub fn budget_for(physical_bytes: Option<u64>) -> u64 {
     physical_bytes.map_or(FALLBACK_BUDGET, |bytes| {
         (bytes / 4).clamp(MIN_BUDGET, MAX_BUDGET)
