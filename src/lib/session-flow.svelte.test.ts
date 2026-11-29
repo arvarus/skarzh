@@ -27,21 +27,17 @@ describe("startup routing", () => {
     expect(flow.screen).toEqual({ kind: "wizard" });
   });
 
-  it("goes to the startup screen, with the template, when a session exists", async () => {
+  it("goes to the startup screen from session_status alone, the summary has the template", async () => {
     routeInvoke(invokeMock, {
       session_status: () => ({ state: "existing", summary }),
-      session_get: () => session,
     });
     const flow = new SessionFlow();
 
     await flow.start();
 
-    expect(flow.screen).toEqual({
-      kind: "startup",
-      summary,
-      pathTemplate: "{year}/{month}/{filename}",
-    });
-    expect(commandsCalled()).toEqual(["session_status", "session_get"]);
+    expect(flow.screen).toEqual({ kind: "startup", summary });
+    expect(summary.pathTemplate).toBe("{year}/{month}/{filename}");
+    expect(commandsCalled()).toEqual(["session_status"]);
   });
 
   it("goes to the unreadable screen, with the reason, for a corrupted session", async () => {
@@ -89,30 +85,12 @@ describe("startup routing", () => {
       error: { code: "unknown" },
     });
   });
-
-  it("shows an error screen when the session behind an existing status cannot be read", async () => {
-    routeInvoke(invokeMock, {
-      session_status: () => ({ state: "existing", summary }),
-      session_get: () => {
-        throw backendError("session_corrupted");
-      },
-    });
-    const flow = new SessionFlow();
-
-    await flow.start();
-
-    expect(flow.screen).toMatchObject({
-      kind: "error",
-      error: { code: "session_corrupted" },
-    });
-  });
 });
 
 describe("continue the previous session", () => {
   async function startupFlow(): Promise<SessionFlow> {
     routeInvoke(invokeMock, {
       session_status: () => ({ state: "existing", summary }),
-      session_get: () => session,
       session_resume: () => session,
     });
     const flow = new SessionFlow();
@@ -180,7 +158,6 @@ describe("reset confirmation", () => {
         state === "existing"
           ? { state, summary }
           : { state, reason: backendError("session_schema_too_new") },
-      session_get: () => session,
       session_reset: () => undefined,
     });
     const flow = new SessionFlow();

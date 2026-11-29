@@ -28,13 +28,18 @@ export function routeInvoke(
 }
 
 /** An error shaped like the ones the backend returns. */
-export function backendError(code: string, message = code): AppError {
-  return { code, message };
+export function backendError(
+  code: string,
+  message = code,
+  context?: Record<string, string>,
+): AppError {
+  return context ? { code, message, context } : { code, message };
 }
 
 export const summary: SessionSummary = {
   inputFolders: ["C:\\photos\\2023", "D:\\camera"],
   outputFolder: "E:\\sorted",
+  pathTemplate: "{year}/{month}/{filename}",
   createdAt: "2024-07-14T09:05:00Z",
   updatedAt: "2024-07-15T10:00:00Z",
 };
@@ -42,7 +47,7 @@ export const summary: SessionSummary = {
 export const config: SessionConfig = {
   inputFolders: summary.inputFolders,
   outputFolder: summary.outputFolder,
-  pathTemplate: "{year}/{month}/{filename}",
+  pathTemplate: summary.pathTemplate,
 };
 
 export const session: Session = {

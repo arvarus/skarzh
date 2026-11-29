@@ -128,7 +128,6 @@ describe("startup", () => {
     const user = userEvent.setup();
     routeInvoke(invokeMock, {
       session_status: () => ({ state: "existing", summary }),
-      session_get: () => session,
       session_resume: () => session,
       ...libraryHandlers,
     });
@@ -144,6 +143,19 @@ describe("startup", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("E:\\sorted")).toBeInTheDocument();
     expect(commands()).toContain("session_resume");
+  });
+
+  it("shows the template of the previous session without reading the session", async () => {
+    routeInvoke(invokeMock, {
+      session_status: () => ({ state: "existing", summary }),
+    });
+    render(Page);
+
+    expect(
+      await screen.findByRole("heading", { name: "Welcome back" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("{year}/{month}/{filename}")).toBeInTheDocument();
+    expect(commands()).toEqual(["session_status"]);
   });
 
   it("explains an unreadable session and only offers a new one", async () => {
@@ -168,7 +180,6 @@ describe("new session", () => {
   function existingSession() {
     routeInvoke(invokeMock, {
       session_status: () => ({ state: "existing", summary }),
-      session_get: () => session,
       session_reset: () => undefined,
       ...templateHandlers,
     });
@@ -355,6 +366,32 @@ describe("wizard", () => {
     expect(screen.queryByText(/raw:/)).toBeNull();
     expect(submitButton()).toBeEnabled();
   });
+
+  it("names the folders of a create error", async () => {
+    const user = await openWizard();
+    openMock.mockResolvedValueOnce(["C:\\photos", "C:\\photos\\2023"]);
+    await user.click(screen.getByRole("button", { name: "Add folders…" }));
+    openMock.mockResolvedValueOnce("E:\\sorted");
+    await user.click(screen.getByRole("button", { name: "Choose folder…" }));
+    await waitFor(() => expect(submitButton()).toBeEnabled());
+    routeInvoke(invokeMock, {
+      session_create: () => {
+        throw backendError("nested_inputs", "raw: C:\\photos", {
+          path: "C:\\photos\\2023",
+          otherPath: "C:\\photos",
+        });
+      },
+      ...templateHandlers,
+    });
+
+    await user.click(submitButton());
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "The input folder C:\\photos\\2023 is inside the input folder C:\\photos.",
+    );
+    expect(screen.queryByText(/raw:/)).toBeNull();
+  });
 });
 
 describe("library screen", () => {
@@ -368,7 +405,6 @@ describe("library screen", () => {
     const user = userEvent.setup();
     routeInvoke(invokeMock, {
       session_status: () => ({ state: "existing", summary }),
-      session_get: () => session,
       session_resume: () => session,
       ...libraryHandlers,
     });

@@ -92,6 +92,51 @@ export const ERROR_MESSAGE_KEYS: Record<KnownErrorCode, SimpleKey> = {
   template_too_long: "error.template_too_long",
 };
 
+/**
+ * Codes whose message can name the folder(s) of the error `context`: the catalogue key of the
+ * message with its `{param}` placeholders, and the context keys it needs. The backend sets them
+ * for the folder validation errors (see "Error codes" in the README); without them (an older
+ * backend, a context that lacks a key) the plain message of {@link ERROR_MESSAGE_KEYS} is shown.
+ */
+export const CONTEXT_MESSAGES: Partial<
+  Record<KnownErrorCode, { key: SimpleKey; params: readonly string[] }>
+> = {
+  path_not_absolute: {
+    key: "error.path_not_absolute.named",
+    params: ["path"],
+  },
+  input_not_found: { key: "error.input_not_found.named", params: ["path"] },
+  input_not_a_directory: {
+    key: "error.input_not_a_directory.named",
+    params: ["path"],
+  },
+  duplicate_input: { key: "error.duplicate_input.named", params: ["path"] },
+  nested_inputs: {
+    key: "error.nested_inputs.named",
+    params: ["path", "otherPath"],
+  },
+  output_inside_input: {
+    key: "error.output_inside_input.named",
+    params: ["path", "otherPath"],
+  },
+  input_inside_output: {
+    key: "error.input_inside_output.named",
+    params: ["path", "otherPath"],
+  },
+  output_not_a_directory: {
+    key: "error.output_not_a_directory.named",
+    params: ["path"],
+  },
+  output_create_failed: {
+    key: "error.output_create_failed.named",
+    params: ["path"],
+  },
+  session_dir_conflict: {
+    key: "error.session_dir_conflict.named",
+    params: ["path"],
+  },
+};
+
 function isKnownCode(code: string): code is KnownErrorCode {
   return Object.hasOwn(ERROR_MESSAGE_KEYS, code);
 }
@@ -106,8 +151,26 @@ export function errorMessageKey(error: AppError): SimpleKey {
   return "error.generic";
 }
 
-/** The localised text shown for an error. The raw backend `message` is never displayed. */
+/**
+ * The localised text shown for an error. It names the folder(s) of the error `context` when the
+ * code has such a message and the backend gave them. The raw backend `message` is never
+ * displayed.
+ */
 export function errorMessage(error: AppError): string {
+  const named = isKnownCode(error.code)
+    ? CONTEXT_MESSAGES[error.code]
+    : undefined;
+  const context = error.context;
+  if (
+    named &&
+    context &&
+    named.params.every((name) => Object.hasOwn(context, name))
+  ) {
+    return t(
+      named.key,
+      Object.fromEntries(named.params.map((name) => [name, context[name]])),
+    );
+  }
   return t(errorMessageKey(error));
 }
 

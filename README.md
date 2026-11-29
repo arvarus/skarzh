@@ -73,7 +73,7 @@ A reset deletes `session/` recursively. It refuses (`reset_unsafe`, nothing touc
 
 ### Commands
 
-On failure every command returns an error `{ "code": string, "message": string }`; switch on `code`.
+On failure every command returns an error `{ "code": string, "message": string, "context"?: { [key: string]: string } }`; switch on `code`. `context` holds the folders a validation error is about (see "Error codes" below) and is left out when there is none.
 
 | Command                                | Result                                                                                            |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -101,10 +101,15 @@ type Session = {
 type SessionSummary = {
   inputFolders: string[];
   outputFolder: string;
+  pathTemplate: string; // so that the startup screen needs no `session_get`
   createdAt: string;
   updatedAt: string;
 };
-type AppError = { code: string; message: string };
+type AppError = {
+  code: string;
+  message: string; // English, for logs: the UI never displays it
+  context?: { path?: string; otherPath?: string }; // see below
+};
 type SessionStatus =
   | { state: "none" }
   | { state: "existing"; summary: SessionSummary }
@@ -128,6 +133,19 @@ type SessionStatus =
 | `reset_unsafe`                                                                      | the reset safety checks refused to delete                              |
 | `io`                                                                                | other i/o error                                                        |
 | `template_*`                                                                        | invalid path template, see below                                       |
+
+The validation errors about a folder carry its path(s) in `context` (strings, camelCase keys), so that the UI can name the folder; the other errors have no `context`. `path` is the offending folder and `otherPath` the folder it conflicts with:
+
+| Code                                                                                                       | `path`                          | `otherPath`                |
+| ---------------------------------------------------------------------------------------------------------- | ------------------------------- | -------------------------- |
+| `path_not_absolute`, `input_not_found`, `input_not_a_directory`, `duplicate_input` (the second occurrence) | the input (as sent)             |                            |
+| `nested_inputs`                                                                                            | the inner input                 | the outer input            |
+| `output_inside_input`                                                                                      | the output                      | the input that contains it |
+| `input_inside_output`                                                                                      | the input                       | the output                 |
+| `output_not_a_directory`, `output_create_failed`                                                           | the output                      |                            |
+| `session_dir_conflict`                                                                                     | the input or output in conflict |                            |
+
+For example `{ "code": "nested_inputs", "message": "...", "context": { "path": "C:\\photos\\2023", "otherPath": "C:\\photos" } }`. `path_not_absolute` is reported for the first relative path found, input or output.
 
 ### Path template
 
@@ -258,14 +276,14 @@ The thumbnails are served to the window by Tauri's asset protocol (no base64 thr
 
 Every launch starts from `session_status` (a full reload of the window does too), then shows one of these screens:
 
-| Status       | Screen                                                                                                                                                   |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| (reading)    | A short loading message. If `session_status` fails, an error with a **Try again** button.                                                                |
-| `none`       | The **setup wizard** (first run, or after a reset).                                                                                                      |
-| `existing`   | A summary of the previous session (input folders, output folder, path template, creation date) and two choices: **Continue session** or **New session**. |
-| `unreadable` | An explanation that the previous session cannot be resumed (corrupted, or written by a newer version), with **New session** as the only choice.          |
+| Status       | Screen                                                                                                                                                                                                              |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (reading)    | A short loading message. If `session_status` fails, an error with a **Try again** button.                                                                                                                           |
+| `none`       | The **setup wizard** (first run, or after a reset).                                                                                                                                                                 |
+| `existing`   | A summary of the previous session (input folders, output folder, path template, creation date, all from the `summary` of `session_status`: no other call) and two choices: **Continue session** or **New session**. |
+| `unreadable` | An explanation that the previous session cannot be resumed (corrupted, or written by a newer version), with **New session** as the only choice.                                                                     |
 
-- **Setup wizard**: add one or more input folders (native folder picker, several folders at once, duplicates ignored, each one removable), choose the output folder (it is created when missing), and edit the path template (suggested: `{year}/{month}/{filename}`). The template is checked as you type with `validate_path_template` / `preview_path_template`: the error of the current rule is shown, or a preview built from the sample photo. The tokens are listed and can be inserted at the caret. **Create session** is disabled until there is at least one input folder, an output folder and a valid template. A refusal by `session_create` (`input_not_found`, `nested_inputs`, `output_inside_input`...) is shown next to the field it is about.
+- **Setup wizard**: add one or more input folders (native folder picker, several folders at once, duplicates ignored, each one removable), choose the output folder (it is created when missing), and edit the path template (suggested: `{year}/{month}/{filename}`). The template is checked as you type with `validate_path_template` / `preview_path_template`: the error of the current rule is shown, or a preview built from the sample photo. The tokens are listed and can be inserted at the caret. **Create session** is disabled until there is at least one input folder, an output folder and a valid template. A refusal by `session_create` (`input_not_found`, `nested_inputs`, `output_inside_input`...) is shown next to the field it is about, naming the folder(s) from the error `context` (`Input folder not found: C:\photos`).
 - **New session** always asks for a confirmation that lists what is deleted (the settings, the thumbnails cache, the computed hashes, the scan data) and states that the photos in the input and output folders are never touched. Cancelling keeps the session; confirming calls `session_reset` and opens the wizard.
 - **Library**: after creating or continuing a session the window shows the library, see below.
 
@@ -285,7 +303,7 @@ The native folder picker comes from `tauri-plugin-dialog`; the only permission g
 
 ### Languages
 
-The interface is ready for several languages but only English is shipped. No user-facing text is written in a component: every string comes from a message catalogue through `t()` (plain message) or `tn()` (message with plural forms), from `#lib/i18n/index.ts`. Dates go through `formatDateTime()` (`Intl.DateTimeFormat`) and plurals through `Intl.PluralRules`. The raw `message` of a backend error is never displayed: `src/lib/errors.ts` maps each error `code` (all the codes listed above, a test checks it against this README) to a message key, and an unknown code falls back to a generic message.
+The interface is ready for several languages but only English is shipped. No user-facing text is written in a component: every string comes from a message catalogue through `t()` (plain message) or `tn()` (message with plural forms), from `#lib/i18n/index.ts`. Dates go through `formatDateTime()` (`Intl.DateTimeFormat`) and plurals through `Intl.PluralRules`. The raw `message` of a backend error is never displayed: `src/lib/errors.ts` maps each error `code` (all the codes listed above, a test checks it against this README) to a message key, and an unknown code falls back to a generic message. The codes that have a folder `context` also have a `.named` message with `{path}` / `{otherPath}` placeholders, used when the backend gave those keys (the plain message otherwise).
 
 To add a language, for example French:
 

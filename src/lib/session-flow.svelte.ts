@@ -1,5 +1,4 @@
 import {
-  getSession,
   getSessionStatus,
   resetSession,
   resumeSession,
@@ -13,12 +12,12 @@ import {
 export type Screen =
   /** `session_status` is being read. */
   | { kind: "loading" }
-  /** `session_status` (or reading the session behind it) failed: show it with a retry. */
+  /** `session_status` failed: show it with a retry. */
   | { kind: "error"; error: AppError }
   /** No session: the first-run wizard. */
   | { kind: "wizard" }
   /** A readable session exists: continue it or start a new one. */
-  | { kind: "startup"; summary: SessionSummary; pathTemplate: string }
+  | { kind: "startup"; summary: SessionSummary }
   /** The previous session cannot be read: the only way out is a new session. */
   | { kind: "unreadable"; reason: AppError }
   /** A session is open: the library screen. */
@@ -51,16 +50,9 @@ export class SessionFlow {
         case "none":
           this.screen = { kind: "wizard" };
           break;
-        case "existing": {
-          // The summary does not carry the path template, which the startup screen shows.
-          const session = await getSession();
-          this.screen = {
-            kind: "startup",
-            summary: status.summary,
-            pathTemplate: session.config.pathTemplate,
-          };
+        case "existing":
+          this.screen = { kind: "startup", summary: status.summary };
           break;
-        }
         case "unreadable":
           this.screen = { kind: "unreadable", reason: status.reason };
           break;

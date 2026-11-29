@@ -38,6 +38,28 @@ describe("toAppError", () => {
     });
   });
 
+  it("keeps the string entries of the context of a backend error", () => {
+    expect(
+      toAppError({
+        code: "nested_inputs",
+        message: "x",
+        context: { path: "C:\\a\\b", otherPath: "C:\\a", count: 3 },
+      }),
+    ).toEqual({
+      code: "nested_inputs",
+      message: "x",
+      context: { path: "C:\\a\\b", otherPath: "C:\\a" },
+    });
+  });
+
+  it("leaves the context out when there is none", () => {
+    for (const context of [undefined, null, "x", {}, { n: 1 }]) {
+      const error = toAppError({ code: "io", message: "x", context });
+      expect(error).toEqual({ code: "io", message: "x" });
+      expect(error).not.toHaveProperty("context");
+    }
+  });
+
   it("turns anything else into the unknown code", () => {
     expect(toAppError(new Error("boom"))).toEqual({
       code: "unknown",
@@ -95,6 +117,24 @@ describe("command wrappers", () => {
     expect(toAppError(error)).toEqual({
       code: "nested_inputs",
       message: "a is inside b",
+    });
+  });
+
+  it("carries the context of the backend error on the AppFailure", async () => {
+    invokeMock.mockRejectedValue({
+      code: "input_not_found",
+      message: "input folder not found: C:\\nope",
+      context: { path: "C:\\nope" },
+    });
+
+    const error = await createSession(config).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(AppFailure);
+    expect((error as AppFailure).context).toEqual({ path: "C:\\nope" });
+    expect(toAppError(error)).toEqual({
+      code: "input_not_found",
+      message: "input folder not found: C:\\nope",
+      context: { path: "C:\\nope" },
     });
   });
 

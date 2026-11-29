@@ -185,24 +185,44 @@ export const en = {
   "error.no_input_folders": "Add at least one input folder.",
   "error.path_not_absolute":
     "A folder path is not complete. Choose the folders again with the folder picker.",
+  "error.path_not_absolute.named":
+    "This folder path is not complete: {path}. Choose the folders again with the folder picker.",
   "error.input_not_found":
     "An input folder does not exist (any more). Remove it from the list or choose another one.",
+  "error.input_not_found.named":
+    "Input folder not found: {path}. Remove it from the list or choose another one.",
   "error.input_not_a_directory":
     "An input path is a file, not a folder. Remove it and choose a folder.",
+  "error.input_not_a_directory.named":
+    "This input path is a file, not a folder: {path}. Remove it and choose a folder.",
   "error.duplicate_input":
     "The same input folder is in the list more than once. Remove the duplicate.",
+  "error.duplicate_input.named":
+    "This input folder is in the list more than once: {path}. Remove the duplicate.",
   "error.nested_inputs":
     "An input folder is inside another input folder. Keep only the outer one.",
+  "error.nested_inputs.named":
+    "The input folder {path} is inside the input folder {otherPath}. Keep only the outer one.",
   "error.output_inside_input":
     "The output folder is inside an input folder (or is the same folder). Choose an output folder outside the input folders.",
+  "error.output_inside_input.named":
+    "The output folder {path} is inside the input folder {otherPath} (or is the same folder). Choose an output folder outside the input folders.",
   "error.input_inside_output":
     "An input folder is inside the output folder. Choose an output folder that does not contain the input folders.",
+  "error.input_inside_output.named":
+    "The input folder {path} is inside the output folder {otherPath}. Choose an output folder that does not contain the input folders.",
   "error.output_not_a_directory":
     "The output path is a file, not a folder. Choose another output folder.",
+  "error.output_not_a_directory.named":
+    "The output path is a file, not a folder: {path}. Choose another output folder.",
   "error.output_create_failed":
     "The output folder could not be created. Check that you may write there, or choose another location.",
+  "error.output_create_failed.named":
+    "The output folder could not be created: {path}. Check that you may write there, or choose another location.",
   "error.session_dir_conflict":
     "One of the folders overlaps the data skarzh keeps for its own use. Choose another folder.",
+  "error.session_dir_conflict.named":
+    "The folder {path} overlaps the data skarzh keeps for its own use. Choose another folder.",
   "error.session_already_exists":
     "A session already exists. Restart skarzh to continue it or to start a new one.",
   "error.no_session": "There is no saved session.",

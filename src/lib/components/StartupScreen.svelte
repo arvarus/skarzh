@@ -7,14 +7,12 @@
 
   let {
     summary,
-    pathTemplate,
     resuming,
     resumeError,
     onResume,
     onNewSession,
   }: {
     summary: SessionSummary;
-    pathTemplate: string;
     resuming: boolean;
     resumeError: AppError | null;
     onResume: () => void;
@@ -31,7 +29,7 @@
   <SessionDetails
     inputFolders={summary.inputFolders}
     outputFolder={summary.outputFolder}
-    {pathTemplate}
+    pathTemplate={summary.pathTemplate}
     createdAt={summary.createdAt}
   />
 
