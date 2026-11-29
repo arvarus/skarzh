@@ -27,10 +27,25 @@ The first run compiles the Rust dependencies, which takes a few minutes. Vite se
 ## Build
 
 ```sh
+npm run tauri build
+```
+
+This builds the release executable and the Windows installer. The installer lands in `src-tauri/target/release/bundle/nsis/skarzh_<version>_x64-setup.exe` (about 2.6 MB) and the executable in `src-tauri/target/release/skarzh.exe`. A build takes about 5 minutes from scratch on a quiet 20-thread machine (the release profile uses `lto = true` and `codegen-units = 1`; about 3 minutes with a warm cache). For the executable only, without the installer:
+
+```sh
 npm run tauri build -- --no-bundle
 ```
 
-This produces the executable at `src-tauri/target/release/skarzh.exe` without generating an installer (about 5 minutes from scratch on a quiet 20-thread machine; the release profile uses `lto = true` and `codegen-units = 1`). Installer packaging is not configured yet.
+### Installer
+
+- **Format: NSIS** (`bundle.targets` is `["nsis"]` in `src-tauri/tauri.conf.json`, not `"all"`). NSIS is the usual choice for a per-user installer: it installs without an administrator prompt and needs no extra tooling beyond what Tauri downloads itself. MSI was not chosen: it needs the WiX toolset, and a per-user MSI is awkward to produce (MSI is mainly meant for per-machine installs and managed deployments, which are not a goal here). Only Windows is targeted, so no other bundle type is built.
+- **Per user, no administrator prompt**: `bundle.windows.nsis.installMode` is `currentUser`. The application is installed in `%LOCALAPPDATA%\skarzh` by default (the user can pick another folder), the shortcut goes in the current user's Start menu and the uninstall entry is under `HKCU`. The installer also accepts `/S` (silent) and `/D=<folder>` (install folder; it must be the last argument, unquoted).
+- **Uninstall**: from Windows settings (Apps) or `uninstall.exe` in the install folder. It removes the program, the shortcut and the uninstall entry, and leaves the session data in `%LOCALAPPDATA%\com.arvarus.skarzh` unless the user ticks the box offered by the uninstaller. Observed with the silent uninstaller: it leaves the small `HKCU\Software\arvarus\skarzh` registry key (the install folder), written by the NSIS template of Tauri.
+- **WebView2**: the Tauri default is kept (`downloadBootstrapper`, silent). If the WebView2 runtime is missing (already installed on Windows 11), the installer downloads Microsoft's small bootstrapper and runs it, which needs an internet connection at that moment; when the runtime is present nothing is downloaded and the installer works offline.
+- **Metadata**: publisher and copyright `arvarus`, short and long description, category `Photography`, licence `MIT` with `LICENSE` shown by the installer (all in `bundle` of `tauri.conf.json`). The version comes from `tauri.conf.json`, kept in sync by release-please: do not edit it by hand. The identifier stays `com.arvarus.skarzh`.
+- **Not signed**: there is no code signing yet, so Windows SmartScreen warns when the installer is downloaded ("Windows protected your PC": More info, Run anyway). There is no auto-update either.
+- **Prerequisite**: the first bundling downloads NSIS and a Tauri NSIS plugin (checked by hash) from GitHub into `%LOCALAPPDATA%\tauri`, so it needs internet access once; nothing is installed system-wide.
+- **Release**: when release-please creates a release, the `installer` job of `release-please.yml` builds the installer from the tag and attaches it to the GitHub release (see [Continuous integration and releases](#continuous-integration-and-releases)).
 
 ## Checks
 
@@ -320,7 +335,7 @@ GitHub Actions workflows (`.github/workflows/`):
 - `ci.yml`: on every pull request and push to `main`, a single job on `windows-latest` that installs Node 24 and the stable Rust toolchain (with clippy and rustfmt) and runs `npm ci` then `npm run verify`.
 - `licenses.yml` (`Licenses`): on every pull request and push to `main`, three independent jobs: `Cargo licences` (cargo-deny: licences, sources and bans of the Rust dependencies), `npm licences` (`npm run licenses:check`) and `Notices up to date` (`npm run notices:check`, on `windows-latest`). See [Licences](#licences).
 - `pr-title.yml` and `commits.yml`: pull requests are squash-merged, so the PR title must follow [Conventional Commits](https://www.conventionalcommits.org) (`feat(scope): ...`, `fix: ...`, `chore: ...`), and so must every commit of the PR. Check a message locally with `echo "feat: add a thing" | npx commitlint`.
-- `release-please.yml`: [release-please](https://github.com/googleapis/release-please) keeps a release pull request open on `main`, built from the Conventional Commits merged since the last release. It bumps the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json` and writes `CHANGELOG.md`. Merging that pull request creates the `vX.Y.Z` tag and the GitHub release. No installer is built or attached yet.
+- `release-please.yml`: [release-please](https://github.com/googleapis/release-please) keeps a release pull request open on `main`, built from the Conventional Commits merged since the last release. It bumps the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json` and writes `CHANGELOG.md`. Merging that pull request creates the `vX.Y.Z` tag and the GitHub release; a second job (`installer`, on `windows-latest`) then checks out the tag, runs `npm run tauri build` and attaches the NSIS installer (`skarzh_<version>_x64-setup.exe`) to that release with `gh release upload --clobber`, using the built-in `GITHUB_TOKEN` (`contents: write` on that job only). It only runs when a release was created.
 
 The release workflow needs a `RELEASE_PLEASE_TOKEN` repository secret (a fine-grained token on this repository with read and write access to Contents and Pull requests), so that the checks run on the release pull request.
 
