@@ -44,6 +44,8 @@ This produces the executable at `src-tauri/target/release/skarzh.exe` without ge
 | `npm run verify:rust`  | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` |
 | `npm run verify`       | `verify:front` then `verify:rust`: run it before every commit                     |
 
+The licence checks (`npm run licenses:check`, `cargo deny`, `npm run notices:check`) are separate from `verify`: see [Licences](#licences).
+
 ## Session
 
 skarzh works on one session at a time. A session is the user's setup (input folders, output folder, path template) plus everything the application derives from it (scan results, thumbnail cache, perceptual hashes, later review decisions). At each launch the user continues the previous session or starts a new one: a new session deletes all the application data of the previous one. The input and output folders belong to the user: the session logic never modifies or deletes anything in them (it only creates the output folder when it is missing).
@@ -282,6 +284,7 @@ When adding a message: add the key to `en.ts` first (it defines the `MessageKey`
 GitHub Actions workflows (`.github/workflows/`):
 
 - `ci.yml`: on every pull request and push to `main`, a single job on `windows-latest` that installs Node 24 and the stable Rust toolchain (with clippy and rustfmt) and runs `npm ci` then `npm run verify`.
+- `licenses.yml` (`Licenses`): on every pull request and push to `main`, three independent jobs: `Cargo licences` (cargo-deny: licences, sources and bans of the Rust dependencies), `npm licences` (`npm run licenses:check`) and `Notices up to date` (`npm run notices:check`, on `windows-latest`). See [Licences](#licences).
 - `pr-title.yml` and `commits.yml`: pull requests are squash-merged, so the PR title must follow [Conventional Commits](https://www.conventionalcommits.org) (`feat(scope): ...`, `fix: ...`, `chore: ...`), and so must every commit of the PR. Check a message locally with `echo "feat: add a thing" | npx commitlint`.
 - `release-please.yml`: [release-please](https://github.com/googleapis/release-please) keeps a release pull request open on `main`, built from the Conventional Commits merged since the last release. It bumps the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json` and writes `CHANGELOG.md`. Merging that pull request creates the `vX.Y.Z` tag and the GitHub release. No installer is built or attached yet.
 
@@ -291,7 +294,44 @@ The release workflow needs a `RELEASE_PLEASE_TOKEN` repository secret (a fine-gr
 
 - `src/`: Svelte front end. `routes/` holds the single page (the startup screens and the library screen), `lib/` the typed backend wrappers (`session.ts`, `library.ts`), the state classes (`session-flow.svelte.ts`, `wizard.svelte.ts`, `scan-state.svelte.ts`, `image-pages.svelte.ts`, `library-view.svelte.ts`), the grid layout maths (`virtual-grid.ts`), `errors.ts`, `library-messages.ts`, `i18n/` (catalogues and helpers) and `components/`; tests sit next to the code (`*.test.ts`), shared test helpers in `test/`.
 - `src-tauri/`: Rust backend (`src/lib.rs` holds the session commands, `src/library_commands.rs` the scan and query commands and events, `src/session/` the session logic, `src/library/` the scan, EXIF, thumbnail, hash and index logic, `tauri.conf.json` the app configuration, `capabilities/` the permissions granted to the front end).
+- `scripts/`: `check-npm-licenses.mjs` and `licenses/` (npm licence allow-list), `notices/` (generator of `THIRD_PARTY_NOTICES.md`).
 
-## License
+## Licences
 
-[MIT](LICENSE)
+skarzh is released under the [MIT licence](LICENSE) and is distributed as a binary, so every third-party component it contains must carry a permissive licence. The notices required by those licences are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (generated, do not edit).
+
+### How the licences are enforced
+
+The `Licenses` workflow fails a pull request that introduces a dependency with a licence that is not on the allow-list (GPL, AGPL, LGPL, SSPL, proprietary, unlicensed and unknown licences are refused):
+
+- **Rust**: [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), configured in [`src-tauri/deny.toml`](src-tauri/deny.toml). It checks `licenses` (allow-list of permissive licences, plus MPL-2.0, a file-level copyleft licence accepted on purpose for a few crates), `sources` (crates.io only, no git dependency) and `bans` (duplicate versions only warn). Only the dependency graph of `x86_64-pc-windows-msvc` counts. Vulnerability scanning (`advisories`) is not part of it yet and will be a separate step.
+- **npm**: `npm run licenses:check` ([`scripts/check-npm-licenses.mjs`](scripts/check-npm-licenses.mjs)) lists every installed package, production and dev (the front end is bundled by Vite, so a devDependency can end up in the shipped build), with [license-checker-rseidelsohn](https://github.com/RSeidelsohn/license-checker-rseidelsohn) and checks each SPDX expression against [`scripts/licenses/npm-allowlist.json`](scripts/licenses/npm-allowlist.json): `A OR B` passes when one side is allowed, `A AND B` only when both are. The few exceptions are listed in the same file with their reason.
+- **Notices**: `npm run notices:check` regenerates the notices in memory and fails when they differ from the committed `THIRD_PARTY_NOTICES.md`.
+
+Run the checks locally after changing a dependency (`cargo-deny` and `cargo-about` are Rust tools to install once, with the versions used by CI):
+
+```sh
+npm run licenses:check
+cargo install cargo-deny --locked --version 0.22.2
+cargo deny --manifest-path src-tauri/Cargo.toml --config src-tauri/deny.toml check licenses sources bans
+cargo install cargo-about --locked --version 0.9.3
+npm run notices        # regenerate THIRD_PARTY_NOTICES.md, then commit it
+npm run notices:check  # what CI runs
+```
+
+### Third-party notices
+
+`npm run notices` ([`scripts/notices/`](scripts/notices/)) writes `THIRD_PARTY_NOTICES.md` with the name, version, SPDX licence and licence text of what is shipped:
+
+- the npm packages whose code is rendered in the production client bundle, found by running the real Vite build with a plugin that records the modules of the client chunks (svelte, SvelteKit, `@tauri-apps/api`, the dialog plugin; ESLint, Vitest and the other tooling are not shipped);
+- the Rust crates compiled for Windows, from [cargo-about](https://github.com/EmbarkStudios/cargo-about) (configuration [`src-tauri/about.toml`](src-tauri/about.toml), template [`src-tauri/about.hbs`](src-tauri/about.hbs)), without build-only and test-only dependencies. The sources must be in the cargo cache: the script runs `cargo fetch` first, then cargo-about offline.
+
+The file is deterministic (sorted, no date, no path, LF endings). Commit it together with any dependency change that alters it.
+
+### Adding an allowed licence
+
+A new licence is a conscious decision, never a way to make a check pass. Check that it is compatible with distributing an MIT licensed binary, then:
+
+1. Rust: add it to `allow` in `src-tauri/deny.toml` and to `accepted` in `src-tauri/about.toml` (keep both lists identical), with a comment explaining why. Prefer a dependency with a permissive licence.
+2. npm: add it to `allow` in `scripts/licenses/npm-allowlist.json` with its `reason`. For one package only, prefer an entry in `exceptions` (exact licence string, major version) over widening the list.
+3. Run `npm run notices` and commit the updated file.
