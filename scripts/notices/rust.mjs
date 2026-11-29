@@ -10,7 +10,6 @@ import process from "node:process";
 // Exact version expected: another version could word the licence groups differently and make the
 // freshness check fail. Keep in sync with the install step of .github/workflows/licenses.yml.
 export const CARGO_ABOUT_VERSION = "0.9.3";
-const TARGET = "x86_64-pc-windows-msvc";
 
 function run(command, args, options = {}) {
   return execFileSync(command, args, {
@@ -43,12 +42,12 @@ export function rustNotices(root) {
 
   const manifest = join(root, "src-tauri", "Cargo.toml");
   // cargo-about runs offline (so that it never fetches licence texts from the network, which would not
-  // be reproducible): the sources of the crates of the Windows graph must be in the cargo cache.
-  run(
-    "cargo",
-    ["fetch", "--locked", "--manifest-path", manifest, "--target", TARGET],
-    { stdio: "inherit" },
-  );
+  // be reproducible). Its `cargo metadata` resolves the WHOLE lockfile, every platform included, and
+  // needs the sources of all those crates in the cargo cache even though the other platforms are filtered
+  // out afterwards: so fetch without `--target` (a cold cache, as on CI, would fail otherwise).
+  run("cargo", ["fetch", "--locked", "--manifest-path", manifest], {
+    stdio: "inherit",
+  });
 
   // `-o` rather than stdout: cargo-about refuses to write to a redirected stdout under PowerShell.
   const directory = mkdtempSync(join(tmpdir(), "skarzh-notices-"));
