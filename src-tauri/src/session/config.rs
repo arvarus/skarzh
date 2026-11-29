@@ -42,6 +42,8 @@ pub struct Session {
 pub struct SessionSummary {
     pub input_folders: Vec<PathBuf>,
     pub output_folder: PathBuf,
+    /// Path template of the session (as stored, already normalised).
+    pub path_template: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -51,6 +53,7 @@ impl From<&Session> for SessionSummary {
         Self {
             input_folders: session.config.input_folders.clone(),
             output_folder: session.config.output_folder.clone(),
+            path_template: session.config.path_template.clone(),
             created_at: session.created_at.clone(),
             updated_at: session.updated_at.clone(),
         }
@@ -117,6 +120,8 @@ mod tests {
         assert_eq!(existing["state"], "existing");
         assert_eq!(existing["summary"]["createdAt"], "2024-07-14T10:00:00Z");
         assert_eq!(existing["summary"]["outputFolder"], r"C:\out");
+        assert_eq!(existing["summary"]["inputFolders"][0], r"C:\photos");
+        assert_eq!(existing["summary"]["pathTemplate"], "{year}/{filename}");
 
         let unreadable = serde_json::to_value(SessionStatus::Unreadable {
             reason: SessionError::SessionCorrupted("x".into()),

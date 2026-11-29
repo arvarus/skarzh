@@ -29,7 +29,6 @@
   {:else if screen.kind === "startup"}
     <StartupScreen
       summary={screen.summary}
-      pathTemplate={screen.pathTemplate}
       resuming={flow.resuming}
       resumeError={flow.resumeError}
       onResume={() => flow.resume()}

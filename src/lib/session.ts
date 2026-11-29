@@ -20,14 +20,22 @@ export interface Session {
 export interface SessionSummary {
   inputFolders: string[];
   outputFolder: string;
+  pathTemplate: string;
   createdAt: string;
   updatedAt: string;
 }
 
-/** Error returned by every backend command. Switch on `code`, never display `message`. */
+/**
+ * Error returned by every backend command. Switch on `code`, never display `message`.
+ *
+ * `context` holds the folder paths a session validation error is about (keys `path` and, for
+ * conflicts between two folders, `otherPath`; see "Error codes" in the README). The backend
+ * leaves it out when there is none.
+ */
 export interface AppError {
   code: string;
   message: string;
+  context?: Record<string, string>;
 }
 
 export type SessionStatus =
@@ -41,11 +49,13 @@ export const UNKNOWN_ERROR_CODE = "unknown";
 /** The `Error` thrown by the wrappers below; carries the normalised {@link AppError}. */
 export class AppFailure extends Error implements AppError {
   readonly code: string;
+  readonly context?: Record<string, string>;
 
   constructor(error: AppError) {
     super(error.message);
     this.name = "AppFailure";
     this.code = error.code;
+    if (error.context) this.context = error.context;
   }
 }
 
@@ -58,13 +68,25 @@ function isAppError(value: unknown): value is AppError {
   );
 }
 
+/** The string entries of a backend `context` object, or `undefined` when there are none. */
+function readContext(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const entries = Object.entries(value).filter(
+    (entry): entry is [string, string] => typeof entry[1] === "string",
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 /**
  * Normalises anything that was thrown or rejected into an {@link AppError}: backend errors are
  * kept as they are, everything else becomes the `unknown` code.
  */
 export function toAppError(error: unknown): AppError {
   if (isAppError(error)) {
-    return { code: error.code, message: error.message };
+    const context = readContext((error as { context?: unknown }).context);
+    return context
+      ? { code: error.code, message: error.message, context }
+      : { code: error.code, message: error.message };
   }
   const message =
     error instanceof Error

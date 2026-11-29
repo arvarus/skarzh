@@ -28,6 +28,7 @@ pub mod template;
 mod validation;
 
 pub use config::{SCHEMA_VERSION, Session, SessionConfig, SessionStatus, SessionSummary};
-pub use error::SessionError;
+pub(crate) use error::serialize_error;
+pub use error::{ErrorContext, SessionError};
 pub use paths::SessionPaths;
 pub use store::SessionStore;

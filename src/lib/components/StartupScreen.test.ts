@@ -16,7 +16,6 @@ function renderStartup(
   const onNewSession = vi.fn();
   render(StartupScreen, {
     summary,
-    pathTemplate: "{year}/{month}/{filename}",
     resuming: false,
     resumeError: null,
     onResume,
@@ -51,7 +50,6 @@ describe("StartupScreen", () => {
   it("uses the singular heading for a single input folder", () => {
     render(StartupScreen, {
       summary: { ...summary, inputFolders: ["C:\\photos"] },
-      pathTemplate: "{filename}",
       resuming: false,
       resumeError: null,
       onResume: vi.fn(),

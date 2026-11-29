@@ -334,6 +334,24 @@ describe("submit", () => {
     expect(wizard.canSubmit).toBe(true);
   });
 
+  it("keeps the folder context of a creation error", async () => {
+    templateBackend({
+      session_create: () => {
+        throw backendError("input_not_found", "raw", { path: "C:\\photos" });
+      },
+    });
+    const wizard = await newWizard();
+    await fillValid(wizard);
+
+    await wizard.submit();
+
+    expect(wizard.submitError).toEqual({
+      code: "input_not_found",
+      message: "raw",
+      context: { path: "C:\\photos" },
+    });
+  });
+
   it("clears the creation error as soon as the setup changes", async () => {
     templateBackend({
       session_create: () => {
