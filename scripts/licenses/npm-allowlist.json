@@ -1,0 +1,49 @@
+{
+  "$comment": "Licences accepted for the npm dependencies (production AND dev: the front end is bundled by Vite, so a devDependency can end up in the shipped build). Checked by `npm run licenses:check` (scripts/check-npm-licenses.mjs). skarzh is MIT and distributed as a binary: only permissive licences are accepted, no GPL, AGPL, LGPL, SSPL, proprietary, UNLICENSED or unknown licence. Adding a licence is a conscious decision: give its reason here and regenerate THIRD_PARTY_NOTICES.md. An SPDX expression is accepted when it can be satisfied with allowed licences only: `A OR B` needs one of them, `A AND B` needs both.",
+  "allow": [
+    { "license": "MIT", "reason": "Permissive, attribution only." },
+    {
+      "license": "ISC",
+      "reason": "Permissive, equivalent to MIT, attribution only."
+    },
+    {
+      "license": "Apache-2.0",
+      "reason": "Permissive, attribution and NOTICE files; compatible with MIT distribution."
+    },
+    { "license": "BSD-2-Clause", "reason": "Permissive, attribution only." },
+    {
+      "license": "BSD-3-Clause",
+      "reason": "Permissive, attribution only (no endorsement clause)."
+    },
+    {
+      "license": "BlueOak-1.0.0",
+      "reason": "Permissive licence (glob, minimatch, lru-cache, tar and other npm tooling), attribution only."
+    },
+    {
+      "license": "CC0-1.0",
+      "reason": "Public domain dedication (spdx-license-ids, used by the licence tooling)."
+    },
+    {
+      "license": "Python-2.0",
+      "reason": "Permissive PSF-style licence (argparse, used by ESLint and js-yaml)."
+    },
+    {
+      "license": "MPL-2.0",
+      "reason": "File-level copyleft, accepted only because it applies to lightningcss, a build tool of Vite whose code is not part of the shipped bundle; only the MPL-covered files themselves would have to stay available, never the rest of the program. Do not patch it."
+    }
+  ],
+  "exceptions": [
+    {
+      "package": "spdx-exceptions",
+      "major": "2",
+      "license": "CC-BY-3.0",
+      "reason": "Licence data package of the SPDX tooling used by this very check (dependency of spdx-satisfies). CC-BY-3.0 is a content licence (attribution) and is not accepted for code, so it is excepted for this one dev-only package instead of being allowed."
+    },
+    {
+      "package": "spdx-ranges",
+      "major": "2",
+      "license": "(MIT AND CC-BY-3.0)",
+      "reason": "Same as spdx-exceptions: licence data of the SPDX tooling (dependency of spdx-satisfies), dev-only and not part of the shipped bundle."
+    }
+  ]
+}

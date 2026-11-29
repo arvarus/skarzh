@@ -18,7 +18,8 @@
     "test:watch": "vitest",
     "verify:front": "npm run lint && npm run format:check && npm run check && npm run test",
     "verify:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml",
-    "verify": "npm run verify:front && npm run verify:rust"
+    "verify": "npm run verify:front && npm run verify:rust",
+    "licenses:check": "node scripts/check-npm-licenses.mjs"
   },
   "license": "MIT",
   "dependencies": {
@@ -42,8 +43,10 @@
     "eslint-plugin-svelte": "^3.24.1",
     "globals": "^17.14.0",
     "jsdom": "^31.0.1",
+    "license-checker-rseidelsohn": "^5.0.1",
     "prettier": "^3.10.1",
     "prettier-plugin-svelte": "^4.2.0",
+    "spdx-satisfies": "^6.0.1",
     "svelte": "^5.56.3",
     "svelte-check": "^4.6.0",
     "typescript": "~6.0.3",
