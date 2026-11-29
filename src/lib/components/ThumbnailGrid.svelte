@@ -90,6 +90,13 @@
     });
   });
 
+  function indicesOf(items: { start: number; end: number }): number[] {
+    return Array.from(
+      { length: items.end - items.start },
+      (_, offset) => items.start + offset,
+    );
+  }
+
   function reveal(index: number): void {
     if (!scroller) return;
     const next = scrollTopToReveal(layout, index, scrollTop, height);
@@ -153,12 +160,11 @@
         style:left="{layout.offsetX}px"
         style:gap="{layout.gap}px"
       >
-        {#each { length: items.end - items.start } as _, offset (items.start + offset)}
-          {@const index = items.start + offset}
+        {#each indicesOf(items) as index (index)}
           <ThumbnailCell
             id={cellId(index)}
             {index}
-            colIndex={offset + 1}
+            colIndex={(index % layout.columns) + 1}
             record={getItem(index)}
             active={index === active}
           />

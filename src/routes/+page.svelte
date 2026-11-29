@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import ConfirmResetDialog from "$lib/components/ConfirmResetDialog.svelte";
   import LoadingScreen from "$lib/components/LoadingScreen.svelte";
-  import ReadyScreen from "$lib/components/ReadyScreen.svelte";
+  import LibraryScreen from "$lib/components/LibraryScreen.svelte";
   import StartupScreen from "$lib/components/StartupScreen.svelte";
   import StatusErrorScreen from "$lib/components/StatusErrorScreen.svelte";
   import UnreadableScreen from "$lib/components/UnreadableScreen.svelte";
@@ -41,7 +41,7 @@
       onNewSession={() => flow.requestReset()}
     />
   {:else}
-    <ReadyScreen session={screen.session} />
+    <LibraryScreen session={screen.session} />
   {/if}
 
   {#if flow.confirmingReset}
