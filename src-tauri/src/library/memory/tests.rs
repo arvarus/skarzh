@@ -53,6 +53,37 @@ fn cost_saturates() {
 }
 
 #[test]
+fn the_budget_is_a_quarter_of_the_memory_within_bounds() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(budget_for(None), 2 * GIB);
+    assert_eq!(budget_for(Some(2 * GIB)), GIB);
+    assert_eq!(budget_for(Some(4 * GIB)), GIB);
+    assert_eq!(budget_for(Some(6 * GIB)), 3 * GIB / 2);
+    assert_eq!(budget_for(Some(8 * GIB)), 2 * GIB);
+    assert_eq!(budget_for(Some(16 * GIB)), 4 * GIB);
+    assert_eq!(budget_for(Some(32 * GIB)), 4 * GIB);
+    assert_eq!(budget_for(Some(0)), GIB);
+    assert_eq!(budget_for(Some(u64::MAX)), 4 * GIB);
+}
+
+#[test]
+fn the_default_budget_is_within_bounds() {
+    let budget = default_budget();
+    assert!((MIN_BUDGET..=MAX_BUDGET).contains(&budget), "{budget}");
+}
+
+#[test]
+fn ordinary_photos_never_hit_the_largest_budget() {
+    // 19 workers (a 20-thread machine) decoding 24 megapixel RGB photos at the same time...
+    let photo = estimate_decode_cost(6000, 4000, 3);
+    assert_eq!(photo, 144_000_000);
+    assert!(19 * photo <= MAX_BUDGET);
+    // ... and the smallest budget still holds hundreds of 800x600 photos.
+    let small = estimate_decode_cost(800, 600, 3);
+    assert!(small * 300 <= MIN_BUDGET);
+}
+
+#[test]
 fn a_permit_is_given_back_when_dropped() {
     let limiter = MemoryLimiter::new(100);
     let first = limiter.acquire(60, &never).unwrap();

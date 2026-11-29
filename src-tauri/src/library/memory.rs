@@ -30,6 +30,33 @@ use std::time::Duration;
 /// How often a waiting request looks at its cancel callback.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Smallest default budget: 1 GiB.
+pub const MIN_BUDGET: u64 = 1 << 30;
+/// Largest default budget: 4 GiB.
+pub const MAX_BUDGET: u64 = 4 << 30;
+/// Default budget when the physical memory cannot be determined: 2 GiB.
+pub const FALLBACK_BUDGET: u64 = 2 << 30;
+
+/// The default budget of a machine with `physical_bytes` of memory: a quarter of it, between
+/// [`MIN_BUDGET`] and [`MAX_BUDGET`] (so the 4 GiB cap is reached with 16 GiB of RAM), or
+/// [`FALLBACK_BUDGET`] when it is unknown.
+///
+/// A quarter leaves the rest to the application, the web view, the operating system and the
+/// other programs of the user; the floor keeps a few large photos decoding in parallel on a
+/// small machine; the cap holds 19 workers (a 20-thread machine) decoding 24 megapixel photos (144 MB
+/// each) at once, so with enough memory it is never the limit for ordinary photos.
+pub fn budget_for(physical_bytes: Option<u64>) -> u64 {
+    physical_bytes.map_or(FALLBACK_BUDGET, |bytes| {
+        (bytes / 4).clamp(MIN_BUDGET, MAX_BUDGET)
+    })
+}
+
+/// The budget used when [`Options::memory_budget_bytes`](super::pipeline::Options) is not set:
+/// [`budget_for`] the physical memory of this machine.
+pub fn default_budget() -> u64 {
+    budget_for(super::ram::total_physical_bytes())
+}
+
 /// Number of full-size copies of the decoded pixels counted by [`estimate_decode_cost`]: the
 /// decoded buffer itself, plus one more copy that exists at the same time at the worst moment
 /// (the rotated buffer while the EXIF orientation is applied, or the decoder's own working
