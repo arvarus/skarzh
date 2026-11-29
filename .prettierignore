@@ -10,3 +10,5 @@ Cargo.lock
 CHANGELOG.md
 THIRD_PARTY_NOTICES.md
 src-tauri/about.hbs
+.release-please-manifest.json
+src-tauri/tauri.conf.json
