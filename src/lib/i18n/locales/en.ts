@@ -107,12 +107,78 @@ export const en = {
   "token.original_folder": "Name of the folder the photo comes from",
   "token.filename": "File name (required, in the last part of the path)",
 
-  // Session ready (placeholder until the work screens exist)
-  "ready.title": "Session ready",
-  "ready.intro":
-    "Your session is set up. The screens to scan and sort your photos will come in a future version.",
-  "ready.restartHint":
+  // Library screen
+  "library.title": "Library",
+  "library.count": { one: "{count} image", other: "{count} images" },
+  "library.sort.label": "Sort by",
+  "library.sort.path": "Path",
+  "library.sort.dateTaken": "Date taken",
+  "library.session.details": "Session details",
+  "library.session.restartHint":
     "The next time you open skarzh, you can continue this session or start a new one.",
+  "library.empty.loading": "Looking for images…",
+  "library.empty.title": "No image found",
+  "library.empty.hint":
+    "skarzh found no JPEG, PNG, WebP or TIFF image in your input folders. Check that they are the right folders and that they contain photos, then scan again.",
+  "library.empty.failed": "There is nothing to show yet.",
+  "library.statsError": "The number of images could not be read.",
+  "library.pagesError": "Some images could not be loaded.",
+
+  // Scan progress and result
+  "scan.checking": "Checking the library…",
+  "scan.starting": "Starting the scan…",
+  "scan.running.scanning": "Looking for images…",
+  "scan.running.indexing": "Reading the images…",
+  "scan.running.cancelling": "Stopping the scan…",
+  "scan.progress.label": "Scan progress",
+  "scan.progress.found": {
+    one: "{count} image found so far",
+    other: "{count} images found so far",
+  },
+  "scan.progress.done": "{done} of {total}",
+  "scan.cancel": "Cancel",
+  "scan.cancelling": "Stopping…",
+  "scan.again": "Scan again",
+  "scan.finished": "Scan finished",
+  "scan.cancelled": "Scan cancelled",
+  "scan.cancelled.hint": "The images found so far are kept.",
+  "scan.failed": "The scan failed",
+  "scan.cancelFailed": "The scan could not be stopped.",
+  "scan.summary.found": {
+    one: "{count} image found",
+    other: "{count} images found",
+  },
+  "scan.summary.new": { one: "{count} new", other: "{count} new" },
+  "scan.summary.failed": {
+    one: "{count} could not be read",
+    other: "{count} could not be read",
+  },
+  "scan.summary.removed": {
+    one: "{count} removed (file gone)",
+    other: "{count} removed (files gone)",
+  },
+  "scan.warnings": { one: "{count} warning", other: "{count} warnings" },
+  "scan.warning.input_missing": "This input folder does not exist (any more).",
+  "scan.warning.input_not_a_directory":
+    "This input path is a file, not a folder.",
+  "scan.warning.unreadable":
+    "This folder could not be read. Check that you may open it.",
+  "scan.warning.non_unicode_path":
+    "A file or folder below this one has a name skarzh cannot read, and was skipped.",
+  "scan.warning.unknown": "Something could not be read here.",
+
+  // Thumbnail grid
+  "grid.label": "Image thumbnails",
+  "grid.cell.loading": "Loading",
+  "image.noThumbnail": "No thumbnail available",
+  "image.unreadable": "Unreadable image",
+  "image.label": "{name}: {reason}",
+  "image.error.io": "The file could not be read.",
+  "image.error.unsupported_format": "This file format is not supported.",
+  "image.error.too_large": "The image is too large to be processed.",
+  "image.error.decode": "The image is damaged and could not be decoded.",
+  "image.error.thumbnail": "The thumbnail could not be created.",
+  "image.error.unknown": "The image could not be processed.",
 
   // Backend error codes (see "Error codes" in the README)
   "error.generic": "Something went wrong. Please try again.",

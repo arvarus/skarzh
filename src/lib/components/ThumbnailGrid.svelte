@@ -1,0 +1,207 @@
+<script lang="ts">
+  import { onMount, untrack } from "svelte";
+  import { t } from "$lib/i18n";
+  import type { ImageRecord } from "$lib/library";
+  import {
+    computeLayout,
+    DEFAULT_GRID_CONFIG,
+    isNavigationKey,
+    navigate,
+    pageRows,
+    rowItems,
+    rowTop,
+    scrollTopToReveal,
+    visibleRange,
+    type GridConfig,
+  } from "$lib/virtual-grid";
+  import ThumbnailCell from "./ThumbnailCell.svelte";
+
+  let {
+    count,
+    getItem,
+    onRange,
+    resetKey = 0,
+    config = DEFAULT_GRID_CONFIG,
+  }: {
+    /** Number of images: the grid is exactly as tall as they need. */
+    count: number;
+    /** The record at an index, `undefined` while it is not loaded (read reactively). */
+    getItem: (index: number) => ImageRecord | undefined;
+    /** The items rendered (`start` inclusive, `end` exclusive) changed: load their records. */
+    onRange: (start: number, end: number) => void;
+    /** A new value sends the grid back to the first image (a change of sort order). */
+    resetKey?: number;
+    config?: GridConfig;
+  } = $props();
+
+  const gridId = $props.id();
+  const cellId = (index: number): string => `${gridId}-cell-${index}`;
+
+  let scroller = $state<HTMLDivElement>();
+  let width = $state(0);
+  let height = $state(0);
+  let scrollTop = $state(0);
+  let activeRaw = $state(0);
+
+  const layout = $derived(computeLayout(config, width, count));
+  const range = $derived(
+    visibleRange(layout, height, scrollTop, config.overscanRows),
+  );
+  // Primitives: they only change when the rendered rows do, not at every scroll event.
+  const firstRow = $derived(range.firstRow);
+  const endRow = $derived(range.endRow);
+  const start = $derived(range.start);
+  const end = $derived(range.end);
+  const rows = $derived(
+    Array.from({ length: endRow - firstRow }, (_, i) => firstRow + i),
+  );
+
+  /** The cell the keyboard acts on (`-1` without images). */
+  const active = $derived(count === 0 ? -1 : Math.min(activeRaw, count - 1));
+  const activeRendered = $derived(active >= start && active < end);
+
+  onMount(() => {
+    const element = scroller;
+    if (!element) return;
+    const measure = (): void => {
+      width = element.clientWidth;
+      height = element.clientHeight;
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  });
+
+  // Tell the owner of the data which items are on screen.
+  $effect(() => {
+    const [from, to] = [start, end];
+    untrack(() => onRange(from, to));
+  });
+
+  // A new order starts again from the top.
+  $effect(() => {
+    void resetKey;
+    untrack(() => {
+      activeRaw = 0;
+      scrollTop = 0;
+      if (scroller) scroller.scrollTop = 0;
+    });
+  });
+
+  function reveal(index: number): void {
+    if (!scroller) return;
+    const next = scrollTopToReveal(layout, index, scrollTop, height);
+    if (next !== scrollTop) {
+      scroller.scrollTop = next;
+      scrollTop = next;
+    }
+  }
+
+  function onscroll(): void {
+    if (scroller) scrollTop = scroller.scrollTop;
+  }
+
+  function onkeydown(event: KeyboardEvent): void {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!isNavigationKey(event.key) || count === 0) return;
+    event.preventDefault();
+    const target = navigate(
+      layout,
+      active,
+      event.key,
+      pageRows(layout, height),
+    );
+    activeRaw = target;
+    reveal(target);
+  }
+
+  function onfocus(): void {
+    if (active >= 0) reveal(active);
+  }
+
+  function onclick(event: MouseEvent): void {
+    const cell = (event.target as Element).closest<HTMLElement>("[data-index]");
+    if (cell) activeRaw = Number(cell.dataset.index);
+  }
+</script>
+
+<div
+  bind:this={scroller}
+  class="grid"
+  role="grid"
+  tabindex="0"
+  aria-label={t("grid.label")}
+  aria-rowcount={layout.rows}
+  aria-colcount={layout.columns}
+  aria-activedescendant={activeRendered ? cellId(active) : undefined}
+  style:--cell-size="{config.cellSize}px"
+  {onscroll}
+  {onkeydown}
+  {onfocus}
+  {onclick}
+>
+  <div class="sizer" style:height="{layout.totalHeight}px">
+    {#each rows as row (row)}
+      {@const items = rowItems(layout, row)}
+      <div
+        class="row"
+        role="row"
+        aria-rowindex={row + 1}
+        style:top="{rowTop(layout, row)}px"
+        style:left="{layout.offsetX}px"
+        style:gap="{layout.gap}px"
+      >
+        {#each { length: items.end - items.start } as _, offset (items.start + offset)}
+          {@const index = items.start + offset}
+          <ThumbnailCell
+            id={cellId(index)}
+            {index}
+            colIndex={offset + 1}
+            record={getItem(index)}
+            active={index === active}
+          />
+        {/each}
+      </div>
+    {/each}
+  </div>
+</div>
+
+<style>
+  .grid {
+    flex: 1;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .sizer {
+    position: relative;
+    width: 100%;
+  }
+
+  .row {
+    position: absolute;
+    display: flex;
+  }
+
+  .grid:focus {
+    outline: none;
+  }
+
+  .grid:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+
+  .grid:focus-visible :global(.cell.active) {
+    outline: 3px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .grid:focus-visible :global(.cell.active .caption) {
+    opacity: 1;
+  }
+</style>
