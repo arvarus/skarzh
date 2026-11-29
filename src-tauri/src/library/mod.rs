@@ -46,8 +46,10 @@ pub mod exif;
 pub mod hash;
 pub mod index;
 pub mod job;
+pub mod memory;
 pub mod pipeline;
 pub mod query;
+pub mod ram;
 pub mod scan;
 pub mod thumbnail;
 

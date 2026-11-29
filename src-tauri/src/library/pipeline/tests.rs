@@ -71,7 +71,10 @@ impl Fixture {
             std::slice::from_ref(&self.inputs),
             &self.paths.cache_dir(),
             &self.thumbnails(),
-            &Options { threads: Some(2) },
+            &Options {
+                threads: Some(2),
+                ..Options::default()
+            },
             cancel,
             on_progress,
         )
@@ -440,7 +443,10 @@ fn cancelling_midway_keeps_a_consistent_index_that_a_new_run_completes() {
         std::slice::from_ref(&fixture.inputs),
         &cache_dir,
         &fixture.thumbnails(),
-        &Options { threads: Some(1) },
+        &Options {
+            threads: Some(1),
+            ..Options::default()
+        },
         &cancel,
         &mut |progress| {
             if progress.phase == Phase::Indexing && progress.done > 0 {
@@ -550,6 +556,157 @@ fn the_session_directory_can_be_deleted_after_a_run() {
     assert!(!fixture.paths.dir().exists());
     // The inputs are still there.
     assert!(fixture.inputs.join("a.jpg").is_file());
+}
+
+/// 24 images of various sizes, formats and orientations, and two files that cannot be decoded.
+fn populate_varied(fixture: &Fixture) {
+    for n in 0..24u64 {
+        let (width, height) = [(640, 480), (300, 200), (400, 300), (64, 64)][n as usize % 4];
+        let image = blob_image(width, height, n);
+        let dir = fixture.inputs.join(format!("d{}", n % 3));
+        match n % 5 {
+            0 => write_png(&dir.join(format!("{n:02}.png")), &image),
+            1 => write_jpeg_with_exif(
+                &dir.join(format!("{n:02}.jpg")),
+                &image,
+                &ExifSpec {
+                    orientation: Some(6),
+                    ..ExifSpec::default()
+                },
+            ),
+            _ => write_jpeg(&dir.join(format!("{n:02}.jpg")), &image),
+        }
+    }
+    fs::write(fixture.inputs.join("corrupt.jpg"), b"this is not an image").unwrap();
+    let mut truncated = png_bytes(&blob_image(64, 64, 4));
+    truncated.truncate(truncated.len() / 2);
+    fs::write(fixture.inputs.join("truncated.png"), truncated).unwrap();
+}
+
+/// What a run produced: the summary, the rows (without id and scan time), the thumbnail files
+/// with their content.
+#[derive(Debug, PartialEq)]
+struct Produced {
+    summary: Summary,
+    rows: Vec<ImageData>,
+    thumbnails: Vec<(String, Vec<u8>)>,
+}
+
+/// Runs with `memory_budget_bytes` and returns what it produced and the peak of the memory in
+/// use. The session is wiped first so that every call starts from nothing.
+fn run_with_budget(fixture: &Fixture, memory_budget_bytes: Option<u64>) -> (Produced, u64) {
+    let _ = fs::remove_dir_all(fixture.paths.dir());
+    let options = Options {
+        threads: Some(4),
+        memory_budget_bytes,
+    };
+    let limiter = MemoryLimiter::new(memory_budget_bytes.unwrap_or_else(memory::default_budget));
+    let mut index = fixture.open_index();
+    let summary = run_with_limiter(
+        std::slice::from_ref(&fixture.inputs),
+        &fixture.thumbnails(),
+        &mut index,
+        &options,
+        &limiter,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let rows = index
+        .list(SortKey::Path, 0, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.data)
+        .collect();
+    drop(index);
+    let thumbnails = fixture
+        .thumbnail_files()
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(fixture.thumbnails().join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    assert_eq!((limiter.in_use(), limiter.waiting()), (0, 0));
+    let produced = Produced {
+        summary,
+        rows,
+        thumbnails,
+    };
+    (produced, limiter.peak_in_use())
+}
+
+#[test]
+fn a_tiny_memory_budget_gives_the_same_results_one_image_at_a_time() {
+    let fixture = Fixture::new();
+    populate_varied(&fixture);
+    let largest = memory::estimate_decode_cost(640, 480, 3);
+
+    let (produced, peak) = run_with_budget(&fixture, None);
+    let summary = &produced.summary;
+    assert_eq!((summary.found, summary.new, summary.failed), (26, 26, 2));
+    assert_eq!(produced.thumbnails.len(), 24);
+    assert!(peak > 0, "the default budget was used");
+
+    // A budget smaller than any image: every decode is oversized and runs alone.
+    let (tiny, tiny_peak) = run_with_budget(&fixture, Some(1));
+    assert_eq!(tiny, produced);
+    assert!(tiny_peak <= largest, "peak {tiny_peak}, largest {largest}");
+
+    // A budget of a few images: they share it, and never go over it.
+    let budget = 3 * largest;
+    let (shared, shared_peak) = run_with_budget(&fixture, Some(budget));
+    assert_eq!(shared, produced);
+    assert!(shared_peak <= budget, "peak {shared_peak}, budget {budget}");
+}
+
+#[test]
+fn cancelling_while_workers_wait_for_memory_ends_the_run_promptly() {
+    let fixture = Fixture::new();
+    for n in 0..60u64 {
+        write_jpeg(
+            &fixture.inputs.join(format!("{n:03}.jpg")),
+            &blob_image(640, 480, n),
+        );
+    }
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let cancelled_at = std::cell::Cell::new(None);
+    // Only one image fits at a time, so the other three workers are waiting for memory.
+    let limiter = MemoryLimiter::new(1);
+    let mut index = fixture.open_index();
+    let summary = run_with_limiter(
+        std::slice::from_ref(&fixture.inputs),
+        &fixture.thumbnails(),
+        &mut index,
+        &Options {
+            threads: Some(4),
+            memory_budget_bytes: Some(1),
+        },
+        &limiter,
+        &cancel,
+        &mut |progress| {
+            if progress.phase == Phase::Indexing && progress.done > 0 && !token.is_cancelled() {
+                cancelled_at.set(Some(Instant::now()));
+                token.cancel();
+            }
+        },
+    )
+    .unwrap();
+    let cancelled_at = cancelled_at.get().expect("the run was cancelled");
+    assert!(summary.cancelled);
+    assert!(summary.new > 0 && summary.new < 60, "new: {}", summary.new);
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(5),
+        "took {:?} to stop",
+        cancelled_at.elapsed()
+    );
+    assert_eq!((limiter.in_use(), limiter.waiting()), (0, 0));
+    // Every row written is complete.
+    for row in index.list(SortKey::Path, 0, 1000).unwrap() {
+        assert!(row.error.is_none() && row.dhash.is_some());
+    }
+    assert_eq!(index.count().unwrap(), summary.new);
 }
 
 /// Performance smoke test: `cargo test --release --lib perf -- --ignored --nocapture`.
