@@ -53,9 +53,12 @@ pub enum PreviewError {
     /// There is no such image in the index (or no index).
     #[error("no image with this id")]
     NotFound,
-    /// The session was reset (or the application is closing) while the preview was made.
+    /// The session was reset while the preview was made.
     #[error("the preview was cancelled")]
     Cancelled,
+    /// The scan recorded this image as failed (`<code>: <message>`): no preview is attempted.
+    #[error("the image could not be processed by the scan")]
+    Unprocessed(String),
     /// The original could not be read or decoded (same codes as an image error of a scan).
     #[error(transparent)]
     Image(#[from] ImageError),
@@ -72,10 +75,22 @@ impl PreviewError {
         match self {
             Self::NotFound => "image_not_found",
             Self::Cancelled => "preview_cancelled",
+            Self::Unprocessed(record) => recorded_code(record),
             Self::Image(error) => error.code(),
             Self::Write(_) => "io",
             Self::Library(error) => error.code(),
         }
+    }
+}
+
+/// The code of the error a scan recorded for an image (`<code>: <message>`), as one of the codes
+/// of [`ImageError`]: a failed thumbnail is a write problem (`io`), anything unknown is `decode`.
+fn recorded_code(record: &str) -> &'static str {
+    match record.split(':').next().unwrap_or_default() {
+        "io" | "thumbnail" => "io",
+        "unsupported_format" => "unsupported_format",
+        "too_large" => "too_large",
+        _ => "decode",
     }
 }
 
@@ -136,6 +151,9 @@ pub fn for_image(
         let index = IndexStore::open_read_only(cache_dir)?.ok_or(PreviewError::NotFound)?;
         index.get(id)?.ok_or(PreviewError::NotFound)?
     };
+    if let Some(error) = &record.error {
+        return Err(PreviewError::Unprocessed(error.clone()));
+    }
     let name = generate(
         previews_dir,
         &Source {
@@ -179,6 +197,12 @@ fn generate_limited(
         return Err(PreviewError::Cancelled);
     }
 
+    // Only a regular file: a link could lead anywhere (the scan skips links as well).
+    let metadata =
+        fs::symlink_metadata(source.path).map_err(|error| ImageError::Io(error.to_string()))?;
+    if !metadata.file_type().is_file() {
+        return Err(ImageError::Io(format!("{} is not a regular file", source.path)).into());
+    }
     let file = fs::File::open(source.path).map_err(|error| ImageError::Io(error.to_string()))?;
     let Some((decoded, permit)) = decode::decode_with(BufReader::new(file), max_pixels, |cost| {
         limiter.acquire(cost, &stop)

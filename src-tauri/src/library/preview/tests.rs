@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use super::*;
 use crate::library::index::ImageData;
-use crate::library::testutil::{ExifSpec, blob_image, write_jpeg, write_jpeg_with_exif};
+use crate::library::testutil::{
+    ExifSpec, blob_image, make_file_symlink, write_jpeg, write_jpeg_with_exif,
+};
 
 /// A temp folder with the source images and the previews folder.
 struct Fixture {
@@ -350,5 +352,66 @@ fn an_unknown_id_or_a_missing_index_is_not_found() {
     let path = fixture.source("a.jpg", 100, 100, None);
     let id = index_image(&fixture, &path);
     assert_eq!(call(id + 100).unwrap_err().code(), "image_not_found");
+    assert!(!fixture.previews().exists());
+}
+
+#[test]
+fn an_image_the_scan_recorded_as_failed_gets_no_preview() {
+    let fixture = Fixture::new();
+    let path = fixture.source("a.jpg", 400, 300, None);
+    let store = IndexStore::open_in(&fixture.cache()).unwrap();
+    for (record, code) in [
+        ("decode: broken", "decode"),
+        (
+            "too_large: 20000x20000 pixels is over the limit",
+            "too_large",
+        ),
+        ("unsupported_format: gif", "unsupported_format"),
+        ("io: denied", "io"),
+        ("thumbnail: cannot write", "io"),
+        ("something else", "decode"),
+    ] {
+        let id = store
+            .upsert(&ImageData {
+                path: format!("{path}.{code}.{}", record.len()),
+                size: 10,
+                mtime_ns: 20,
+                error: Some(record.to_string()),
+                ..ImageData::default()
+            })
+            .unwrap();
+        let error = for_image(
+            &fixture.cache(),
+            &fixture.previews(),
+            id,
+            &fixture.limiter,
+            &fixture.cancel,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PreviewError::Unprocessed(_)), "{error:?}");
+        assert_eq!(error.code(), code, "{record}");
+    }
+    assert!(
+        !fixture.previews().exists(),
+        "nothing is decoded or written"
+    );
+    assert_eq!(fixture.limiter.in_use(), 0);
+}
+
+#[test]
+fn a_directory_or_a_link_is_not_a_source() {
+    let fixture = Fixture::new();
+    let path = fixture.source("a.jpg", 400, 300, None);
+
+    let folder = fixture.tmp.path().join("photos");
+    let error = fixture.generate(folder.to_str().unwrap()).unwrap_err();
+    assert_eq!(error.code(), "io");
+
+    let link = fixture.tmp.path().join("photos").join("link.jpg");
+    if make_file_symlink(&link, Path::new(&path)) {
+        let error = fixture.generate(link.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
     assert!(!fixture.previews().exists());
 }
