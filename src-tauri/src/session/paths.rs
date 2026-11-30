@@ -9,6 +9,8 @@ pub const SESSION_DIR_NAME: &str = "session";
 pub const SESSION_FILE_NAME: &str = "session.json";
 /// Name of the thumbnail cache directory (reserved for the scan/thumbnail backend).
 pub const THUMBNAILS_DIR_NAME: &str = "thumbnails";
+/// Name of the preview cache directory (the large previews of the side panel, created on demand).
+pub const PREVIEWS_DIR_NAME: &str = "previews";
 /// Name of the general cache directory (hashes, scan data...; reserved for the backend).
 pub const CACHE_DIR_NAME: &str = "cache";
 
@@ -47,6 +49,11 @@ impl SessionPaths {
     /// `<root>/session/thumbnails`.
     pub fn thumbnails_dir(&self) -> PathBuf {
         self.dir.join(THUMBNAILS_DIR_NAME)
+    }
+
+    /// `<root>/session/previews`. Not created with the session: the first preview creates it.
+    pub fn previews_dir(&self) -> PathBuf {
+        self.dir.join(PREVIEWS_DIR_NAME)
     }
 
     /// `<root>/session/cache`.

@@ -264,6 +264,30 @@ fn runs_to_the_end_and_tells_it() {
 }
 
 #[test]
+fn a_scan_shares_the_memory_limiter_with_the_previews() {
+    let fixture = Fixture::new(3);
+    let job = LibraryJob::new();
+    assert_eq!(job.memory_limiter().peak_in_use(), 0);
+    job.start(fixture.request(), Recorder::default().sink())
+        .unwrap();
+    wait_for(&job, is_over);
+    let limiter = job.memory_limiter();
+    assert!(limiter.peak_in_use() > 0, "the scan decoded through it");
+    assert_eq!(limiter.in_use(), 0);
+}
+
+#[test]
+fn a_scan_with_its_own_budget_does_not_use_the_shared_limiter() {
+    let fixture = Fixture::new(2);
+    let job = LibraryJob::new();
+    let mut request = fixture.request();
+    request.options.memory_budget_bytes = Some(1);
+    job.start(request, Recorder::default().sink()).unwrap();
+    wait_for(&job, is_over);
+    assert_eq!(job.memory_limiter().peak_in_use(), 0);
+}
+
+#[test]
 fn a_second_run_does_nothing_new() {
     let fixture = Fixture::new(4);
     let job = LibraryJob::new();

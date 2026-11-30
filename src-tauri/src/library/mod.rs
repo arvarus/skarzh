@@ -14,6 +14,8 @@
 //! - [`decode`]: opens an image with size limits and applies its EXIF orientation.
 //! - [`thumbnail`]: renders and stores the thumbnails (256 px, JPEG quality 80), named by a
 //!   stable key derived from the path, modification time and size.
+//! - [`preview`]: the larger image (1600 px) of the side panel, made on demand and stored in the
+//!   session `previews/` folder.
 //! - [`hash`]: dHash (gradient, 8x8) as a `u64`, Hamming distance and duplicate grouping.
 //! - [`index`]: the SQLite store, `<session>/cache/index.db`.
 //! - [`pipeline`]: orchestrates all of it incrementally, in parallel, with cancellation and
@@ -27,7 +29,7 @@
 //!
 //! Everything is derived data and lives under the session directory (see
 //! [`SessionPaths`](crate::session::SessionPaths)): the index in `cache/index.db`, the thumbnails
-//! in `thumbnails/<key>.jpg`. The input folders are only ever read. The index must be closed
+//! in `thumbnails/<key>.jpg`, the previews made on demand in `previews/<key>.jpg`. The input folders are only ever read. The index must be closed
 //! ([`index::IndexStore::close`] or dropped) before the session is reset, and the pipeline must
 //! be cancelled and finished first, otherwise they would recreate files in the directory being
 //! wiped.
@@ -48,6 +50,7 @@ pub mod index;
 pub mod job;
 pub mod memory;
 pub mod pipeline;
+pub mod preview;
 pub mod query;
 pub mod ram;
 pub mod scan;

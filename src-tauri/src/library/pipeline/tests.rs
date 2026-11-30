@@ -599,6 +599,7 @@ fn run_with_budget(fixture: &Fixture, memory_budget_bytes: Option<u64>) -> (Prod
     let options = Options {
         threads: Some(4),
         memory_budget_bytes,
+        ..Options::default()
     };
     let limiter = MemoryLimiter::new(memory_budget_bytes.unwrap_or_else(memory::default_budget));
     let mut index = fixture.open_index();
@@ -682,6 +683,7 @@ fn cancelling_while_workers_wait_for_memory_ends_the_run_promptly() {
         &Options {
             threads: Some(4),
             memory_budget_bytes: Some(1),
+            ..Options::default()
         },
         &limiter,
         &cancel,

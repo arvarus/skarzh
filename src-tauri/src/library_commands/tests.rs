@@ -230,6 +230,131 @@ fn the_queries_after_a_reset_are_empty_and_recreate_nothing() {
     assert!(!fixture.session_dir().exists());
 }
 
+// --- Previews -------------------------------------------------------------------------------
+
+/// A fixture with a scanned session: the ids of its images, in path order.
+fn scanned(images: u64) -> (Fixture, Vec<i64>) {
+    let fixture = Fixture::new(images);
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    let ids = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 100)
+        .unwrap()
+        .iter()
+        .map(|view| view.record.id)
+        .collect();
+    (fixture, ids)
+}
+
+#[test]
+fn a_preview_is_made_under_the_session_previews_folder() {
+    let (fixture, ids) = scanned(2);
+    let dirs = fixture.dirs();
+    assert!(!dirs.previews.exists(), "created by the first preview");
+
+    let path = preview_in(&fixture.job, &dirs, ids[0]).unwrap();
+    assert!(Path::new(&path).starts_with(&dirs.previews));
+    assert!(Path::new(&path).is_file());
+    assert_eq!(preview_in(&fixture.job, &dirs, ids[0]).unwrap(), path);
+    assert_ne!(preview_in(&fixture.job, &dirs, ids[1]).unwrap(), path);
+    assert_eq!(fs::read_dir(&dirs.previews).unwrap().count(), 2);
+    // The photos are only read.
+    assert_eq!(
+        fs::read_dir(fixture.tmp.path().join("photos"))
+            .unwrap()
+            .count(),
+        2
+    );
+
+    assert_eq!(
+        error_code(preview_in(&fixture.job, &dirs, 9999)),
+        "image_not_found"
+    );
+}
+
+#[test]
+fn a_preview_without_a_session_finds_nothing_and_creates_nothing() {
+    let fixture = Fixture::new(3);
+    let dirs = fixture.dirs();
+    assert_eq!(
+        error_code(preview_in(&fixture.job, &dirs, 1)),
+        "image_not_found"
+    );
+    assert!(!fixture.session_dir().exists());
+}
+
+#[test]
+fn a_reset_deletes_the_previews() {
+    let (fixture, ids) = scanned(2);
+    let dirs = fixture.dirs();
+    preview_in(&fixture.job, &dirs, ids[0]).unwrap();
+    assert!(dirs.previews.is_dir());
+
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+
+    assert!(!dirs.previews.exists());
+    assert!(!fixture.session_dir().exists());
+    // A preview asked afterwards finds no image and recreates nothing.
+    assert_eq!(
+        error_code(preview_in(&fixture.job, &dirs, ids[0])),
+        "image_not_found"
+    );
+    assert!(!fixture.session_dir().exists());
+}
+
+#[test]
+fn a_reset_cancels_a_preview_that_waits_for_memory() {
+    let (fixture, ids) = scanned(1);
+    let dirs = fixture.dirs();
+    // Another decode uses the whole budget: the preview waits for it.
+    let limiter = fixture.job.memory_limiter();
+    let hold = limiter.acquire(limiter.budget(), &|| false).unwrap();
+
+    let waiting = {
+        let job = fixture.job.clone();
+        let dirs = dirs.clone();
+        let id = ids[0];
+        thread::spawn(move || preview_in(&job, &dirs, id))
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while limiter.waiting() == 0 {
+        assert!(Instant::now() < deadline, "the preview never waited");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // The reset does not wait for the memory: it cancels the preview first.
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(10)).unwrap();
+    assert_eq!(error_code(waiting.join().unwrap()), "preview_cancelled");
+    drop(hold);
+    assert!(!fixture.session_dir().exists());
+
+    // The cancellation was for that reset only: a new session gets its previews.
+    assert!(!fixture.job.preview_cancel_token().is_cancelled());
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    let id = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1).unwrap()[0]
+        .record
+        .id;
+    preview_in(&fixture.job, &fixture.dirs(), id).unwrap();
+}
+
+#[test]
+fn a_reset_that_times_out_does_not_leave_previews_cancelled() {
+    let (fixture, ids) = scanned(3);
+    let (sink, hold) = holding_sink();
+    start_scan(&fixture.session, &fixture.job, sink).unwrap();
+    hold.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let error = reset_session(&fixture.session, &fixture.job, Duration::from_millis(150));
+    assert_eq!(error_code(error), "scan_cancel_timeout");
+    assert!(!fixture.job.preview_cancel_token().is_cancelled());
+    preview_in(&fixture.job, &fixture.dirs(), ids[0]).unwrap();
+
+    hold.release.send(()).unwrap();
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(30)).unwrap();
+}
+
 // --- Reset ----------------------------------------------------------------------------------
 
 #[test]
@@ -356,6 +481,17 @@ fn errors_serialise_with_the_code_of_what_failed() {
             "index_schema_too_new",
         ),
         (LibraryError::Io("x".into()).into(), "io"),
+        (PreviewError::NotFound.into(), "image_not_found"),
+        (PreviewError::Cancelled.into(), "preview_cancelled"),
+        (
+            PreviewError::Image(crate::library::ImageError::TooLarge {
+                width: 1,
+                height: 1,
+            })
+            .into(),
+            "too_large",
+        ),
+        (PreviewError::Write("x".into()).into(), "io"),
         (CommandError::Internal("x".into()), "internal_error"),
     ];
     for (error, code) in cases {

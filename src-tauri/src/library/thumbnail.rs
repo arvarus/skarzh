@@ -73,9 +73,14 @@ pub fn is_managed_file_name(name: &str) -> bool {
 /// [`MAX_SIDE`] x [`MAX_SIDE`] when larger, converted to 8-bit RGB, with transparency flattened
 /// onto white.
 pub fn render(image: &DynamicImage) -> RgbImage {
+    render_max(image, MAX_SIDE)
+}
+
+/// [`render`] with another longest side: the previews of [`preview`](super::preview) use it.
+pub fn render_max(image: &DynamicImage, max_side: u32) -> RgbImage {
     let scaled;
-    let source = if image.width() > MAX_SIDE || image.height() > MAX_SIDE {
-        scaled = image.thumbnail(MAX_SIDE, MAX_SIDE);
+    let source = if image.width() > max_side || image.height() > max_side {
+        scaled = image.thumbnail(max_side, max_side);
         &scaled
     } else {
         image

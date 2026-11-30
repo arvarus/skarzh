@@ -24,6 +24,7 @@ use crate::SessionState;
 use crate::library::job::{
     EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
 };
+use crate::library::preview::{self, PreviewError};
 use crate::library::query::{self, ImageView, QueryError, Sort};
 use crate::library::{Counts, LibraryError, Options};
 use crate::session::{ErrorContext, Session, SessionConfig, SessionError, serialize_error};
@@ -45,6 +46,8 @@ pub enum CommandError {
     Library(#[from] LibraryError),
     #[error(transparent)]
     Query(#[from] QueryError),
+    #[error(transparent)]
+    Preview(#[from] PreviewError),
     /// Something that should not happen (a blocking task that did not complete...).
     #[error("internal error: {0}")]
     Internal(String),
@@ -58,6 +61,7 @@ impl CommandError {
             Self::Job(error) => error.code(),
             Self::Library(error) => error.code(),
             Self::Query(error) => error.code(),
+            Self::Preview(error) => error.code(),
             Self::Internal(_) => "internal_error",
         }
     }
@@ -84,6 +88,7 @@ impl Serialize for CommandError {
 pub struct Dirs {
     pub cache: PathBuf,
     pub thumbnails: PathBuf,
+    pub previews: PathBuf,
 }
 
 impl Dirs {
@@ -93,6 +98,7 @@ impl Dirs {
         Self {
             cache: paths.cache_dir(),
             thumbnails: paths.thumbnails_dir(),
+            previews: paths.previews_dir(),
         }
     }
 }
@@ -175,6 +181,22 @@ pub fn list_in(
 pub fn get_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<Option<ImageView>, CommandError> {
     let _access = job.read_access();
     Ok(query::get(&dirs.cache, &dirs.thumbnails, id)?)
+}
+
+/// The preview of an image (see [`preview`]): the absolute path of a JPEG of at most 1600 px under
+/// the session `previews/` folder, made now unless it already exists. Holds the read side of the
+/// query gate for the whole work, so that a reset waits for it, and uses the memory limiter and
+/// the cancel token of the job: a reset cancels a preview in progress.
+pub fn preview_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<String, CommandError> {
+    let _access = job.read_access();
+    let cancel = job.preview_cancel_token();
+    Ok(preview::for_image(
+        &dirs.cache,
+        &dirs.previews,
+        id,
+        &job.memory_limiter(),
+        &cancel,
+    )?)
 }
 
 pub fn duplicates_in(
@@ -279,6 +301,22 @@ pub async fn library_get(
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
     blocking(move || get_in(&job, &dirs, id)).await
+}
+
+/// The larger preview (1600 px at most, orientation applied) of an image, made on demand and
+/// kept until the session is reset: resolves with the absolute path of the JPEG, which the front
+/// end shows through the asset protocol. Fails with `image_not_found` and the decoding errors of
+/// an image (`io`, `unsupported_format`, `too_large`, `decode`), or `preview_cancelled` when a
+/// reset interrupted it.
+#[tauri::command]
+pub async fn library_preview(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    id: i64,
+) -> Result<String, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || preview_in(&job, &dirs, id)).await
 }
 
 /// The groups of duplicate images (ids), for a Hamming distance of at most `maxDistance`
