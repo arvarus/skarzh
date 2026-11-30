@@ -17,6 +17,13 @@
   --danger-bg: #fdecea;
   --success: #1b6e3c;
   --focus: #1f5fd1;
+  /* The full screen view is dark in both themes: photos are judged on a neutral dark background. */
+  --viewer-bg: #121315;
+  --viewer-text: #eceef1;
+  --viewer-muted: #a4abb6;
+  --viewer-control: rgb(255 255 255 / 12%);
+  --viewer-control-hover: rgb(255 255 255 / 22%);
+  --viewer-focus: #8db3ff;
 
   --radius: 8px;
   --gap: 16px;
@@ -50,6 +57,7 @@
     --danger-bg: #3d2523;
     --success: #6fd495;
     --focus: #8db3ff;
+    --viewer-bg: #08090a;
   }
 }
 

@@ -59,6 +59,7 @@ function renderGrid(
 ) {
   const onRange = vi.fn(props.onRange ?? (() => {}));
   const onSelect = vi.fn();
+  const onOpen = vi.fn();
   const result = render(ThumbnailGrid, {
     count: props.count ?? COUNT,
     getItem: props.getItem ?? ((index: number) => record(index)),
@@ -66,8 +67,9 @@ function renderGrid(
     resetKey: props.resetKey ?? 0,
     selected: props.selected ?? null,
     onSelect,
+    onOpen,
   });
-  return { ...result, onRange, onSelect };
+  return { ...result, onRange, onSelect, onOpen };
 }
 
 describe("rendering", () => {
@@ -340,14 +342,54 @@ describe("selection", () => {
     expect(onSelect).toHaveBeenCalledExactlyOnceWith(6);
   });
 
-  it("selects the active cell with Enter and with Space", async () => {
-    const { onSelect } = renderGrid();
+  it("selects the active cell with Space, without opening it", async () => {
+    const { onSelect, onOpen } = renderGrid();
     await press("ArrowRight");
     expect(onSelect).not.toHaveBeenCalled(); // moving alone selects nothing
+    const notPrevented = await press(" ");
+    expect(notPrevented).toBe(false);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(1);
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("opens the active cell with Enter, without selecting it by itself", async () => {
+    const { onSelect, onOpen } = renderGrid();
+    await press("ArrowRight");
     const notPrevented = await press("Enter");
     expect(notPrevented).toBe(false);
-    await press(" ");
-    expect(onSelect.mock.calls).toEqual([[1], [1]]);
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("ignores the repeats of a held Enter or Space", async () => {
+    const { onSelect, onOpen } = renderGrid();
+    await fireEvent.keyDown(grid(), { key: "Enter", repeat: true });
+    await fireEvent.keyDown(grid(), { key: " ", repeat: true });
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("opens the cell that is double-clicked, after the clicks selected it", async () => {
+    const { onSelect, onOpen } = renderGrid();
+    const target = cells()[6];
+    await fireEvent.click(target);
+    await fireEvent.click(target, { detail: 2 });
+    await fireEvent.dblClick(target);
+    expect(onSelect.mock.calls).toEqual([[6], [6]]);
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(6);
+    expect(grid().getAttribute("aria-activedescendant")).toBe(target.id);
+  });
+
+  it("ignores a double click outside the cells", async () => {
+    const { onOpen } = renderGrid();
+    await fireEvent.dblClick(grid());
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("does not open anything when it has no images", async () => {
+    const { onOpen } = renderGrid({ count: 0 });
+    await press("Enter");
+    expect(onOpen).not.toHaveBeenCalled();
   });
 
   it("selects the cell it moves to while an image is selected", async () => {
@@ -377,6 +419,16 @@ describe("selection", () => {
     expect(layout.columns).toBe(2);
     expect(grid().scrollTop).toBeGreaterThan(0);
     expect(cells().map(indexOf)).toContain(400);
+  });
+
+  it("follows a selection made elsewhere: the keyboard cursor goes to it and it is brought into view", async () => {
+    const { rerender } = renderGrid({ selected: 0 });
+    await rerender({ selected: 400 });
+    expect(grid().scrollTop).toBeGreaterThan(0);
+    expect(cells().map(indexOf)).toContain(400);
+    expect(grid().getAttribute("aria-activedescendant")).toBe(
+      cells().find((cell) => indexOf(cell) === 400)!.id,
+    );
   });
 
   it("does not move the scroll position on a resize without selection", async () => {

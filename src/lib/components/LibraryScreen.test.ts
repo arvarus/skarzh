@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -67,6 +68,8 @@ afterEach(() => {
 
 const grid = () => screen.getByRole("grid");
 const panel = () => screen.queryByRole("complementary");
+const viewer = () => screen.queryByRole("dialog");
+const full = () => document.querySelector<HTMLImageElement>("img.full");
 const cell = (index: number) =>
   document.querySelector<HTMLElement>(`[data-index="${index}"]`)!;
 
@@ -116,13 +119,14 @@ describe("opening the panel", () => {
     expect(previewCalls()).toEqual([2]);
   });
 
-  it("opens on Enter for the cell with the focus ring", async () => {
+  it("opens on Space for the cell with the focus ring, without the full screen view", async () => {
     await openLibrary();
     await fireEvent.keyDown(grid(), { key: "ArrowRight" });
-    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await fireEvent.keyDown(grid(), { key: " " });
     expect(await screen.findByRole("heading", { name: "img-1.jpg" })).toBe(
       screen.getByRole("heading", { level: 2 }),
     );
+    expect(viewer()).toBeNull();
   });
 
   it("makes the grid narrower, so it has fewer columns", async () => {
@@ -326,5 +330,311 @@ describe("failures", () => {
     expect(alert).toHaveTextContent("The image is too large to be processed.");
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(previewCalls()).toEqual([]);
+  });
+});
+
+/** The preview of the full screen view, once it has loaded. */
+async function fullPreview(name: string): Promise<HTMLElement> {
+  return waitFor(() => {
+    const image = full();
+    expect(image).not.toBeNull();
+    expect(image).toHaveAttribute("alt", name);
+    return image!;
+  });
+}
+
+describe("full screen view", () => {
+  it("opens on Enter for the cell with the focus ring, and selects the image", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "ArrowRight" });
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+
+    const dialog = await screen.findByRole("dialog", { name: "img-1.jpg" });
+    expect(dialog).toHaveAttribute("open");
+    expect(dialog).toHaveFocus();
+    expect(dialog).toHaveTextContent("2 / 50");
+    // The panel is up behind it, on the same image.
+    expect(panel()).toHaveTextContent("img-1.jpg");
+    expect(cell(1)).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("opens on a double click", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(2), { detail: 2 });
+    expect(viewer()).toBeNull();
+    await fireEvent.dblClick(cell(2));
+    expect(
+      await screen.findByRole("dialog", { name: "img-2.jpg" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the preview fitted to the window, through an img, from the previews folder", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const image = await fullPreview("img-0.jpg");
+    expect(image).toHaveAttribute(
+      "src",
+      `asset://${encodeURIComponent("C:\\session\\previews\\0.jpg")}`,
+    );
+    expect(document.querySelectorAll("dialog img")).toHaveLength(2);
+  });
+
+  it("goes to the next and the previous image, and the selection follows", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+
+    await fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    expect(
+      await screen.findByRole("dialog", { name: "img-1.jpg" }),
+    ).toHaveTextContent("2 / 50");
+    expect(cell(1)).toHaveAttribute("aria-selected", "true");
+    expect(cell(0)).not.toHaveAttribute("aria-selected");
+    expect(panel()).toHaveTextContent("img-1.jpg");
+    await fullPreview("img-1.jpg");
+
+    await fireEvent.click(screen.getByRole("button", { name: "Next image" }));
+    expect(
+      await screen.findByRole("dialog", { name: "img-2.jpg" }),
+    ).toBeInTheDocument();
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Previous image" }),
+    );
+    await fireEvent.keyDown(dialog, { key: "ArrowLeft" });
+    expect(
+      await screen.findByRole("dialog", { name: "img-0.jpg" }),
+    ).toHaveTextContent("1 / 50");
+  });
+
+  it("does not go past the first and the last image", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      screen.getByRole("button", { name: "Previous image" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await fireEvent.keyDown(dialog, { key: "ArrowLeft" });
+    expect(dialog).toHaveAccessibleName("img-0.jpg");
+
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+    await fireEvent.keyDown(grid(), { key: "End" });
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const last = await screen.findByRole("dialog", { name: "img-49.jpg" });
+    expect(last).toHaveTextContent("50 / 50");
+    expect(screen.getByRole("button", { name: "Next image" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await fireEvent.keyDown(last, { key: "ArrowRight" });
+    expect(last).toHaveAccessibleName("img-49.jpg");
+    expect(cell(49)).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("scrolls the grid to the image it lands on", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+    expect(grid().scrollTop).toBe(0);
+    for (let i = 0; i < 24; i++) {
+      await fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    }
+    await screen.findByRole("dialog", { name: "img-24.jpg" });
+    expect(grid().scrollTop).toBeGreaterThan(0);
+    expect(cell(24)).toBeInTheDocument();
+  });
+
+  it("closes with Escape, leaves the panel open and gives the focus back to the grid", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(3));
+    await screen.findByRole("complementary");
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+
+    expect(viewer()).toBeNull();
+    expect(panel()).toHaveTextContent("img-3.jpg");
+    expect(cell(3)).toHaveAttribute("aria-selected", "true");
+    expect(grid()).toHaveFocus();
+    expect(grid().getAttribute("aria-activedescendant")).toBe(cell(3).id);
+  });
+
+  it("closes when the browser asks for it, and also leaves the panel open", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+    await fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    expect(viewer()).toBeNull();
+    expect(panel()).not.toBeNull();
+  });
+
+  it("closes with the button", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await fireEvent.click(
+      await screen.findByRole("button", { name: "Close the full screen view" }),
+    );
+    expect(viewer()).toBeNull();
+    expect(panel()).not.toBeNull();
+    expect(grid()).toHaveFocus();
+  });
+
+  it("closes the panel on the next Escape, once the view is closed", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await fireEvent.keyDown(await screen.findByRole("dialog"), {
+      key: "Escape",
+    });
+    await fireEvent.keyDown(grid(), { key: "Escape" });
+    expect(panel()).toBeNull();
+  });
+
+  it("leaves the keyboard of the grid working after it closes", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await fireEvent.keyDown(await screen.findByRole("dialog"), {
+      key: "ArrowRight",
+    });
+    await fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    // The cursor of the grid is where the view stopped: the panel follows the arrows.
+    await fireEvent.keyDown(grid(), { key: "ArrowRight" });
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "img-2.jpg" }),
+    ).toBeInTheDocument();
+  });
+
+  it("closes when the sort changes behind it", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await screen.findByRole("dialog");
+    // Not reachable by the user (the page is inert), but the state must not keep a ghost.
+    await fireEvent.change(screen.getByLabelText("Sort by"), {
+      target: { value: "dateTaken" },
+    });
+    expect(viewer()).toBeNull();
+    expect(panel()).toBeNull();
+  });
+});
+
+describe("full screen view: previews", () => {
+  it("preloads the two neighbours once the preview of the image is there", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await large("img-5.jpg");
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await fullPreview("img-5.jpg");
+    await waitFor(() => expect(previewCalls()).toEqual([5, 6, 4]));
+  });
+
+  it("preloads nothing before the view is open", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await large("img-5.jpg");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(previewCalls()).toEqual([5]);
+  });
+
+  it("does not decode the images it crosses while a key is held down", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+    await fullPreview("img-0.jpg");
+    await waitFor(() => expect(previewCalls()).toEqual([0, 1]));
+
+    for (let i = 0; i < 20; i++) {
+      await fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    }
+    await screen.findByRole("dialog", { name: "img-20.jpg" });
+    await fullPreview("img-20.jpg");
+    await waitFor(() => expect(previewCalls()).toContain(21));
+    const calls = previewCalls();
+    // Only the image it stopped on and its neighbours, none of the 19 images on the way.
+    for (let id = 2; id < 19; id++) expect(calls).not.toContain(id);
+    expect(calls.length).toBeLessThanOrEqual(6);
+  });
+
+  it("does not preload the neighbour the scan could not read", async () => {
+    records = (index) =>
+      index === 6
+        ? imageRecord(6, {
+            error: "decode: broken",
+            thumbnail: null,
+            thumbnailPath: null,
+          })
+        : imageRecord(index);
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await large("img-5.jpg");
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await waitFor(() => expect(previewCalls()).toEqual([5, 4]));
+  });
+
+  it("ignores a neighbour whose preview fails, and shows the error only when it is reached", async () => {
+    records = (index) => imageRecord(index === 6 ? 99 : index);
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await large("img-5.jpg");
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await waitFor(() => expect(previewCalls()).toContain(99));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await fireEvent.keyDown(screen.getByRole("dialog"), { key: "ArrowRight" });
+    const alert = await within(screen.getByRole("dialog")).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "The image is damaged and could not be decoded.",
+    );
+    expect(alert).not.toHaveTextContent("raw");
+  });
+});
+
+describe("full screen view: failures", () => {
+  it("shows the error with the thumbnail and retries", async () => {
+    records = (index) => imageRecord(index === 0 ? 99 : index);
+    await openLibrary("img-99.jpg");
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "The image is damaged and could not be decoded.",
+    );
+    expect(within(dialog).getByRole("status")).toBeEmptyDOMElement();
+    expect(dialog.querySelector("img.thumb")).not.toBeNull();
+
+    routeInvoke(invokeMock, {
+      library_preview: () => "C:\\session\\previews\\99.jpg",
+    });
+    await fireEvent.click(
+      within(dialog).getByRole("button", { name: "Try again" }),
+    );
+    await fullPreview("img-99.jpg");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+  });
+
+  it("says why an image the scan could not read has no preview, without asking for one", async () => {
+    records = (index) =>
+      index === 0
+        ? imageRecord(0, {
+            error: "too_large: 20000x20000 pixels is over the limit",
+            thumbnail: null,
+            thumbnailPath: null,
+          })
+        : imageRecord(index);
+    render(LibraryScreen, { session });
+    await screen.findByRole("img", { name: /img-0\.jpg/ });
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The image is too large to be processed.",
+    );
+    expect(
+      within(dialog).queryByRole("button", { name: "Try again" }),
+    ).toBeNull();
+    // The neighbour is preloaded, and reachable.
+    await waitFor(() => expect(previewCalls()).toEqual([1]));
+    await fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    await fullPreview("img-1.jpg");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
   });
 });

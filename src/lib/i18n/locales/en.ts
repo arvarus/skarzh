@@ -190,6 +190,15 @@ export const en = {
   "preview.error.io":
     "The preview could not be created. Check that the photo is still there and that the application data folder is accessible.",
   "panel.details": "Image details",
+
+  // Full screen view
+  "viewer.close": "Close the full screen view",
+  "viewer.previous": "Previous image",
+  "viewer.next": "Next image",
+  "viewer.loadingImage": "Loading the image…",
+  "viewer.position": "{position} / {total}",
+  "viewer.preview.loading": "Loading the preview…",
+  "viewer.preview.displayFailed": "The preview could not be displayed.",
   "details.location": "Location",
   "details.size": "Size",
   "details.size.value": "{size} ({bytes})",

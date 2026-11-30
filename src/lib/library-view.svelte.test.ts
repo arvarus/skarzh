@@ -362,3 +362,84 @@ describe("selection", () => {
     expect(view.preview.state).toEqual({ kind: "idle" });
   });
 });
+
+describe("full screen view", () => {
+  async function opened(count = 60) {
+    total = count;
+    const view = new LibraryView({
+      pages: { pageSize: 20 },
+      preview: { debounceMs: 0 },
+      viewer: { fetchPreview: () => new Promise(() => {}), warm: () => {} },
+    });
+    await view.open();
+    view.pages.setWindow(0, 20);
+    await settle();
+    return view;
+  }
+
+  it("opens on an image, which becomes the selection and the preview target", async () => {
+    const view = await opened();
+    view.viewer.openAt(7);
+    expect(view.viewer.open).toBe(true);
+    expect(view.selectedIndex).toBe(7);
+    expect(view.previewTarget).toBe(7);
+    view.destroy();
+  });
+
+  it("moves the selection with the navigation", async () => {
+    const view = await opened();
+    view.viewer.openAt(7);
+    view.viewer.next();
+    expect(view.selectedIndex).toBe(8);
+    expect(view.selectedRecord?.id).toBe(8);
+    view.viewer.previous();
+    view.viewer.previous();
+    expect(view.selectedIndex).toBe(6);
+    view.destroy();
+  });
+
+  it("keeps the selection when it closes", async () => {
+    const view = await opened();
+    view.viewer.openAt(7);
+    view.viewer.close();
+    expect(view.viewer.open).toBe(false);
+    expect(view.selectedIndex).toBe(7);
+    view.destroy();
+  });
+
+  it("closes with the selection, and does not reopen with the next one", async () => {
+    const view = await opened();
+    view.viewer.openAt(7);
+    view.clearSelection();
+    expect(view.viewer.open).toBe(false);
+    view.select(9);
+    expect(view.viewer.open).toBe(false);
+    view.destroy();
+  });
+
+  it("closes when the sort changes and when the library shrinks under the image", async () => {
+    const view = await opened();
+    view.viewer.openAt(7);
+    view.setSort("dateTaken");
+    expect(view.viewer.open).toBe(false);
+
+    view.pages.setWindow(0, 20);
+    await settle();
+    view.viewer.openAt(50);
+    total = 30;
+    await view.refreshStats(false);
+    expect(view.viewer.open).toBe(false);
+    total = 60;
+    await view.refreshStats(false);
+    expect(view.viewer.open).toBe(false);
+    view.destroy();
+  });
+
+  it("does not open on a position outside the library", async () => {
+    const view = await opened();
+    view.viewer.openAt(60);
+    expect(view.viewer.open).toBe(false);
+    expect(view.selectedIndex).toBeNull();
+    view.destroy();
+  });
+});

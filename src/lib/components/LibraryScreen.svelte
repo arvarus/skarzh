@@ -10,17 +10,31 @@
   import ScanHeader from "./ScanHeader.svelte";
   import SessionDetails from "./SessionDetails.svelte";
   import ThumbnailGrid from "./ThumbnailGrid.svelte";
+  import ViewerDialog from "./ViewerDialog.svelte";
 
   let { session }: { session: Session } = $props();
 
   const view = new LibraryView();
   const scan = view.scan;
   const pages = view.pages;
+  const viewer = view.viewer;
 
   let grid = $state<ThumbnailGrid>();
 
   // The large preview follows the selected image (once its record is loaded).
   $effect(() => view.preview.follow(view.previewTarget));
+
+  // The neighbours of the image in the full screen view are preloaded (the viewer decides which).
+  $effect(() => viewer.syncPreload());
+
+  // However the full screen view ends (button, Escape, a library that shrank), the keyboard goes
+  // back to the grid, on the image the view stopped on.
+  let viewerWasOpen = false;
+  $effect(() => {
+    const open = viewer.open;
+    if (viewerWasOpen && !open) grid?.focus();
+    viewerWasOpen = open;
+  });
 
   /** Closes the side panel and gives the keyboard back to the grid. */
   function closePanel(): void {
@@ -29,9 +43,11 @@
   }
 
   // Escape closes the panel; the focus only moves when it was inside it (a select or a button
-  // elsewhere keeps it).
+  // elsewhere keeps it). The full screen view takes its own Escape: it closes alone and leaves
+  // the panel open.
   function onwindowkeydown(event: KeyboardEvent): void {
     if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (viewer.open) return;
     if (view.selectedIndex === null) return;
     if (panelHasFocus()) closePanel();
     else view.clearSelection();
@@ -122,6 +138,7 @@
         resetKey={view.generation}
         selected={view.selectedIndex}
         onSelect={(index) => view.select(index)}
+        onOpen={(index) => viewer.openAt(index)}
       />
       {#if view.selectedIndex !== null}
         <PreviewPanel
@@ -143,6 +160,21 @@
     <div class="empty"><p class="muted">{t("library.empty.loading")}</p></div>
   {/if}
 </div>
+
+{#if viewer.open}
+  <ViewerDialog
+    record={view.selectedRecord}
+    preview={view.preview.state}
+    position={viewer.position}
+    total={viewer.total}
+    hasPrevious={viewer.hasPrevious}
+    hasNext={viewer.hasNext}
+    onPrevious={() => viewer.previous()}
+    onNext={() => viewer.next()}
+    onClose={() => viewer.close()}
+    onRetry={() => view.preview.retry()}
+  />
+{/if}
 
 <style>
   .library {
