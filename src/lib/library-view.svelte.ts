@@ -1,5 +1,11 @@
 import { ImagePages, type ImagePagesOptions } from "./image-pages.svelte";
-import { getLibraryStats, type ImageSort, type LibraryStats } from "./library";
+import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
+import {
+  getLibraryStats,
+  type ImageRecord,
+  type ImageSort,
+  type LibraryStats,
+} from "./library";
 import { ScanState } from "./scan-state.svelte";
 import { toAppError, type AppError } from "./session";
 import { throttle } from "./throttle";
@@ -9,6 +15,7 @@ export const STATS_REFRESH_MS = 1000;
 
 export interface LibraryViewOptions {
   pages?: ImagePagesOptions;
+  preview?: ImagePreviewOptions;
   /** Minimum time between two readings of the number of images while a scan runs. */
   statsRefreshMs?: number;
 }
@@ -19,16 +26,25 @@ export interface LibraryViewOptions {
  * once per `statsRefreshMs`) and when it ends; every reading that finds a different number, and
  * the end of the scan, make the loaded pages refresh, so the grid grows with the index without
  * flashing the cells it already shows.
+ *
+ * It also holds the selection: the position of the image the side panel shows (`select`,
+ * `clearSelection`), the record at that position, and the large preview of that image
+ * (`preview`, which the screen keeps pointed at `previewTarget`). The selection is a position
+ * of the grid, so it is dropped when the order changes and when the library shrinks under it.
  */
 export class LibraryView {
   readonly scan: ScanState;
   readonly pages: ImagePages;
+  readonly preview: ImagePreview;
 
   stats = $state.raw<LibraryStats | null>(null);
   /** The last failure to read the number of images. */
   statsError = $state.raw<AppError | null>(null);
   /** Changes with the sort: the grid goes back to its top when it does. */
   generation = $state(0);
+
+  /** Position (in the sorted list) of the image the side panel shows, `null` without panel. */
+  #selected = $state<number | null>(null);
 
   readonly #refreshStatsThrottled: ReturnType<typeof throttle>;
   #destroyed = false;
@@ -37,6 +53,7 @@ export class LibraryView {
 
   constructor(options: LibraryViewOptions = {}) {
     this.pages = new ImagePages(options.pages);
+    this.preview = new ImagePreview(options.preview);
     this.scan = new ScanState({
       onProgress: () => this.#refreshStatsThrottled(),
       onEnd: () => {
@@ -58,6 +75,40 @@ export class LibraryView {
     return this.pages.sort;
   }
 
+  /** Position of the selected image, `null` when none (the side panel is closed). */
+  get selectedIndex(): number | null {
+    const index = this.#selected;
+    return index !== null && index < this.total ? index : null;
+  }
+
+  /** The selected image; `undefined` when none, or while its page is not loaded yet. */
+  get selectedRecord(): ImageRecord | undefined {
+    const index = this.selectedIndex;
+    return index === null ? undefined : this.pages.get(index);
+  }
+
+  /**
+   * The id of the image whose large preview is wanted: the selected one, unless it could not be
+   * processed by the scan (it has no preview to ask for) or is not loaded yet.
+   */
+  get previewTarget(): number | null {
+    const record = this.selectedRecord;
+    return record && !record.error ? record.id : null;
+  }
+
+  /** Selects the image at `index` (out of range: nothing is selected). */
+  select(index: number): void {
+    this.#selected =
+      Number.isInteger(index) && index >= 0 && index < this.total
+        ? index
+        : null;
+  }
+
+  /** Closes the side panel. */
+  clearSelection(): void {
+    this.#selected = null;
+  }
+
   /** Reads the number of images already indexed, then follows (or starts) the scan. */
   async open(): Promise<void> {
     // The grid shows what a previous run indexed while this one is checked or running.
@@ -71,6 +122,7 @@ export class LibraryView {
     this.#destroyed = true;
     this.#refreshStatsThrottled.cancel();
     this.scan.destroy();
+    this.preview.destroy();
   }
 
   /**
@@ -86,6 +138,9 @@ export class LibraryView {
       this.stats = stats;
       this.statsError = null;
       this.pages.setTotal(stats.total);
+      if (this.#selected !== null && this.#selected >= stats.total) {
+        this.#selected = null;
+      }
       if (changed || force) this.pages.invalidate();
     } catch (error) {
       if (this.#destroyed || request !== this.#statsRequest) return;
@@ -97,6 +152,7 @@ export class LibraryView {
   setSort(sort: ImageSort): void {
     if (sort === this.pages.sort) return;
     this.pages.setSort(sort);
+    this.#selected = null;
     this.generation++;
   }
 }

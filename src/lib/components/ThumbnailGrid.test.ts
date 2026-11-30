@@ -28,6 +28,7 @@ function record(id: number, extra: Partial<ImageRecord> = {}): ImageRecord {
     dhash: null,
     error: null,
     scannedAt: "2024-07-15T10:00:00Z",
+    modifiedMs: 1_720_951_200_000,
     ...extra,
   };
 }
@@ -53,16 +54,20 @@ function renderGrid(
     getItem?: (index: number) => ImageRecord | undefined;
     onRange?: (start: number, end: number) => void;
     resetKey?: number;
+    selected?: number | null;
   } = {},
 ) {
   const onRange = vi.fn(props.onRange ?? (() => {}));
+  const onSelect = vi.fn();
   const result = render(ThumbnailGrid, {
     count: props.count ?? COUNT,
     getItem: props.getItem ?? ((index: number) => record(index)),
     onRange,
     resetKey: props.resetKey ?? 0,
+    selected: props.selected ?? null,
+    onSelect,
   });
-  return { ...result, onRange };
+  return { ...result, onRange, onSelect };
 }
 
 describe("rendering", () => {
@@ -323,6 +328,68 @@ describe("keyboard", () => {
     const notPrevented = await fireEvent.keyDown(grid(), { key: "ArrowDown" });
     expect(notPrevented).toBe(true);
     expect(grid()).not.toHaveAttribute("aria-activedescendant");
+  });
+});
+
+describe("selection", () => {
+  const press = async (key: string) => fireEvent.keyDown(grid(), { key });
+
+  it("selects the clicked cell", async () => {
+    const { onSelect } = renderGrid();
+    await fireEvent.click(cells()[6]);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(6);
+  });
+
+  it("selects the active cell with Enter and with Space", async () => {
+    const { onSelect } = renderGrid();
+    await press("ArrowRight");
+    expect(onSelect).not.toHaveBeenCalled(); // moving alone selects nothing
+    const notPrevented = await press("Enter");
+    expect(notPrevented).toBe(false);
+    await press(" ");
+    expect(onSelect.mock.calls).toEqual([[1], [1]]);
+  });
+
+  it("selects the cell it moves to while an image is selected", async () => {
+    const { onSelect } = renderGrid({ selected: 0 });
+    await press("ArrowRight");
+    await press("ArrowDown");
+    await press("End");
+    expect(onSelect.mock.calls).toEqual([[1], [5], [COUNT - 1]]);
+  });
+
+  it("marks the selected cell, and only it, for assistive technology", () => {
+    renderGrid({ selected: 2 });
+    const marked = cells().filter(
+      (cell) => cell.getAttribute("aria-selected") === "true",
+    );
+    expect(marked.map(indexOf)).toEqual([2]);
+    expect(marked[0]).toHaveClass("selected");
+  });
+
+  it("keeps the selected cell in view when a resize changes the columns", async () => {
+    renderGrid({ selected: 400 });
+    await viewport.scrollTo(grid(), 0);
+    expect(cells().map(indexOf)).not.toContain(400);
+    // The panel opens: the grid gets narrower, so it has fewer columns and more rows.
+    await viewport.resize(400, 600);
+    const layout = computeLayout(DEFAULT_GRID_CONFIG, 400, COUNT);
+    expect(layout.columns).toBe(2);
+    expect(grid().scrollTop).toBeGreaterThan(0);
+    expect(cells().map(indexOf)).toContain(400);
+  });
+
+  it("does not move the scroll position on a resize without selection", async () => {
+    renderGrid();
+    await viewport.scrollTo(grid(), 20_000);
+    await viewport.resize(400, 600);
+    expect(grid().scrollTop).toBe(20_000);
+  });
+
+  it("gives the focus to the grid", () => {
+    const { component } = renderGrid();
+    (component as unknown as { focus: () => void }).focus();
+    expect(grid()).toHaveFocus();
   });
 });
 

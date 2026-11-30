@@ -9,6 +9,7 @@
     index,
     record,
     active,
+    selected = false,
   }: {
     /** DOM id, for `aria-activedescendant` of the grid. */
     id: string;
@@ -20,6 +21,8 @@
     record: ImageRecord | undefined;
     /** The cell the keyboard acts on: the grid draws its ring (and caption) while it has the focus. */
     active: boolean;
+    /** The image the side panel shows: marked with its own outline, whatever the focus. */
+    selected?: boolean;
   } = $props();
 
   const name = $derived(record ? fileName(record.path) : "");
@@ -47,9 +50,11 @@
   {id}
   class="cell"
   class:active
+  class:selected
   class:skeleton={record === undefined}
   role="gridcell"
   aria-colindex={colIndex}
+  aria-selected={selected ? "true" : undefined}
   aria-busy={record === undefined ? "true" : undefined}
   aria-label={record === undefined ? t("grid.cell.loading") : undefined}
   data-index={index}
@@ -138,6 +143,11 @@
     opacity: 0;
     transition: opacity 0.12s;
     pointer-events: none;
+  }
+
+  .cell.selected {
+    outline: 3px solid var(--accent);
+    outline-offset: -3px;
   }
 
   .cell:hover .caption {

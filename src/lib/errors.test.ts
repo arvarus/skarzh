@@ -50,6 +50,16 @@ describe("error messages", () => {
     expect(documented).toContain("template_too_long");
     expect(documented).toContain("scan_already_running");
     expect(documented).toContain("index_schema_too_new");
+    // The codes of `library_preview`.
+    for (const code of [
+      "image_not_found",
+      "preview_cancelled",
+      "unsupported_format",
+      "too_large",
+      "decode",
+    ]) {
+      expect(documented).toContain(code);
+    }
   });
 
   it("has a message key for every error code listed in the README", () => {

@@ -1,5 +1,7 @@
 import type { SimpleKey } from "#lib/i18n/index.ts";
+import { errorMessageKey } from "./errors";
 import type { ScanWarning } from "./library";
+import type { AppError } from "./session";
 
 /**
  * Codes the backend gives to an image it could not process (the part before the colon of the
@@ -38,6 +40,15 @@ export function imageErrorKey(error: string): SimpleKey {
     : "image.error.unknown";
 }
 
+/**
+ * Message key of the failure of `library_preview`: its error code's message, except for `io`
+ * (the original could not be read, or the preview could not be saved), which gets a text that
+ * says so instead of the one about the application data folder.
+ */
+export function previewErrorKey(error: AppError): SimpleKey {
+  return error.code === "io" ? "preview.error.io" : errorMessageKey(error);
+}
+
 /** Message key of each kind of scan warning. */
 export const SCAN_WARNING_KEYS: Record<ScanWarning["code"], SimpleKey> = {
   input_missing: "scan.warning.input_missing",
@@ -57,4 +68,14 @@ export function scanWarningKey(warning: { code: string }): SimpleKey {
 export function fileName(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] || path;
+}
+
+/** The folder of a file, from its Windows (or POSIX) path: everything before the last separator. */
+export function folderOf(path: string): string {
+  const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  if (cut < 0) return "";
+  // Keep the separator of a root ("C:\"): "C:" alone is the current folder of the drive.
+  return /^[A-Za-z]:$/.test(path.slice(0, cut))
+    ? path.slice(0, cut + 1)
+    : path.slice(0, cut);
 }

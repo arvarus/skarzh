@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 import { en } from "./i18n/locales/en";
 import {
   fileName,
+  folderOf,
   IMAGE_ERROR_KEYS,
   imageErrorKey,
   parseImageError,
+  previewErrorKey,
   SCAN_WARNING_KEYS,
   scanWarningKey,
 } from "./library-messages";
@@ -147,5 +149,48 @@ describe("fileName", () => {
     expect(fileName("/home/me/a.png")).toBe("a.png");
     expect(fileName("plain.jpg")).toBe("plain.jpg");
     expect(fileName("C:\\photos\\")).toBe("C:\\photos\\");
+  });
+});
+
+describe("folderOf", () => {
+  it("takes everything before the last separator", () => {
+    expect(folderOf("C:\\photos\\2024\\IMG_0001.jpg")).toBe("C:\\photos\\2024");
+    expect(folderOf("/home/me/a.png")).toBe("/home/me");
+    expect(folderOf("plain.jpg")).toBe("");
+  });
+
+  it("keeps the separator of a drive root", () => {
+    expect(folderOf("C:\\a.jpg")).toBe("C:\\");
+  });
+});
+
+describe("previewErrorKey", () => {
+  it("has a message for every code `library_preview` can fail with", () => {
+    for (const code of [
+      "image_not_found",
+      "preview_cancelled",
+      "unsupported_format",
+      "too_large",
+      "decode",
+      "io",
+      "index_database",
+      "internal_error",
+    ]) {
+      const key = previewErrorKey({ code, message: "raw" });
+      expect(en, code).toHaveProperty([key]);
+      expect(key, code).not.toBe("error.generic");
+    }
+  });
+
+  it("explains an i/o failure as a preview problem", () => {
+    expect(previewErrorKey({ code: "io", message: "x" })).toBe(
+      "preview.error.io",
+    );
+  });
+
+  it("falls back to the generic message for an unknown code", () => {
+    expect(previewErrorKey({ code: "brand_new", message: "x" })).toBe(
+      "error.generic",
+    );
   });
 });

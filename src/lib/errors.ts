@@ -30,6 +30,11 @@ export type KnownErrorCode =
   | "index_database"
   | "index_schema_too_new"
   | "invalid_argument"
+  | "image_not_found"
+  | "preview_cancelled"
+  | "unsupported_format"
+  | "too_large"
+  | "decode"
   | "internal_error"
   | "template_empty"
   | "template_unknown_token"
@@ -73,6 +78,11 @@ export const ERROR_MESSAGE_KEYS: Record<KnownErrorCode, SimpleKey> = {
   index_database: "error.index_database",
   index_schema_too_new: "error.index_schema_too_new",
   invalid_argument: "error.invalid_argument",
+  image_not_found: "error.image_not_found",
+  preview_cancelled: "error.preview_cancelled",
+  unsupported_format: "error.unsupported_format",
+  too_large: "error.too_large",
+  decode: "error.decode",
   internal_error: "error.internal_error",
   template_empty: "error.template_empty",
   template_unknown_token: "error.template_unknown_token",

@@ -79,6 +79,7 @@ Everything is under the application local data directory (`%LOCALAPPDATA%\com.ar
 session/
   session.json   schemaVersion, config, createdAt, updatedAt (RFC 3339 UTC); written atomically
   thumbnails/    thumbnail cache: <key>.jpg (see Library)
+  previews/      large previews of the side panel: <key>.jpg, created on demand (see Previews)
   cache/         index.db: the image index (see Library); later: review decisions...
 ```
 
@@ -190,10 +191,21 @@ What it does, for the images found below the input folders:
 - **Scan**: a read-only walk of the input folders. Symbolic links and junctions are skipped (no loop, no escape from the inputs); other files are ignored. A missing or unreadable folder is a warning, not an error, and the index rows below it are kept.
 - **EXIF**: date taken (`DateTimeOriginal`, else `DateTimeDigitized`, else `DateTime`), camera make and model, orientation. Missing or damaged EXIF just leaves the fields empty. GPS is not read or stored. The date is stored as written by the camera, `YYYY-MM-DDTHH:MM:SS`, followed by the UTC offset (`+02:00`) when the file has one.
 - **Thumbnails**: at most 256 px on the longest side (aspect ratio kept, never upscaled), EXIF orientation applied, transparency flattened on white, JPEG quality 80, stored flat as `session/thumbnails/<key>.jpg`. The key is the first 128 bits of the SHA-256 of the lower-cased path, the modification time and the size, in hexadecimal, so a changed file gets a new thumbnail and an unchanged one finds its own.
+- **Previews**: the larger image of the side panel, made on demand (see Previews).
 - **Perceptual hash**: 64-bit dHash (`image_hasher`, gradient 8x8) of the orientation-corrected thumbnail, so a resized, recompressed or rotated copy stays close. Two images are duplicates when the Hamming distance of their hashes is at most 5 (a parameter); duplicates are grouped transitively (connected components), by comparing every pair, which is fine up to about 20 000 images.
 - **Index**: SQLite (`rusqlite`, bundled) in `session/cache/index.db`, WAL mode, schema version in `PRAGMA user_version` (migrations are applied in order, a newer schema is refused). One row per image: path (unique), size, modification time (ns), pixel size after orientation, format, date taken, camera make and model, orientation, thumbnail file name, hash, `error` (`<code>: <message>` when the file could not be processed) and scan time.
 
 Incremental rules (`library::pipeline::run`): a row whose path, size and modification time are unchanged, and whose thumbnail file still exists, is reused without reading the file (an unchanged file with an error is not retried). A changed file is recomputed in place (same id) and its previous thumbnail removed. A row whose file is gone is deleted with its thumbnail, except below a folder that could not be read in that run. Thumbnail files that no row refers to are removed. A file that cannot be decoded gets its `error` recorded and never stops the run; images over 100 megapixels (still enough for large panoramas) are refused the same way. The work is done by a `rayon` pool of cores - 1 threads (at least 1), one image decoded at a time per worker, within a memory budget (see Memory); a cancel token is checked between files and a progress callback (`scanning` then `indexing`, `done` of `total`) is called from the calling thread. A cancelled run keeps a consistent index and prunes nothing.
+
+### Previews
+
+The side panel of the library screen shows a larger image than the 256 px thumbnail. It is made by the backend (the original is never served to the window) by `library::preview` and the `library_preview` command.
+
+- **Content**: the image decoded through `decode::decode_with` (pixel limit of 100 megapixels, memory permit, EXIF orientation applied), scaled down to at most **1600 px** on the longest side (aspect ratio kept, never upscaled, transparency flattened on white), as a JPEG of quality 85.
+- **File**: `session/previews/<key>.jpg`, written through a uniquely named temporary file that is renamed at the end (two calls for the same image at the same time are safe, a crash never leaves a partial preview). The key is the first 128 bits of the SHA-256 of a `preview:1600` prefix, the lower-cased path, the modification time and the size recorded in the index, so a changed file gets a new preview and a preview key never equals a thumbnail key. A preview that exists is reused without reading the original.
+- **Cache policy**: previews stay until the session is reset (the folder is under the session directory, so `session_reset` wipes it). There is no eviction and the preview of a changed or deleted photo is not removed when it is replaced: the space used is bounded by the number of images the user looked at (a few hundred kilobytes each).
+- **Memory and cancellation**: the decode asks for a permit from the same memory limiter as the scan (`LibraryJob::memory_limiter`, one budget for both), and the wait for it and the work check a cancel token. A session reset cancels it before waiting for the queries in flight, so a reset never waits for a preview to finish decoding. The command holds the query gate (`LibraryJob::read_access`) for the whole call, so nothing is written into a folder being deleted.
+- **Errors**: `library_preview` fails with `image_not_found`, `preview_cancelled`, one of the decoding errors of an image (`io`, `unsupported_format`, `too_large`, `decode`), or `index_database` / `index_schema_too_new`; see Library error codes.
 
 ### Memory
 
@@ -231,11 +243,14 @@ Errors are `{ code, message }` (see the error codes below); the arguments are na
 | `library_stats()`                       | `{ total, failed, hashed }`                                                                   |
 | `library_list({ sort, offset, limit })` | `ImageRecord[]`: `sort` is `"path"` (default) or `"dateTaken"`; `limit` is capped at 1000     |
 | `library_get({ id })`                   | the `ImageRecord`, or `null`                                                                  |
+| `library_preview({ id })`               | the absolute path of the JPEG preview (1600 px at most), made now unless it exists            |
 | `duplicate_groups({ maxDistance })`     | `number[][]`: groups of image ids; `maxDistance` 0 to 64 (default 5), else `invalid_argument` |
 
 The queries open their own short-lived read-only connection on `cache/index.db`, so they work while a job writes. Before the first scan (no index yet) they return an empty result, not an error; they never create anything.
 
-An `ImageRecord` has the fields of the index row (`id`, `path`, `size`, `width`, `height`, `format`, `dateTaken`, `cameraMake`, `cameraModel`, `orientation`, `thumbnail`, `dhash` as 16 hexadecimal digits, `error`, `scannedAt`) plus `thumbnailPath`: the absolute Windows path of the thumbnail file, or `null`. It is built from the session thumbnails folder and the stored name only when that name is exactly `<32 lower-case hex>.jpg`, so nothing outside the folder can be produced.
+An `ImageRecord` has the fields of the index row (`id`, `path`, `size`, `width`, `height`, `format`, `dateTaken`, `cameraMake`, `cameraModel`, `orientation`, `thumbnail`, `dhash` as 16 hexadecimal digits, `error`, `scannedAt`) plus `thumbnailPath`: the absolute Windows path of the thumbnail file, or `null`. It is built from the session thumbnails folder and the stored name only when that name is exactly `<32 lower-case hex>.jpg`, so nothing outside the folder can be produced. It also has `modifiedMs`, the modification time of the file when it was indexed, in milliseconds since the Unix epoch (the index keeps nanoseconds, which do not fit a JavaScript number).
+
+`library_preview` returns the path of the preview, built like `thumbnailPath` (only for a name that is exactly `<32 lower-case hex>.jpg`, in the session `previews/` folder), to give to `previewUrl(path)`.
 
 ### Events
 
@@ -258,6 +273,11 @@ Emitted to the window with `app.emit`, payloads in camelCase:
 | `index_database`       | the index database could not be read or written                                                  |
 | `index_schema_too_new` | the index was written by a newer version                                                         |
 | `invalid_argument`     | a parameter is out of range (`maxDistance`)                                                      |
+| `image_not_found`      | `library_preview` for an id that is not in the index (or a session that was reset meanwhile)     |
+| `preview_cancelled`    | `library_preview` interrupted by a session reset                                                 |
+| `unsupported_format`   | `library_preview`: the content is not a supported image format (also an image error code)        |
+| `too_large`            | `library_preview`: over the pixel limit, 100 megapixels (also an image error code)               |
+| `decode`               | `library_preview`: damaged file, the decoder refused it (also an image error code)               |
 | `internal_error`       | something that should not happen (a panicking job in a debug build, a thread that did not start) |
 | `io`                   | i/o error on the application data (also in the table above)                                      |
 
@@ -275,17 +295,17 @@ An image that could not be processed has its `error` recorded as `<code>: <messa
 | `decode`             | damaged file, the decoder refused it           |
 | `thumbnail`          | the thumbnail could not be rendered or written |
 
-### Thumbnails and the asset protocol
+### Thumbnails, previews and the asset protocol
 
-The thumbnails are served to the window by Tauri's asset protocol (no base64 through the IPC): the front end turns `thumbnailPath` into a URL with `convertFileSrc` (`thumbnailUrl(image)` in `src/lib/library.ts`) and uses it as the `src` of an `<img>`.
+The thumbnails and the previews are served to the window by the asset protocol of Tauri (no base64 through the IPC): the front end turns `thumbnailPath` (or the path `library_preview` returned) into a URL with `convertFileSrc` (`thumbnailUrl(image)` and `previewUrl(path)` in `src/lib/library.ts`) and uses it as the `src` of an `<img>`.
 
-- The protocol is enabled in `src-tauri/tauri.conf.json` (`app.security.assetProtocol`, cargo feature `protocol-asset` of `tauri`) with a scope limited to the thumbnails folder of the session, `$APPLOCALDATA/session/thumbnails/*` (that is `%LOCALAPPDATA%/com.arvarus.skarzh/session/thumbnails`; the folder is flat). Any other path is refused (403) by the protocol.
+- The protocol is enabled in `src-tauri/tauri.conf.json` (`app.security.assetProtocol`, cargo feature `protocol-asset` of `tauri`) with a scope limited to two folders of the session, `$APPLOCALDATA/session/thumbnails/*` and `$APPLOCALDATA/session/previews/*` (that is `%LOCALAPPDATA%/com.arvarus.skarzh/session/thumbnails` and `.../previews`; both are flat). Any other path is refused (403) by the protocol.
 - The `fs` plugin is not used and no `fs` permission is granted to the window: the capabilities stay `core:default` and `dialog:allow-open`.
 - The content security policy is restrictive (see `app.security.csp`): same-origin only, images from `self`, `asset:` and `http://asset.localhost`, IPC through `ipc:` and `http://ipc.localhost`, no object, no framing, scripts and style sheets only from the application itself (inline `style` attributes are allowed through `style-src-attr`). Tauri adds the hashes of the inline scripts of the built pages. The policy is only enforced by the packaged application: with `npm run tauri dev` the page is served by Vite and Tauri injects nothing (a `devCsp` setting has no effect there), so check a release build (`npm run tauri build -- --no-bundle`) when changing it. Images are loaded through `<img>` (the policy does not allow `fetch` of `asset:` URLs).
 
 ### Front-end wrappers
 
-`src/lib/library.ts` (components never call `invoke`; the library screen uses them through `LibraryView`, `ScanState` and `ImagePages`): `startScan`, `cancelScan`, `getScanStatus`, `getLibraryStats`, `listImages({ sort, offset, limit })`, `getImage(id)`, `getDuplicateGroups(maxDistance?)`, the event helpers `onScanProgress`, `onScanFinished` and `onScanFailed` (each resolves with the function that stops listening), and `thumbnailUrl(image)` (`null` without thumbnail). Types: `ImageRecord`, `LibraryStats`, `ScanSummary`, `ScanProgress`, `ScanStatus`. Failures are thrown as `AppFailure` like in `src/lib/session.ts`, and every error code above has a message in `src/lib/errors.ts` (a test keeps the two in sync).
+`src/lib/library.ts` (components never call `invoke`; the library screen uses them through `LibraryView`, `ScanState`, `ImagePages` and `ImagePreview`): `startScan`, `cancelScan`, `getScanStatus`, `getLibraryStats`, `listImages({ sort, offset, limit })`, `getImage(id)`, `getPreview(id)` (the path of the preview), `getDuplicateGroups(maxDistance?)`, the event helpers `onScanProgress`, `onScanFinished` and `onScanFailed` (each resolves with the function that stops listening), `thumbnailUrl(image)` (`null` without thumbnail) and `previewUrl(path)`. Types: `ImageRecord`, `LibraryStats`, `ScanSummary`, `ScanProgress`, `ScanStatus`. Failures are thrown as `AppFailure` like in `src/lib/session.ts`, and every error code above has a message in `src/lib/errors.ts` (a test keeps the two in sync).
 
 ## User interface
 
@@ -299,7 +319,7 @@ Every launch starts from `session_status` (a full reload of the window does too)
 | `unreadable` | An explanation that the previous session cannot be resumed (corrupted, or written by a newer version), with **New session** as the only choice.                                                                     |
 
 - **Setup wizard**: add one or more input folders (native folder picker, several folders at once, duplicates ignored, each one removable), choose the output folder (it is created when missing), and edit the path template (suggested: `{year}/{month}/{filename}`). The template is checked as you type with `validate_path_template` / `preview_path_template`: the error of the current rule is shown, or a preview built from the sample photo. The tokens are listed and can be inserted at the caret. **Create session** is disabled until there is at least one input folder, an output folder and a valid template. A refusal by `session_create` (`input_not_found`, `nested_inputs`, `output_inside_input`...) is shown next to the field it is about, naming the folder(s) from the error `context` (`Input folder not found: C:\photos`).
-- **New session** always asks for a confirmation that lists what is deleted (the settings, the thumbnails cache, the computed hashes, the scan data) and states that the photos in the input and output folders are never touched. Cancelling keeps the session; confirming calls `session_reset` and opens the wizard.
+- **New session** always asks for a confirmation that lists what is deleted (the settings, the thumbnails and previews caches, the computed hashes, the scan data) and states that the photos in the input and output folders are never touched. Cancelling keeps the session; confirming calls `session_reset` and opens the wizard.
 - **Library**: after creating or continuing a session the window shows the library, see below.
 
 ### Library screen
@@ -312,7 +332,14 @@ On entering the screen skarzh asks the backend for the state of the scan. With n
 
 Below, the **thumbnail grid**: square cells of 168 px (176 px with the gap) in as many columns as fit the window, resized with it. Only the rows on screen (plus two above and two below) exist in the page, so a library of thousands of images stays smooth; the scroll bar covers the whole library. The records are loaded on demand, 250 at a time, and a bounded number of pages is kept in memory; a cell whose record is not there yet shows a grey placeholder. An image that could not be processed shows a crossed-out picture; hover it (or focus it) to read why. The file name shows over a thumbnail on hover and when it has the keyboard focus. While a scan runs the number of images is refreshed about once a second and the grid grows as images are indexed, without redrawing the cells that are already showing. With no image at all (once the scan ended) the screen suggests checking the input folders.
 
-Keyboard: the grid is one tab stop (`role="grid"`); once focused, the arrow keys move by one cell or one row, **Home** and **End** go to the first and last image, **Page Up** and **Page Down** move by a screenful. The cell with the focus is outlined and scrolled into view. Clicking a cell moves the focus ring to it. There is no selection yet.
+Keyboard: the grid is one tab stop (`role="grid"`); once focused, the arrow keys move by one cell or one row, **Home** and **End** go to the first and last image, **Page Up** and **Page Down** move by a screenful. The cell with the focus is outlined and scrolled into view. Clicking a cell, or **Enter** / **Space** on the cell with the focus, selects it and opens the side panel (see below). While the panel is open the arrow keys (and Home, End, Page Up and Page Down) change the selection and the panel follows.
+
+**Side panel**: opens on the right of the grid when an image is selected; the grid gets narrower (fewer columns) and keeps the selected image in view. It is a labelled `complementary` region with a close button and:
+
+- the **large preview** (1600 px at most, from `library_preview`, orientation applied) in a fixed frame; while it loads the thumbnail is shown blurred and "Loading the preview…" is announced politely (`role="status"`). The preview of an image is only requested once the selection has rested on it for 120 ms, so holding an arrow key does not decode every image on the way. A failed preview shows a message chosen from the error code (never the raw text) with **Try again**; an image the scan could not process shows the message of its error and requests no preview.
+- the **details** the index already holds: file name (heading), location (the folder), size (human readable and in bytes), dimensions in pixels, format, date taken (`formatDateTime`), camera (make and model), orientation, and the modification date the file had when it was indexed. What the index does not know shows "Not available".
+
+**Escape** or the close button closes the panel (the close button, and Escape pressed inside the panel, give the focus back to the grid). Changing the sort order, or a library that shrinks under the selection, closes it. Showing the image full screen is not part of the panel.
 
 The native folder picker comes from `tauri-plugin-dialog`; the only permission granted to the window for it is `dialog:allow-open` (see `src-tauri/capabilities/default.json`).
 

@@ -15,11 +15,13 @@ import {
   getDuplicateGroups,
   getImage,
   getLibraryStats,
+  getPreview,
   getScanStatus,
   listImages,
   onScanFailed,
   onScanFinished,
   onScanProgress,
+  previewUrl,
   startScan,
   thumbnailUrl,
   type ImageRecord,
@@ -58,6 +60,7 @@ const image: ImageRecord = {
   dhash: "00000000000000ab",
   error: null,
   scannedAt: "2024-07-15T10:00:00Z",
+  modifiedMs: 1_720_951_200_000,
 };
 
 beforeEach(() => {
@@ -181,6 +184,35 @@ describe("thumbnailUrl", () => {
 
   it("is null without a thumbnail", () => {
     expect(thumbnailUrl({ ...image, thumbnailPath: null })).toBeNull();
+  });
+});
+
+describe("previews", () => {
+  beforeEach(() => {
+    routeInvoke(invokeMock, {
+      library_preview: (args) => {
+        if (args?.id === 404) throw backendError("image_not_found");
+        return `C:\\session\\previews\\${String(args?.id)}.jpg`;
+      },
+    });
+  });
+
+  it("getPreview asks the backend for the preview of an image id", async () => {
+    expect(await getPreview(7)).toBe("C:\\session\\previews\\7.jpg");
+    expect(invokeMock).toHaveBeenCalledWith("library_preview", { id: 7 });
+  });
+
+  it("throws the backend error as AppFailure with its code", async () => {
+    const failure = await getPreview(404).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AppFailure);
+    expect((failure as AppFailure).code).toBe("image_not_found");
+  });
+
+  it("previewUrl goes through the asset protocol", () => {
+    const path = "C:\\session\\previews\\7.jpg";
+    expect(previewUrl(path)).toBe(
+      `http://asset.localhost/${encodeURIComponent(path)}`,
+    );
   });
 });
 
