@@ -29,6 +29,7 @@ function record(id: number): ImageRecord {
     dhash: null,
     error: null,
     scannedAt: "2024-07-15T10:00:00Z",
+    modifiedMs: 1_720_951_200_000,
   };
 }
 
@@ -239,5 +240,125 @@ describe("sort", () => {
     view.setSort("path");
     expect(view.generation).toBe(generation);
     view.destroy();
+  });
+});
+
+describe("selection", () => {
+  async function opened(count = 60) {
+    total = count;
+    const view = new LibraryView({
+      pages: { pageSize: 20 },
+      preview: { debounceMs: 0 },
+    });
+    await view.open();
+    view.pages.setWindow(0, 20);
+    await settle();
+    return view;
+  }
+
+  it("starts with nothing selected", async () => {
+    const view = await opened();
+    expect(view.selectedIndex).toBeNull();
+    expect(view.selectedRecord).toBeUndefined();
+    expect(view.previewTarget).toBeNull();
+    view.destroy();
+  });
+
+  it("selects an image and gives its record and preview target", async () => {
+    const view = await opened();
+    view.select(7);
+    expect(view.selectedIndex).toBe(7);
+    expect(view.selectedRecord?.id).toBe(7);
+    expect(view.previewTarget).toBe(7);
+    view.select(8);
+    expect(view.selectedRecord?.id).toBe(8);
+    view.clearSelection();
+    expect(view.selectedIndex).toBeNull();
+    expect(view.selectedRecord).toBeUndefined();
+    view.destroy();
+  });
+
+  it("ignores a position outside the library", async () => {
+    const view = await opened();
+    view.select(3);
+    view.select(60);
+    expect(view.selectedIndex).toBeNull();
+    view.select(-1);
+    expect(view.selectedIndex).toBeNull();
+    view.select(1.5);
+    expect(view.selectedIndex).toBeNull();
+    view.destroy();
+  });
+
+  it("has a selection without a record while its page is not loaded", async () => {
+    const view = await opened();
+    view.select(45);
+    expect(view.selectedIndex).toBe(45);
+    expect(view.selectedRecord).toBeUndefined();
+    expect(view.previewTarget).toBeNull();
+    view.pages.setWindow(40, 60);
+    await settle();
+    expect(view.selectedRecord?.id).toBe(45);
+    expect(view.previewTarget).toBe(45);
+    view.destroy();
+  });
+
+  it("asks for no preview of an image the scan could not read", async () => {
+    total = 10;
+    routeInvoke(invokeMock, {
+      scan_status: () => ({ state: "idle" }),
+      scan_start: () => undefined,
+      library_stats: () => ({ total, failed: 1, hashed: 9 }),
+      library_list: () =>
+        Array.from({ length: 10 }, (_, i) =>
+          i === 4
+            ? { ...record(i), error: "decode: broken", thumbnail: null }
+            : record(i),
+        ),
+    });
+    const view = new LibraryView({ preview: { debounceMs: 0 } });
+    await view.open();
+    view.pages.setWindow(0, 10);
+    await settle();
+    view.select(4);
+    expect(view.selectedRecord?.error).toBe("decode: broken");
+    expect(view.previewTarget).toBeNull();
+    view.destroy();
+  });
+
+  it("closes when the sort changes", async () => {
+    const view = await opened();
+    view.select(5);
+    view.setSort("dateTaken");
+    expect(view.selectedIndex).toBeNull();
+    view.destroy();
+  });
+
+  it("closes when the library shrinks under it, and stays closed when it grows back", async () => {
+    const view = await opened(60);
+    view.select(50);
+    total = 30;
+    await view.refreshStats(false);
+    expect(view.selectedIndex).toBeNull();
+    total = 60;
+    await view.refreshStats(false);
+    expect(view.selectedIndex).toBeNull();
+    view.destroy();
+  });
+
+  it("keeps the selection when the library grows", async () => {
+    const view = await opened(60);
+    view.select(50);
+    total = 80;
+    await view.refreshStats(false);
+    expect(view.selectedIndex).toBe(50);
+    view.destroy();
+  });
+
+  it("stops the preview when destroyed", async () => {
+    const view = await opened();
+    view.preview.follow(3);
+    view.destroy();
+    expect(view.preview.state).toEqual({ kind: "idle" });
   });
 });

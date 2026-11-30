@@ -6,6 +6,7 @@
   import type { ImageSort } from "#lib/library.ts";
   import type { Session } from "#lib/session.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
+  import PreviewPanel from "./PreviewPanel.svelte";
   import ScanHeader from "./ScanHeader.svelte";
   import SessionDetails from "./SessionDetails.svelte";
   import ThumbnailGrid from "./ThumbnailGrid.svelte";
@@ -15,6 +16,30 @@
   const view = new LibraryView();
   const scan = view.scan;
   const pages = view.pages;
+
+  let grid = $state<ThumbnailGrid>();
+
+  // The large preview follows the selected image (once its record is loaded).
+  $effect(() => view.preview.follow(view.previewTarget));
+
+  /** Closes the side panel and gives the keyboard back to the grid. */
+  function closePanel(): void {
+    grid?.focus();
+    view.clearSelection();
+  }
+
+  // Escape closes the panel; the focus only moves when it was inside it (a select or a button
+  // elsewhere keeps it).
+  function onwindowkeydown(event: KeyboardEvent): void {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (view.selectedIndex === null) return;
+    if (panelHasFocus()) closePanel();
+    else view.clearSelection();
+  }
+
+  function panelHasFocus(): boolean {
+    return document.activeElement?.closest("[data-side-panel]") != null;
+  }
 
   onMount(() => {
     void view.open();
@@ -34,6 +59,8 @@
       scan.kind === "failed",
   );
 </script>
+
+<svelte:window onkeydown={onwindowkeydown} />
 
 <div class="library">
   <header>
@@ -86,12 +113,25 @@
   </header>
 
   {#if total > 0}
-    <ThumbnailGrid
-      count={total}
-      getItem={(index) => pages.get(index)}
-      onRange={(start, end) => pages.setWindow(start, end)}
-      resetKey={view.generation}
-    />
+    <div class="main">
+      <ThumbnailGrid
+        bind:this={grid}
+        count={total}
+        getItem={(index) => pages.get(index)}
+        onRange={(start, end) => pages.setWindow(start, end)}
+        resetKey={view.generation}
+        selected={view.selectedIndex}
+        onSelect={(index) => view.select(index)}
+      />
+      {#if view.selectedIndex !== null}
+        <PreviewPanel
+          record={view.selectedRecord}
+          preview={view.preview.state}
+          onClose={closePanel}
+          onRetry={() => view.preview.retry()}
+        />
+      {/if}
+    </div>
   {:else if ended && scan.kind !== "failed"}
     <div class="empty" role="status">
       <h2>{t("library.empty.title")}</h2>
@@ -166,6 +206,12 @@
 
   .session :global(.details) {
     margin: 8px 0;
+  }
+
+  .main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
   }
 
   .empty {

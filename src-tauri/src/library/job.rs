@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::error::LibraryError;
+use super::memory::{self, MemoryLimiter};
 use super::pipeline::{self, Options, Summary};
 use super::{CancelToken, Phase, Progress};
 
@@ -205,11 +206,27 @@ struct Shared {
     changed: Condvar,
     /// Read side held by the queries while they have the index open, write side by a reset.
     gate: RwLock<()>,
+    /// The memory budget of the full-size decodes, shared by the scan and the previews.
+    limiter: Arc<MemoryLimiter>,
+    /// Cancelled by a reset (before it waits for the queries) so that a preview being generated
+    /// gives up at once instead of making the reset wait; replaced once the reset is over.
+    preview_cancel: Mutex<CancelToken>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn preview_token(&self) -> MutexGuard<'_, CancelToken> {
+        self.preview_cancel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives previews a live token again once a reset is over (or was given up).
+    fn renew_preview_token(&self) {
+        *self.preview_token() = CancelToken::new();
     }
 }
 
@@ -237,6 +254,8 @@ impl LibraryJob {
                 }),
                 changed: Condvar::new(),
                 gate: RwLock::new(()),
+                limiter: Arc::new(MemoryLimiter::new(memory::default_budget())),
+                preview_cancel: Mutex::new(CancelToken::new()),
             }),
         }
     }
@@ -253,7 +272,10 @@ impl LibraryJob {
 
     /// Starts a job on a new thread and returns at once. `sink` receives its events from that
     /// thread.
-    pub fn start(&self, request: ScanRequest, sink: EventSink) -> Result<(), JobError> {
+    pub fn start(&self, mut request: ScanRequest, sink: EventSink) -> Result<(), JobError> {
+        if request.options.limiter.is_none() && request.options.memory_budget_bytes.is_none() {
+            request.options.limiter = Some(self.shared.limiter.clone());
+        }
         let mut state = self.shared.lock();
         if state.blocked {
             return Err(JobError::Resetting);
@@ -311,6 +333,20 @@ impl LibraryJob {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The memory limiter of the full-size decodes: the scans started by [`start`](Self::start)
+    /// (unless their options bring their own limiter or budget) and the previews share it, so
+    /// that together they stay within one budget.
+    pub fn memory_limiter(&self) -> Arc<MemoryLimiter> {
+        self.shared.limiter.clone()
+    }
+
+    /// The token a preview must check while it works: a reset cancels it before waiting for the
+    /// queries. Take it after [`read_access`](Self::read_access), so that a token cancelled by a
+    /// reset in progress is never one from before it.
+    pub fn preview_cancel_token(&self) -> CancelToken {
+        self.shared.preview_token().clone()
+    }
+
     /// Prepares the deletion of the session directory: waits for the queries in flight, blocks
     /// new jobs and new queries, cancels the running job and waits (up to `timeout`) until it has
     /// ended and its thread is joined, so that no index connection is left open.
@@ -320,6 +356,8 @@ impl LibraryJob {
     /// `idle` and lets jobs and queries in again.
     pub fn begin_reset(&self, timeout: Duration) -> Result<ResetGuard<'_>, JobError> {
         let deadline = Instant::now() + timeout;
+        // The previews in flight hold the read side: tell them to stop before waiting for them.
+        self.shared.preview_token().cancel();
         let gate = self
             .shared
             .gate
@@ -333,6 +371,7 @@ impl LibraryJob {
         while matches!(state.status, ScanStatus::Running { .. }) {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 state.blocked = false;
+                self.shared.renew_preview_token();
                 return Err(JobError::CancelTimeout);
             };
             state = self
@@ -369,6 +408,7 @@ impl Drop for ResetGuard<'_> {
         state.blocked = false;
         state.cancel = None;
         state.status = ScanStatus::Idle;
+        self.shared.renew_preview_token();
         self.shared.changed.notify_all();
     }
 }

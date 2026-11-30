@@ -21,7 +21,10 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' asset: http://asset.localhost; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$APPLOCALDATA/session/thumbnails/*"]
+        "scope": [
+          "$APPLOCALDATA/session/thumbnails/*",
+          "$APPLOCALDATA/session/previews/*"
+        ]
       }
     }
   },

@@ -250,6 +250,23 @@ fn images_serialise_in_camel_case_with_the_thumbnail_path() {
         fixture.thumbnails.join(NAME_A).to_str().unwrap()
     );
     assert!(json.get("mtimeNs").is_none());
+    assert_eq!(json["modifiedMs"], 0);
+}
+
+#[test]
+fn the_modification_time_is_given_in_milliseconds() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let mut image = data(r"C:.jpg", None, None, None);
+    // 2024-07-14T10:00:00.123456789Z, which in nanoseconds is over 2^53.
+    image.mtime_ns = 1_720_951_200_123_456_789;
+    let id = store.upsert(&image).unwrap();
+    let view = get(&fixture.cache, &fixture.thumbnails, id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.modified_ms, 1_720_951_200_123);
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["modifiedMs"], 1_720_951_200_123_i64);
 }
 
 #[test]

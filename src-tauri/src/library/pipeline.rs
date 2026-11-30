@@ -24,6 +24,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,10 @@ pub struct Options {
     /// ([`memory::default_budget`]). An image whose estimated cost is over the budget is still
     /// processed, alone. Tests use a tiny value to decode one image at a time.
     pub memory_budget_bytes: Option<u64>,
+    /// A limiter owned by the caller, shared with the other full-size decodes of the application
+    /// (the previews of [`preview`](super::preview)): the run uses it as it is and ignores
+    /// `memory_budget_bytes`. `None`: the run makes its own.
+    pub limiter: Option<Arc<MemoryLimiter>>,
 }
 
 /// What the workers of a run share.
@@ -137,11 +142,13 @@ pub fn run(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Summary, LibraryError> {
-    let limiter = MemoryLimiter::new(
-        options
-            .memory_budget_bytes
-            .unwrap_or_else(memory::default_budget),
-    );
+    let limiter = options.limiter.clone().unwrap_or_else(|| {
+        Arc::new(MemoryLimiter::new(
+            options
+                .memory_budget_bytes
+                .unwrap_or_else(memory::default_budget),
+        ))
+    });
     run_with_limiter(
         inputs,
         thumbnails_dir,

@@ -68,6 +68,9 @@ pub struct ImageView {
     /// Absolute path of the thumbnail file (to give to `convertFileSrc`), `None` when the image
     /// has no thumbnail.
     pub thumbnail_path: Option<String>,
+    /// Modification time of the file as the index recorded it, in milliseconds since the Unix
+    /// epoch (the index keeps nanoseconds, which do not fit a JavaScript number).
+    pub modified_ms: i64,
 }
 
 /// The absolute path of a thumbnail, or `None` when `name` is absent or is not exactly the name
@@ -80,9 +83,11 @@ pub fn thumbnail_path(thumbnails_dir: &Path, name: Option<&str>) -> Option<Strin
 
 fn view(record: ImageRecord, thumbnails_dir: &Path) -> ImageView {
     let thumbnail_path = thumbnail_path(thumbnails_dir, record.thumbnail.as_deref());
+    let modified_ms = record.mtime_ns.div_euclid(1_000_000);
     ImageView {
         record,
         thumbnail_path,
+        modified_ms,
     }
 }
 

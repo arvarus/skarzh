@@ -21,6 +21,8 @@
     getItem,
     onRange,
     resetKey = 0,
+    selected = null,
+    onSelect,
     config = DEFAULT_GRID_CONFIG,
   }: {
     /** Number of images: the grid is exactly as tall as they need. */
@@ -31,6 +33,14 @@
     onRange: (start: number, end: number) => void;
     /** A new value sends the grid back to the first image (a change of sort order). */
     resetKey?: number;
+    /**
+     * The image the side panel shows (`null` without panel). While there is one, moving with the
+     * keyboard selects the image the move lands on, and it is kept in view when the grid is
+     * resized (the panel opening or closing changes the width).
+     */
+    selected?: number | null;
+    /** An image was chosen: clicked, or Enter or Space on the active cell, or a move while `selected`. */
+    onSelect?: (index: number) => void;
     config?: GridConfig;
   } = $props();
 
@@ -90,6 +100,20 @@
     });
   });
 
+  /** Gives the keyboard focus to the grid. */
+  export function focus(): void {
+    scroller?.focus();
+  }
+
+  // The panel opening or closing resizes the grid: keep the selected image on screen when the
+  // number of columns changes.
+  $effect(() => {
+    void layout.columns;
+    untrack(() => {
+      if (selected !== null && selected < count) reveal(selected);
+    });
+  });
+
   function indicesOf(items: { start: number; end: number }): number[] {
     return Array.from(
       { length: items.end - items.start },
@@ -112,6 +136,11 @@
 
   function onkeydown(event: KeyboardEvent): void {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if ((event.key === "Enter" || event.key === " ") && count > 0) {
+      event.preventDefault();
+      onSelect?.(active);
+      return;
+    }
     if (!isNavigationKey(event.key) || count === 0) return;
     event.preventDefault();
     const target = navigate(
@@ -122,6 +151,7 @@
     );
     activeRaw = target;
     reveal(target);
+    if (selected !== null) onSelect?.(target);
   }
 
   function onfocus(): void {
@@ -130,7 +160,9 @@
 
   function onclick(event: MouseEvent): void {
     const cell = (event.target as Element).closest<HTMLElement>("[data-index]");
-    if (cell) activeRaw = Number(cell.dataset.index);
+    if (!cell) return;
+    activeRaw = Number(cell.dataset.index);
+    onSelect?.(activeRaw);
   }
 </script>
 
@@ -167,6 +199,7 @@
             colIndex={(index % layout.columns) + 1}
             record={getItem(index)}
             active={index === active}
+            selected={index === selected}
           />
         {/each}
       </div>
@@ -178,6 +211,7 @@
   .grid {
     flex: 1;
     min-height: 0;
+    min-width: 0;
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;

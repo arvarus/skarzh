@@ -97,6 +97,8 @@ export interface ImageRecord {
   error: string | null;
   /** RFC 3339 UTC. */
   scannedAt: string;
+  /** Modification time of the file when it was indexed, in milliseconds since the Unix epoch. */
+  modifiedMs: number;
 }
 
 /** Order of {@link listImages}: by path, or by date taken (oldest first, undated last). */
@@ -161,6 +163,25 @@ export function getImage(id: number): Promise<ImageRecord | null> {
  */
 export function getDuplicateGroups(maxDistance?: number): Promise<number[][]> {
   return invokeCommand<number[][]>("duplicate_groups", { maxDistance });
+}
+
+/**
+ * The preview of an image (1600 px at most on the longest side, orientation applied), made by
+ * the backend on demand and kept until the session is reset: resolves with the absolute path of
+ * the JPEG, to give to {@link previewUrl}. Fails with `image_not_found`, one of the decoding
+ * errors of an image (`io`, `unsupported_format`, `too_large`, `decode`) or `preview_cancelled`
+ * (the session was reset meanwhile).
+ */
+export function getPreview(id: number): Promise<string> {
+  return invokeCommand<string>("library_preview", { id });
+}
+
+/**
+ * The URL to give to an `<img>` for a preview path from {@link getPreview} (served by the asset
+ * protocol, which only reaches the session thumbnails and previews folders).
+ */
+export function previewUrl(path: string): string {
+  return convertFileSrc(path);
 }
 
 /**
