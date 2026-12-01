@@ -757,3 +757,59 @@ fn statuses_and_events_serialise_for_the_front_end() {
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["error"]["code"], "io");
 }
+
+/// Observes what the platform lock under the gate does with a reader that arrives while a writer
+/// (a reset) waits for the readers in flight: it is queued behind the writer (writer preference)
+/// or let in. Only what must hold on every platform is asserted (nothing deadlocks, the order of
+/// the writer and the late reader is whatever the lock decides); the observation is printed, run
+/// with `cargo test --manifest-path src-tauri/Cargo.toml pending_writer -- --nocapture`.
+#[test]
+fn pending_writer_and_a_late_reader_both_get_through_once_the_reader_in_flight_leaves() {
+    let job = LibraryJob::new();
+    let (writer_done, writer_rx) = mpsc::channel();
+    let (reader_done, reader_rx) = mpsc::channel();
+
+    let in_flight = job.read_access();
+    let writer = {
+        let job = job.clone();
+        thread::spawn(move || {
+            drop(job.begin_reset(Duration::from_secs(5)).unwrap());
+            writer_done.send(()).unwrap();
+        })
+    };
+    // `begin_reset` cancels the preview token before it waits for the gate.
+    while !job.preview_cancel_token().is_cancelled() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the writer waits for the reader in flight"
+    );
+
+    let reader = {
+        let job = job.clone();
+        thread::spawn(move || {
+            drop(job.read_access());
+            reader_done.send(()).unwrap();
+        })
+    };
+    let let_in = reader_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+    eprintln!(
+        "pending writer on {}: a reader that arrives while a reset waits is {}",
+        std::env::consts::OS,
+        if let_in {
+            "let in at once (readers are not queued behind the writer)"
+        } else {
+            "queued behind the writer until the reader in flight leaves"
+        }
+    );
+
+    drop(in_flight);
+    writer_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    if !let_in {
+        reader_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    writer.join().unwrap();
+    reader.join().unwrap();
+}

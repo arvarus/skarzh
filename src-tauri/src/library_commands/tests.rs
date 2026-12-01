@@ -14,7 +14,7 @@ use crate::session::{SessionStatus, SessionStore};
 /// An application data folder, a tree of photos and the managed states built on them.
 struct Fixture {
     tmp: tempfile::TempDir,
-    session: SessionState,
+    session: Arc<SessionState>,
     job: LibraryJob,
 }
 
@@ -28,7 +28,9 @@ impl Fixture {
             );
         }
         fs::create_dir_all(tmp.path().join("photos")).unwrap();
-        let session = SessionState::new(SessionStore::new(tmp.path().join("appdata")));
+        let session = Arc::new(SessionState::new(SessionStore::new(
+            tmp.path().join("appdata"),
+        )));
         Self {
             tmp,
             session,
@@ -711,4 +713,134 @@ fn a_reset_does_not_wait_for_an_order_being_computed() {
     result.unwrap();
     assert!(!fixture.session_dir().exists());
     assert!(similar_names(&fixture, 0, 100, Some(3)).is_empty());
+}
+
+// --- Previews and the gate ------------------------------------------------------------------
+
+/// A preview stuck in the read of its original: `reached` says it is there, `release` lets it go.
+struct StuckPreview {
+    handle: thread::JoinHandle<Result<String, CommandError>>,
+    reached: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+fn stuck_preview(fixture: &Fixture, id: i64) -> StuckPreview {
+    let (reached_tx, reached) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let job = fixture.job.clone();
+    let dirs = fixture.dirs();
+    let handle = thread::spawn(move || {
+        preview_in_using(&job, &dirs, id, &|| {
+            let _ = reached_tx.send(());
+            let _ = release_rx.recv();
+        })
+    });
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    StuckPreview {
+        handle,
+        reached,
+        release,
+    }
+}
+
+/// Runs `work` on another thread and returns its result, or `None` when it did not complete in
+/// five seconds (the thread is then left behind).
+fn within_five_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+#[test]
+fn a_reset_does_not_wait_for_a_preview_stuck_in_a_slow_read() {
+    let (fixture, ids) = scanned(2);
+    let stuck = stuck_preview(&fixture, ids[0]);
+    let _ = &stuck.reached;
+
+    let reset = within_five_seconds({
+        let (session, job) = (fixture.session.clone(), fixture.job.clone());
+        move || reset_session(&session, &job, Duration::from_secs(10))
+    });
+    // Let the preview go in any case, so that a failure does not leave a thread stuck.
+    stuck.release.send(()).unwrap();
+
+    assert_eq!(reset.expect("the reset waited for the preview"), Ok(()));
+    assert!(!fixture.session_dir().exists());
+    // The preview that ends after the reset writes nothing and says it was cancelled.
+    assert_eq!(
+        error_code(stuck.handle.join().unwrap()),
+        "preview_cancelled"
+    );
+    assert!(!fixture.session_dir().exists(), "nothing was recreated");
+    assert!(!fixture.dirs().previews.exists());
+}
+
+#[test]
+fn a_preview_that_ends_after_a_reset_and_a_new_session_writes_nothing() {
+    let (fixture, ids) = scanned(1);
+    let stuck = stuck_preview(&fixture, ids[0]);
+
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(10)).unwrap();
+    // A new session already exists (and is scanned) when the old preview ends.
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    stuck.release.send(()).unwrap();
+
+    assert_eq!(
+        error_code(stuck.handle.join().unwrap()),
+        "preview_cancelled"
+    );
+    assert!(!fixture.dirs().previews.exists());
+}
+
+#[test]
+fn the_queries_do_not_wait_for_a_preview_stuck_in_a_slow_read() {
+    let (fixture, ids) = scanned(2);
+    let stuck = stuck_preview(&fixture, ids[0]);
+    let dirs = fixture.dirs();
+    let run_queries = |job: LibraryJob, dirs: Dirs| {
+        within_five_seconds(move || {
+            let stats = stats_in(&job, &dirs).map(|counts| counts.total);
+            let list = list_in(&job, &dirs, Sort::Path, 0, 10, None).map(|views| views.len());
+            let similar = list_in(&job, &dirs, Sort::Similarity, 0, 10, None).map(|v| v.len());
+            let one = get_in(&job, &dirs, 1).map(|view| view.is_some());
+            (stats, list, similar, one)
+        })
+    };
+
+    // While the read is stuck.
+    let before = run_queries(fixture.job.clone(), dirs.clone());
+    // While a reset runs and once it is done.
+    let reset = within_five_seconds({
+        let (session, job) = (fixture.session.clone(), fixture.job.clone());
+        move || reset_session(&session, &job, Duration::from_secs(10))
+    });
+    let after = run_queries(fixture.job.clone(), dirs);
+    stuck.release.send(()).unwrap();
+    let _ = stuck.handle.join().unwrap();
+
+    let before = before.expect("a query waited for the preview");
+    assert_eq!(before.0, Ok(2));
+    assert_eq!(before.1, Ok(2));
+    assert_eq!(before.3, Ok(true));
+    assert_eq!(reset.expect("the reset waited for the preview"), Ok(()));
+    let after = after.expect("a query waited after the reset");
+    assert_eq!(after.0, Ok(0));
+    assert_eq!(after.1, Ok(0));
+    assert_eq!(after.2, Ok(0));
+    assert_eq!(after.3, Ok(false));
+}
+
+#[test]
+fn a_preview_stuck_in_a_slow_read_still_ends_normally_without_a_reset() {
+    let (fixture, ids) = scanned(1);
+    let dirs = fixture.dirs();
+    let stuck = stuck_preview(&fixture, ids[0]);
+    stuck.release.send(()).unwrap();
+    let path = stuck.handle.join().unwrap().unwrap();
+    assert!(Path::new(&path).starts_with(&dirs.previews));
+    assert!(Path::new(&path).is_file());
 }

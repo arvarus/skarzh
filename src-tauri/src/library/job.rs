@@ -356,6 +356,11 @@ impl LibraryJob {
 
     /// Takes the read side of the gate: held by a query while it has the index open, so that a
     /// reset never deletes the directory under it. Cheap, and shared between queries.
+    ///
+    /// Never hold it across something that can hang (the read of an original file, a network
+    /// share): [`begin_reset`](Self::begin_reset) waits for it without a timeout, and a reader
+    /// that arrives while it waits is queued behind it on Windows (see the test
+    /// `pending_writer_and_a_late_reader...`), so every query would wait too.
     pub fn read_access(&self) -> RwLockReadGuard<'_, ()> {
         self.shared
             .gate
@@ -379,7 +384,9 @@ impl LibraryJob {
 
     /// The token a preview must check while it works: a reset cancels it before waiting for the
     /// queries. Take it after [`read_access`](Self::read_access), so that a token cancelled by a
-    /// reset in progress is never one from before it.
+    /// reset in progress is never one from before it, and check it again under the read side
+    /// before writing anything (a reset that began meanwhile has cancelled it, and a token of
+    /// before a reset stays cancelled for good): see [`preview`](super::preview).
     pub fn preview_cancel_token(&self) -> CancelToken {
         self.shared.preview_token().clone()
     }
@@ -393,7 +400,8 @@ impl LibraryJob {
     /// `idle` and lets jobs and queries in again.
     pub fn begin_reset(&self, timeout: Duration) -> Result<ResetGuard<'_>, JobError> {
         let deadline = Instant::now() + timeout;
-        // The previews in flight hold the read side: tell them to stop before waiting for them.
+        // Cancelled before the wait for the gate, and while holding it: a preview checks it under
+        // the read side before it writes (see `preview`), so it never writes into a deleted session.
         self.shared.preview_token().cancel();
         let gate = self
             .shared

@@ -14,6 +14,7 @@ struct Fixture {
     tmp: tempfile::TempDir,
     limiter: MemoryLimiter,
     cancel: CancelToken,
+    job: LibraryJob,
 }
 
 impl Fixture {
@@ -26,6 +27,7 @@ impl Fixture {
             tmp: tempfile::tempdir().unwrap(),
             limiter: MemoryLimiter::new(budget),
             cancel: CancelToken::new(),
+            job: LibraryJob::new(),
         }
     }
 
@@ -314,14 +316,7 @@ fn an_indexed_image_gets_an_absolute_preview_path() {
     let path = fixture.source("a.jpg", 2000, 1000, None);
     let id = index_image(&fixture, &path);
 
-    let preview = for_image(
-        &fixture.cache(),
-        &fixture.previews(),
-        id,
-        &fixture.limiter,
-        &fixture.cancel,
-    )
-    .unwrap();
+    let preview = for_image(&fixture.job, &fixture.cache(), &fixture.previews(), id).unwrap();
 
     let preview = PathBuf::from(preview);
     assert!(preview.is_absolute());
@@ -336,15 +331,7 @@ fn an_indexed_image_gets_an_absolute_preview_path() {
 #[test]
 fn an_unknown_id_or_a_missing_index_is_not_found() {
     let fixture = Fixture::new();
-    let call = |id| {
-        for_image(
-            &fixture.cache(),
-            &fixture.previews(),
-            id,
-            &fixture.limiter,
-            &fixture.cancel,
-        )
-    };
+    let call = |id| for_image(&fixture.job, &fixture.cache(), &fixture.previews(), id);
     // No index at all: nothing is created either.
     assert_eq!(call(1), Err(PreviewError::NotFound));
     assert!(!fixture.cache().exists());
@@ -380,14 +367,7 @@ fn an_image_the_scan_recorded_as_failed_gets_no_preview() {
                 ..ImageData::default()
             })
             .unwrap();
-        let error = for_image(
-            &fixture.cache(),
-            &fixture.previews(),
-            id,
-            &fixture.limiter,
-            &fixture.cancel,
-        )
-        .unwrap_err();
+        let error = for_image(&fixture.job, &fixture.cache(), &fixture.previews(), id).unwrap_err();
         assert!(matches!(error, PreviewError::Unprocessed(_)), "{error:?}");
         assert_eq!(error.code(), code, "{record}");
     }
@@ -414,4 +394,107 @@ fn a_directory_or_a_link_is_not_a_source() {
         assert!(error.to_string().contains("not a regular file"), "{error}");
     }
     assert!(!fixture.previews().exists());
+}
+
+// --- Gate and reset ---------------------------------------------------------------------------
+
+#[test]
+fn a_preview_is_not_stored_once_a_reset_began() {
+    let fixture = Fixture::new();
+    let cache = fixture.cache();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join(INDEX_FILE_NAME), b"x").unwrap();
+    let name = file_name(&key("x", 1, 2));
+    let token = CancelToken::new();
+
+    // The reset cancelled the token this preview was taken with.
+    token.cancel();
+    let error = finish(
+        &fixture.job,
+        &token,
+        &cache,
+        &fixture.previews(),
+        &name,
+        b"jpeg",
+    )
+    .unwrap_err();
+    assert_eq!(error, PreviewError::Cancelled);
+    assert_eq!(error.code(), "preview_cancelled");
+    assert!(!fixture.previews().exists(), "not even the folder");
+
+    // No reset: the bytes are stored.
+    finish(
+        &fixture.job,
+        &CancelToken::new(),
+        &cache,
+        &fixture.previews(),
+        &name,
+        b"jpeg",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(fixture.previews().join(&name)).unwrap(),
+        b"jpeg"
+    );
+}
+
+#[test]
+fn a_preview_is_not_stored_when_the_index_is_gone() {
+    let fixture = Fixture::new();
+    let name = file_name(&key("x", 1, 2));
+    let error = finish(
+        &fixture.job,
+        &CancelToken::new(),
+        &fixture.cache(),
+        &fixture.previews(),
+        &name,
+        b"jpeg",
+    )
+    .unwrap_err();
+    assert_eq!(error, PreviewError::Cancelled);
+    assert!(!fixture.tmp.path().join("session").exists());
+}
+
+#[test]
+fn the_original_is_read_without_the_gate_and_a_reset_inside_the_read_stores_nothing() {
+    let fixture = Fixture::new();
+    let path = fixture.source("a.jpg", 2000, 1000, None);
+    let id = index_image(&fixture, &path);
+
+    // The hook runs where the original is read: a reset (write side of the gate) completing
+    // there, on this very thread, proves that the preview holds no read side meanwhile (it would
+    // deadlock otherwise).
+    let result = for_image_using(
+        &fixture.job,
+        &fixture.cache(),
+        &fixture.previews(),
+        id,
+        &|| drop(fixture.job.begin_reset(Duration::from_secs(5)).unwrap()),
+    );
+
+    assert_eq!(result, Err(PreviewError::Cancelled));
+    assert!(!fixture.previews().exists());
+    assert_eq!(fixture.limiter.in_use(), 0);
+    // The cancellation was for that reset only.
+    assert!(!fixture.job.preview_cancel_token().is_cancelled());
+    assert!(for_image(&fixture.job, &fixture.cache(), &fixture.previews(), id).is_ok());
+}
+
+#[test]
+fn a_session_deleted_during_the_read_is_not_recreated() {
+    let fixture = Fixture::new();
+    let path = fixture.source("a.jpg", 2000, 1000, None);
+    let id = index_image(&fixture, &path);
+
+    // Deleted from outside any reset (nothing cancels the token): the index check catches it.
+    let result = for_image_using(
+        &fixture.job,
+        &fixture.cache(),
+        &fixture.previews(),
+        id,
+        &|| std::fs::remove_dir_all(fixture.tmp.path().join("session")).unwrap(),
+    );
+
+    assert_eq!(result, Err(PreviewError::Cancelled));
+    assert!(!fixture.tmp.path().join("session").exists());
 }

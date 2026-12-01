@@ -17,6 +17,29 @@
 //! - the file is written under a unique temporary name and renamed, so two calls for the same
 //!   image at the same time cannot corrupt each other and a crash never leaves a partial preview.
 //!
+//! # The gate
+//!
+//! [`for_image`] takes [`LibraryJob::read_access`](super::job::LibraryJob::read_access) twice and
+//! **never while it reads or decodes the original**, which can hang for as long as the disk or the
+//! network share wants and cannot be interrupted: a reset (which waits for the write side of the
+//! gate, without a timeout) would wait for it, and so would the queries queued behind that reset.
+//!
+//! 1. under the gate: the index lookup (path, size and modification time of the image), the cache
+//!    check, and the preview cancel token is taken (after the gate, see
+//!    [`LibraryJob::preview_cancel_token`](super::job::LibraryJob::preview_cancel_token));
+//! 2. no gate: open, decode (permit wait included), scale and encode the JPEG in memory;
+//! 3. under the gate again: `finish` checks that no reset began since step 1 and that the index
+//!    is still there, then writes the file. A reset cancels the token **before** it waits for the
+//!    write side and holds that side while it deletes, so the check cannot miss it: either the
+//!    token is cancelled (the result is [`PreviewError::Cancelled`] and nothing is written, not
+//!    even the `previews/` folder) or the reset has not begun and waits for the short local write.
+//!
+//! The token (and not the epoch of the similarity cache) is what step 3 looks at: it moves only
+//! for a reset, whereas the epoch also moves when a scan ends, which deletes nothing and must not
+//! fail a preview. The token of a reset that gave up (`scan_cancel_timeout`) is replaced, but the
+//! previews that were in flight keep the cancelled one and end as cancelled: the front end asks
+//! again.
+//!
 //! # Cache policy
 //!
 //! A preview stays on disk until the session is reset (the folder is below the session
@@ -25,7 +48,7 @@
 //! hundred kilobytes each).
 
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,7 +57,8 @@ use image::{ExtendedColorType, ImageEncoder, RgbImage};
 
 use super::decode;
 use super::error::{ImageError, LibraryError};
-use super::index::IndexStore;
+use super::index::{INDEX_FILE_NAME, IndexStore};
+use super::job::LibraryJob;
 use super::memory::MemoryLimiter;
 use super::{CancelToken, thumbnail};
 
@@ -135,41 +159,92 @@ pub struct Source<'a> {
 }
 
 /// The preview of the image `id` of the index in `cache_dir`: looks the image up (the index is
-/// opened read only and closed before the decode), then [`generate`]s. Returns the absolute path
-/// of the preview file.
+/// opened read only and closed before the decode), then makes the preview unless it exists.
+/// Returns the absolute path of the preview file.
 ///
-/// The caller holds [`LibraryJob::read_access`](super::job::LibraryJob::read_access) for the whole
-/// call, so that a reset never deletes the folders under it.
+/// The caller must **not** hold [`LibraryJob::read_access`]: the function takes it itself, around
+/// the lookup and around the write only (see the module doc), never while the original is read.
 pub fn for_image(
+    job: &LibraryJob,
     cache_dir: &Path,
     previews_dir: &Path,
     id: i64,
-    limiter: &MemoryLimiter,
-    cancel: &CancelToken,
 ) -> Result<String, PreviewError> {
-    let record = {
-        let index = IndexStore::open_read_only(cache_dir)?.ok_or(PreviewError::NotFound)?;
-        index.get(id)?.ok_or(PreviewError::NotFound)?
+    for_image_using(job, cache_dir, previews_dir, id, &|| {})
+}
+
+/// [`for_image`] with a hook called right before the original is opened (tests block there to
+/// simulate a slow read).
+pub fn for_image_using(
+    job: &LibraryJob,
+    cache_dir: &Path,
+    previews_dir: &Path,
+    id: i64,
+    before_read: &dyn Fn(),
+) -> Result<String, PreviewError> {
+    let (record, name, cancel) = {
+        let _access = job.read_access();
+        // After the gate: a token cancelled by a reset in progress is never one from before it.
+        let cancel = job.preview_cancel_token();
+        let record = {
+            let index = IndexStore::open_read_only(cache_dir)?.ok_or(PreviewError::NotFound)?;
+            index.get(id)?.ok_or(PreviewError::NotFound)?
+        };
+        if let Some(error) = &record.error {
+            return Err(PreviewError::Unprocessed(error.clone()));
+        }
+        let name = file_name(&key(&record.path, record.mtime_ns, record.size));
+        if previews_dir.join(&name).is_file() {
+            return path_of(previews_dir, &name);
+        }
+        (record, name, cancel)
     };
-    if let Some(error) = &record.error {
-        return Err(PreviewError::Unprocessed(error.clone()));
-    }
-    let name = generate(
-        previews_dir,
+
+    // No gate from here to `finish`: the read of the original may take any time.
+    let jpeg = render(
         &Source {
             path: &record.path,
             size: record.size,
             mtime_ns: record.mtime_ns,
         },
-        limiter,
-        cancel,
+        decode::MAX_PIXELS,
+        &job.memory_limiter(),
+        &cancel,
+        before_read,
     )?;
-    preview_path(previews_dir, &name)
-        .ok_or_else(|| PreviewError::Write(format!("{} is not a valid preview name", name)))
+    finish(job, &cancel, cache_dir, previews_dir, &name, &jpeg)?;
+    path_of(previews_dir, &name)
+}
+
+fn path_of(previews_dir: &Path, name: &str) -> Result<String, PreviewError> {
+    preview_path(previews_dir, name)
+        .ok_or_else(|| PreviewError::Write(format!("{name} is not a valid preview name")))
+}
+
+/// Stores the encoded preview `jpeg` as `name` in `previews_dir`, unless a reset began since the
+/// preview was asked for (`cancel` was taken from the job, see the module doc) or the index is
+/// gone: then it writes nothing, creates nothing and returns [`PreviewError::Cancelled`].
+///
+/// Takes the read side of the gate for the check and the write, so that a reset either has
+/// cancelled `cancel` already or waits for the write.
+fn finish(
+    job: &LibraryJob,
+    cancel: &CancelToken,
+    cache_dir: &Path,
+    previews_dir: &Path,
+    name: &str,
+    jpeg: &[u8],
+) -> Result<(), PreviewError> {
+    let _access = job.read_access();
+    if cancel.is_cancelled() || !cache_dir.join(INDEX_FILE_NAME).is_file() {
+        return Err(PreviewError::Cancelled);
+    }
+    store(previews_dir, name, jpeg)
 }
 
 /// Makes the preview of `source` in `previews_dir` unless it exists (it is then reused without
-/// reading the original) and returns its file name.
+/// reading the original) and returns its file name. Takes no gate: see [`for_image`] for the
+/// version that does.
 pub fn generate(
     previews_dir: &Path,
     source: &Source<'_>,
@@ -188,15 +263,29 @@ fn generate_limited(
     cancel: &CancelToken,
 ) -> Result<String, PreviewError> {
     let name = file_name(&key(source.path, source.mtime_ns, source.size));
-    let target = previews_dir.join(&name);
-    if target.is_file() {
+    if previews_dir.join(&name).is_file() {
         return Ok(name);
     }
+    let jpeg = render(source, max_pixels, limiter, cancel, &|| {})?;
+    store(previews_dir, &name, &jpeg)?;
+    Ok(name)
+}
+
+/// Reads and decodes the original (pixel limit, memory permit), scales it and encodes the JPEG in
+/// memory. Touches no folder of the session.
+fn render(
+    source: &Source<'_>,
+    max_pixels: u64,
+    limiter: &MemoryLimiter,
+    cancel: &CancelToken,
+    before_read: &dyn Fn(),
+) -> Result<Vec<u8>, PreviewError> {
     let stop = || cancel.is_cancelled();
     if stop() {
         return Err(PreviewError::Cancelled);
     }
 
+    before_read();
     // Only a regular file: a link could lead anywhere (the scan skips links as well).
     let metadata =
         fs::symlink_metadata(source.path).map_err(|error| ImageError::Io(error.to_string()))?;
@@ -217,18 +306,35 @@ fn generate_limited(
     if stop() {
         return Err(PreviewError::Cancelled);
     }
+    encode_jpeg(&preview).map_err(PreviewError::Write)
+}
 
+/// The JPEG bytes of `preview`.
+fn encode_jpeg(preview: &RgbImage) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+        .write_image(
+            preview.as_raw(),
+            preview.width(),
+            preview.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(|error| format!("cannot encode the preview: {error}"))?;
+    Ok(bytes)
+}
+
+/// Creates the previews folder and stores `jpeg` as `name` in it.
+fn store(previews_dir: &Path, name: &str, jpeg: &[u8]) -> Result<(), PreviewError> {
     fs::create_dir_all(previews_dir).map_err(|error| {
         PreviewError::Write(format!("cannot create {}: {error}", previews_dir.display()))
     })?;
-    write_jpeg(&preview, &target).map_err(PreviewError::Write)?;
-    Ok(name)
+    write_file(jpeg, &previews_dir.join(name)).map_err(PreviewError::Write)
 }
 
-/// Encodes `preview` at `path` through a uniquely named temporary file that is renamed at the
-/// end. When another call already stored the same preview (the rename can fail while the window
+/// Writes `bytes` at `path` through a uniquely named temporary file that is renamed at the end.
+/// When another call already stored the same preview (the rename can fail while the window
 /// reads the existing file), the existing one is kept.
-fn write_jpeg(preview: &RgbImage, path: &Path) -> Result<(), String> {
+fn write_file(bytes: &[u8], path: &Path) -> Result<(), String> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
     temp_name.push(format!(
@@ -239,17 +345,8 @@ fn write_jpeg(preview: &RgbImage, path: &Path) -> Result<(), String> {
     let temp = path.with_file_name(temp_name);
 
     let written = (|| -> Result<(), String> {
-        let file = fs::File::create(&temp).map_err(|error| error.to_string())?;
-        let mut writer = std::io::BufWriter::new(file);
-        JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY)
-            .write_image(
-                preview.as_raw(),
-                preview.width(),
-                preview.height(),
-                ExtendedColorType::Rgb8,
-            )
-            .map_err(|error| error.to_string())?;
-        let file = writer.into_inner().map_err(|error| error.to_string())?;
+        let mut file = fs::File::create(&temp).map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())
     })();
     let result = written.and_then(|()| match fs::rename(&temp, path) {
