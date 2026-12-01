@@ -147,6 +147,84 @@ describe("loading on demand", () => {
   });
 });
 
+describe("locating an image", () => {
+  it("finds a loaded image by id, with its record, and nothing for the others", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(250, 290);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.locate(250)).toEqual({
+      index: 250,
+      record: record(250),
+      fresh: true,
+    });
+    expect(pages.locate(310)?.index).toBe(310);
+    expect(pages.locate(500)).toBeUndefined(); // not loaded
+    expect(pages.locate(-1)).toBeUndefined();
+  });
+
+  it("prefers the fresher page when an image is in an outdated one and in a fresh one", async () => {
+    const { pages, requests } = setup(300);
+    pages.setWindow(0, 150);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.locate(150)?.index).toBe(150);
+
+    // Image 150 moved to the page before, which is refreshed first.
+    pages.invalidate();
+    const fresh = requests.find((r) => r.request.offset === 100);
+    fresh?.resolve(Array.from({ length: 100 }, (_, i) => record(51 + i)));
+    await flush();
+    expect(pages.locate(150)?.index).toBe(199);
+  });
+
+  it("says whether the page that holds the image is up to date", async () => {
+    const { pages, requests } = setup(300);
+    pages.setWindow(0, 250);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.locate(150)?.fresh).toBe(true);
+    expect(pages.getFresh(150)?.id).toBe(150);
+
+    // Every page is outdated once the library changed; only a page fetched again is fresh.
+    pages.invalidate();
+    expect(pages.locate(150)?.fresh).toBe(false);
+    expect(pages.get(150)?.id).toBe(150);
+    expect(pages.getFresh(150)).toBeUndefined();
+    requests.find((r) => r.request.offset === 100)?.resolve();
+    await flush();
+    expect(pages.locate(150)?.fresh).toBe(true);
+    expect(pages.getFresh(150)?.id).toBe(150);
+    expect(pages.getFresh(5)).toBeUndefined();
+    expect(pages.locate(5)?.fresh).toBe(false);
+  });
+
+  it("tells when the requests are over", async () => {
+    const { pages, requests } = setup(300);
+    await pages.whenIdle(); // nothing asked yet
+    pages.setWindow(0, 150);
+    let idle = false;
+    void pages.whenIdle().then(() => (idle = true));
+    await flush();
+    expect(idle).toBe(false);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(idle).toBe(true);
+  });
+
+  it("is reactive: it reads the version like get", async () => {
+    const { pages, requests } = setup(100);
+    const before = pages.version;
+    pages.setWindow(0, 10);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.version).toBeGreaterThan(before);
+    expect(pages.locate(3)?.index).toBe(3);
+    pages.reset();
+    expect(pages.locate(3)).toBeUndefined();
+  });
+});
+
 describe("de-duplication and stale requests", () => {
   it("does not request a page that is already in flight", () => {
     const { pages, fetchPage } = setup(1000);

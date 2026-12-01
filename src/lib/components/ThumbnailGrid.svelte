@@ -22,6 +22,7 @@
     onRange,
     resetKey = 0,
     selected = null,
+    revealKey = 0,
     onSelect,
     onOpen,
     config = DEFAULT_GRID_CONFIG,
@@ -36,11 +37,18 @@
     resetKey?: number;
     /**
      * The image the side panel shows (`null` without panel). While there is one, moving with the
-     * keyboard selects the image the move lands on, and it is kept in view when it changes (the
-     * full screen view moving on) and when the grid is resized (the panel opening or closing
-     * changes the width). The keyboard cursor follows it.
+     * keyboard selects the image the move lands on, starting from it, and it is kept in view when
+     * the grid is resized (the panel opening or closing changes the width). The keyboard cursor
+     * follows it, silently: when the image moves (images inserted before it, a new order) the
+     * grid neither scrolls nor loses its cursor.
      */
     selected?: number | null;
+    /**
+     * A new value says the selection was made by an action (the full screen view moving on, a
+     * click...): the grid brings the selected image on screen. A change of `selected` alone, the
+     * image moving in a refreshed list, does not scroll.
+     */
+    revealKey?: number;
     /** An image was chosen: clicked, or Space on the active cell, or a move while `selected`. */
     onSelect?: (index: number) => void;
     /** An image was asked to be opened full screen: double-clicked, or Enter on the active cell. */
@@ -64,6 +72,7 @@
   // Primitives: they only change when the rendered rows do, not at every scroll event.
   const firstRow = $derived(range.firstRow);
   const endRow = $derived(range.endRow);
+  const columns = $derived(layout.columns);
   const start = $derived(range.start);
   const end = $derived(range.end);
   const rows = $derived(
@@ -94,10 +103,14 @@
     untrack(() => onRange(from, to));
   });
 
-  // A new order starts again from the top.
+  // A new order starts again from the top (only a different key does: an update that carries the
+  // same one does nothing).
+  let seenResetKey: number | undefined;
   $effect(() => {
-    void resetKey;
+    const key = resetKey;
     untrack(() => {
+      if (key === seenResetKey) return;
+      seenResetKey = key;
       activeRaw = 0;
       scrollTop = 0;
       if (scroller) scroller.scrollTop = 0;
@@ -109,21 +122,32 @@
     scroller?.focus();
   }
 
-  // A selection made elsewhere (the full screen view going to the next image) moves the keyboard
-  // cursor to it and brings it on screen.
+  // A selection made elsewhere (the full screen view going to the next image) brings the image
+  // on screen.
+  let seenRevealKey: number | undefined;
+  $effect(() => {
+    const key = revealKey;
+    untrack(() => {
+      if (key === seenRevealKey) return;
+      seenRevealKey = key;
+      if (selected === null || selected >= count) return;
+      activeRaw = selected;
+      reveal(selected);
+    });
+  });
+
+  // The keyboard cursor stays on the selected image wherever it moves to, without scrolling.
   $effect(() => {
     const index = selected;
     untrack(() => {
-      if (index === null || index >= count) return;
-      activeRaw = index;
-      reveal(index);
+      if (index !== null && index < count) activeRaw = index;
     });
   });
 
   // The panel opening or closing resizes the grid: keep the selected image on screen when the
   // number of columns changes.
   $effect(() => {
-    void layout.columns;
+    void columns;
     untrack(() => {
       if (selected !== null && selected < count) reveal(selected);
     });
@@ -161,12 +185,9 @@
     }
     if (!isNavigationKey(event.key) || count === 0) return;
     event.preventDefault();
-    const target = navigate(
-      layout,
-      active,
-      event.key,
-      pageRows(layout, height),
-    );
+    // With a selection the move starts from the selected image, wherever it is now.
+    const from = selected !== null && selected < count ? selected : active;
+    const target = navigate(layout, from, event.key, pageRows(layout, height));
     activeRaw = target;
     reveal(target);
     if (selected !== null) onSelect?.(target);

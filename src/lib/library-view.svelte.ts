@@ -3,6 +3,8 @@ import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
 import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
 import {
   DEFAULT_SIMILARITY_LEVEL,
+  getImage,
+  getImagePosition,
   getLibraryStats,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
@@ -33,13 +35,28 @@ export interface LibraryViewOptions {
  * the end of the scan, make the loaded pages refresh, so the grid grows with the index without
  * flashing the cells it already shows.
  *
- * It also holds the selection: the position of the image the side panel shows (`select`,
- * `clearSelection`), the record at that position, and the large preview of that image
- * (`preview`, which the screen keeps pointed at `previewTarget`). The selection is a position
- * of the grid, so it is dropped when the order changes and when the library shrinks under it.
+ * It also holds the selection: the **image** the side panel shows (`select`, `clearSelection`),
+ * its record, its position in the sorted list, and the large preview of that image (`preview`,
+ * which the screen keeps pointed at `previewTarget`). The selection is the image, not a place of
+ * the grid: `select(index)` takes the image that is there, and from then on the selection is
+ * that image's id plus its last known record and position. While a scan inserts or reorders
+ * images (every refresh of the pages), the panel and the viewer keep showing the same image, and
+ * its position (`selectedIndex`) is found again: in a loaded page that is up to date
+ * (`ImagePages.locate`; an outdated page only says where the image was), otherwise with
+ * `library_position`, asked (one request at a time, once the pages caught up) after a refresh
+ * that invalidated the pages. An image the library no longer has (`library_position` finds nothing and
+ * `library_get` confirms it) drops the selection. Otherwise only the sort, the similarity level
+ * (under the `similarity` sort) and a library that shrinks under a selection not yet tied to an
+ * image drop it. An image selected before its page was loaded stays a position until the page
+ * is there; it is tied to its image at the next refresh at the latest.
+ *
+ * `revealKey` changes whenever the selection is made by an action (a click, a key, the viewer
+ * moving on), never by a refresh that only moves the selected image: the grid scrolls to the
+ * selection on the former only.
+ *
  * The full screen view (`viewer`) shows the selected image: opening it selects the image, moving
- * in it moves the selection, closing it keeps the selection (the panel stays); dropping the
- * selection closes it.
+ * in it moves the selection (to the previous or next image of the current order), closing it
+ * keeps the selection (the panel stays); dropping the selection closes it.
  *
  * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
  * level is kept for the life of the screen. Changing the sort, or the level while the sort is
@@ -60,8 +77,22 @@ export class LibraryView {
   /** Level of the `similarity` sort; only used while that sort is active. */
   similarityLevel = $state<SimilarityLevel>(DEFAULT_SIMILARITY_LEVEL);
 
-  /** Position (in the sorted list) of the image the side panel shows, `null` without panel. */
-  #selected = $state<number | null>(null);
+  /** Changes at every selection made by an action: the grid scrolls to the selection then. */
+  revealKey = $state(0);
+
+  /** Whether an image is selected (the side panel is open). */
+  #hasSelection = $state(false);
+  /** Id of the selected image; `null` while the selection is only a position (page not loaded). */
+  #selectedId = $state<number | null>(null);
+  /** The last record seen of the selected image, shown while its page is not loaded. */
+  #knownRecord = $state.raw<ImageRecord | undefined>(undefined);
+  /** The last position seen of the selected image (the wanted one while it has no id yet). */
+  #knownPosition = $state(0);
+  /** Numbers the lookups of the position: a late answer of an older one is ignored. */
+  #lookup = 0;
+  /** A lookup of the position is running / another one is wanted once it ends. */
+  #lookupRunning = false;
+  #lookupWanted = false;
 
   readonly #refreshStatsThrottled: ReturnType<typeof throttle>;
   #destroyed = false;
@@ -76,7 +107,7 @@ export class LibraryView {
         total: () => this.total,
         selectedIndex: () => this.selectedIndex,
         select: (index) => this.select(index),
-        record: (index) => this.pages.get(index),
+        record: (index) => this.pages.getFresh(index),
         previewState: () => this.preview.state,
       },
       options.viewer,
@@ -102,16 +133,33 @@ export class LibraryView {
     return this.pages.sort;
   }
 
-  /** Position of the selected image, `null` when none (the side panel is closed). */
-  get selectedIndex(): number | null {
-    const index = this.#selected;
-    return index !== null && index < this.total ? index : null;
+  /** Whether an image is selected (the side panel is open). */
+  get hasSelection(): boolean {
+    return this.#hasSelection;
   }
 
-  /** The selected image; `undefined` when none, or while its page is not loaded yet. */
+  /**
+   * Position of the selected image in the sorted list, `null` when none (the side panel is
+   * closed). It follows the image when the order changes; it is the last known one while the
+   * image is in no loaded page.
+   */
+  get selectedIndex(): number | null {
+    if (!this.#hasSelection || this.total === 0) return null;
+    // Only a page that is up to date tells where the image is: an outdated one (kept in memory
+    // after the window left it) tells where it was.
+    const located = this.#locate();
+    const position = located?.fresh ? located.index : this.#knownPosition;
+    return Math.min(position, this.total - 1);
+  }
+
+  /**
+   * The selected image, with its last known record while its page is not loaded; `undefined`
+   * when none (or when the selection is a position whose page is not loaded yet).
+   */
   get selectedRecord(): ImageRecord | undefined {
-    const index = this.selectedIndex;
-    return index === null ? undefined : this.pages.get(index);
+    if (!this.#hasSelection) return undefined;
+    if (this.#selectedId === null) return this.pages.get(this.#knownPosition);
+    return this.#locate()?.record ?? this.#knownRecord;
   }
 
   /**
@@ -123,18 +171,31 @@ export class LibraryView {
     return record && !record.error ? record.id : null;
   }
 
-  /** Selects the image at `index` (out of range: nothing is selected). */
+  /**
+   * Selects the image at `index` (out of range: nothing is selected). The image is the one in
+   * the loaded record at that position; when its page is not loaded the selection waits for it.
+   */
   select(index: number): void {
-    if (Number.isInteger(index) && index >= 0 && index < this.total) {
-      this.#selected = index;
-    } else {
+    if (!Number.isInteger(index) || index < 0 || index >= this.total) {
       this.clearSelection();
+      return;
     }
+    this.#lookup++;
+    const record = this.pages.getFresh(index);
+    this.#hasSelection = true;
+    this.#selectedId = record?.id ?? null;
+    this.#knownRecord = record;
+    this.#knownPosition = index;
+    this.revealKey++;
   }
 
   /** Closes the side panel (and the full screen view, which needs a selection). */
   clearSelection(): void {
-    this.#selected = null;
+    this.#lookup++;
+    this.#hasSelection = false;
+    this.#selectedId = null;
+    this.#knownRecord = undefined;
+    this.#knownPosition = 0;
     this.viewer.close();
   }
 
@@ -168,10 +229,18 @@ export class LibraryView {
       this.stats = stats;
       this.statsError = null;
       this.pages.setTotal(stats.total);
-      if (this.#selected !== null && this.#selected >= stats.total) {
+      this.#settle();
+      if (
+        this.#hasSelection &&
+        (stats.total === 0 ||
+          (this.#selectedId === null && this.#knownPosition >= stats.total))
+      ) {
         this.clearSelection();
       }
-      if (changed || force) this.pages.invalidate();
+      if (changed || force) {
+        this.pages.invalidate();
+        this.#wantLookup();
+      }
     } catch (error) {
       if (this.#destroyed || request !== this.#statsRequest) return;
       this.statsError = toAppError(error);
@@ -200,6 +269,97 @@ export class LibraryView {
     if (active) {
       this.clearSelection();
       this.generation++;
+    }
+  }
+
+  /** Where the loaded pages hold the selected image, `undefined` when they do not (or none). */
+  #locate():
+    { index: number; record: ImageRecord; fresh: boolean } | undefined {
+    const id = this.#selectedId;
+    return id === null ? undefined : this.pages.locate(id);
+  }
+
+  /**
+   * Takes what the loaded pages know before they are refreshed: a selection that is only a
+   * position gets its image when that record is loaded, a selected image keeps its latest record
+   * and position.
+   */
+  #settle(): void {
+    if (!this.#hasSelection) return;
+    if (this.#selectedId === null) {
+      const record = this.pages.getFresh(this.#knownPosition);
+      if (record) {
+        this.#selectedId = record.id;
+        this.#knownRecord = record;
+      }
+      return;
+    }
+    const found = this.#locate();
+    if (found) {
+      this.#knownRecord = found.record;
+      // An outdated page must not overwrite what the backend told.
+      if (found.fresh) this.#knownPosition = found.index;
+    }
+  }
+
+  /**
+   * A refresh changed the list: the position of the selected image has to be checked. One lookup
+   * runs at a time (a slow answer is never discarded by the next refresh, and requests do not
+   * pile up): what was wanted meanwhile runs once it ends, with the state of that moment.
+   */
+  #wantLookup(): void {
+    if (this.#selectedId === null) return;
+    this.#lookupWanted = true;
+    if (!this.#lookupRunning) void this.#drainLookups();
+  }
+
+  async #drainLookups(): Promise<void> {
+    this.#lookupRunning = true;
+    try {
+      while (this.#lookupWanted && !this.#destroyed) {
+        this.#lookupWanted = false;
+        await this.#follow();
+      }
+    } finally {
+      this.#lookupRunning = false;
+    }
+  }
+
+  /**
+   * Finds where the selected image is now, once the pages have caught up with the refresh: from
+   * an up to date page when one holds it, otherwise by asking the backend. Drops the selection
+   * when the library no longer has the image. An answer that arrives after the selection or the
+   * order changed is ignored; a failure keeps the selection (the next refresh asks again).
+   */
+  async #follow(): Promise<void> {
+    const request = ++this.#lookup;
+    const stale = (): boolean => this.#destroyed || request !== this.#lookup;
+    try {
+      await this.pages.whenIdle();
+      if (stale()) return;
+      const id = this.#selectedId;
+      if (id === null) return;
+      const found = this.#locate();
+      if (found?.fresh) {
+        this.#knownRecord = found.record;
+        this.#knownPosition = found.index;
+        return;
+      }
+      const position = await getImagePosition(id, {
+        sort: this.pages.sort,
+        similarityDistance: this.pages.similarityDistance,
+      });
+      if (stale()) return;
+      if (position !== null) {
+        this.#knownPosition = position;
+        return;
+      }
+      // "Not found" is also what a library that changes under a `similarity` request answers.
+      const image = await getImage(id);
+      if (stale()) return;
+      if (image === null) this.clearSelection();
+    } catch {
+      // The selection stays as it is.
     }
   }
 }

@@ -901,3 +901,89 @@ fn a_preview_that_took_the_token_of_a_previous_reset_is_cancelled_by_the_next_on
     });
     assert!(!fixture.dirs().previews.exists(), "nothing was written");
 }
+
+// --- Positions ------------------------------------------------------------------------------
+
+#[test]
+fn the_position_of_an_image_is_its_index_in_every_sort() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    for (sort, distance) in [
+        (Sort::Path, None),
+        (Sort::DateTaken, None),
+        (Sort::Similarity, None),
+        (Sort::Similarity, Some(0)),
+        (Sort::Similarity, Some(64)),
+    ] {
+        let page = list_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
+        assert_eq!(page.len(), 6);
+        for (index, view) in page.iter().enumerate() {
+            assert_eq!(
+                position_in(&fixture.job, &dirs, view.record.id, sort, distance).unwrap(),
+                Some(index as u64),
+                "{sort:?} {distance:?}"
+            );
+        }
+        assert_eq!(
+            position_in(&fixture.job, &dirs, 9999, sort, distance).unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        error_code(position_in(
+            &fixture.job,
+            &dirs,
+            1,
+            Sort::Similarity,
+            Some(65)
+        )),
+        "invalid_argument"
+    );
+    // Ignored by the other sorts, like for `list_in`.
+    position_in(&fixture.job, &dirs, 1, Sort::Path, Some(65)).unwrap();
+}
+
+#[test]
+fn a_position_follows_a_new_scan_and_is_none_after_a_reset() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let id = list_in(&fixture.job, &dirs, Sort::Path, 5, 1, None).unwrap()[0]
+        .record
+        .id;
+    assert_eq!(
+        position_in(&fixture.job, &dirs, id, Sort::Path, None).unwrap(),
+        Some(5)
+    );
+    let similar_before = position_in(&fixture.job, &dirs, id, Sort::Similarity, None)
+        .unwrap()
+        .unwrap();
+    // An image that sorts first by path (and is not similar to anything) appears: the image moves
+    // down by one by path.
+    write_jpeg(
+        &fixture.tmp.path().join("photos").join("0-new.jpg"),
+        &blob_image(64, 48, 9),
+    );
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(
+        position_in(&fixture.job, &dirs, id, Sort::Path, None).unwrap(),
+        Some(6)
+    );
+    // In the similarity order it follows the page of the new order, whatever it is.
+    let page = list_in(&fixture.job, &dirs, Sort::Similarity, 0, 100, None).unwrap();
+    let offset = page.iter().position(|view| view.record.id == id).unwrap();
+    assert_eq!(
+        position_in(&fixture.job, &dirs, id, Sort::Similarity, None).unwrap(),
+        Some(offset as u64)
+    );
+    assert!(similar_before < 6 && offset < 7);
+
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+    for sort in [Sort::Path, Sort::DateTaken, Sort::Similarity] {
+        assert_eq!(
+            position_in(&fixture.job, &dirs, id, sort, None).unwrap(),
+            None
+        );
+    }
+    assert!(!fixture.session_dir().exists());
+}

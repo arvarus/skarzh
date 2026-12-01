@@ -134,6 +134,18 @@ pub enum SortKey {
     DateTaken,
 }
 
+impl SortKey {
+    /// The `ORDER BY` clause of the order. The only place that spells it: [`IndexStore::list`] and
+    /// [`IndexStore::position`] both use it, so a position is always the index of the image in the
+    /// pages.
+    fn order_by(self) -> String {
+        match self {
+            SortKey::Path => PATH_ORDER.to_string(),
+            SortKey::DateTaken => format!("date_taken IS NULL, date_taken, {PATH_ORDER}"),
+        }
+    }
+}
+
 /// Row counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -321,10 +333,7 @@ impl IndexStore {
         offset: u64,
         limit: u64,
     ) -> Result<Vec<ImageRecord>, LibraryError> {
-        let order = match sort {
-            SortKey::Path => PATH_ORDER.to_string(),
-            SortKey::DateTaken => format!("date_taken IS NULL, date_taken, {PATH_ORDER}"),
-        };
+        let order = sort.order_by();
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM images ORDER BY {order} LIMIT ?1 OFFSET ?2"
         ))?;
@@ -336,6 +345,23 @@ impl IndexStore {
             read_record,
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The position (0-based) of the row with this id in the order of [`list`](Self::list), that
+    /// is the `offset` at which `list` returns it; `None` when there is no such row.
+    ///
+    /// The rows are numbered with the very `ORDER BY` of `list` (a window function), so the two
+    /// cannot disagree; the cost is that of one page of `list` (the rows are sorted, there is no
+    /// index on the order).
+    pub fn position(&self, sort: SortKey, id: i64) -> Result<Option<u64>, LibraryError> {
+        let order = sort.order_by();
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT position FROM ( \
+                 SELECT id, ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS position FROM images \
+             ) WHERE id = ?1"
+        ))?;
+        let position: Option<i64> = statement.query_row([id], |row| row.get(0)).optional()?;
+        Ok(position.map(|position| position as u64))
     }
 
     /// The rows with these ids, in the order of `ids` (the ids are expected to be distinct: a
@@ -671,6 +697,50 @@ mod tests {
             .map(|record| record.data.path)
             .collect();
         assert_eq!(paths, ["m.jpg", "b.jpg", "z.jpg", "a.jpg", "c.jpg"]);
+    }
+
+    #[test]
+    fn the_position_of_a_row_is_its_offset_in_the_list_for_every_sort() {
+        let (_tmp, store) = open_temp();
+        let mut ids = Vec::new();
+        for (path, date) in [
+            ("z.jpg", Some("2020-01-01T00:00:00")),
+            ("a.jpg", None),
+            ("M.jpg", Some("2019-06-01T12:00:00")),
+            ("b.jpg", Some("2020-01-01T00:00:00")),
+            ("c.jpg", None),
+            ("A.jpg", Some("2020-01-01T00:00:00")),
+        ] {
+            let mut data = image(path);
+            data.date_taken = date.map(str::to_string);
+            ids.push(store.upsert(&data).unwrap());
+        }
+        for sort in [SortKey::Path, SortKey::DateTaken] {
+            let listed: Vec<i64> = store
+                .list(sort, 0, 100)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.id)
+                .collect();
+            for id in &ids {
+                let position = store.position(sort, *id).unwrap().unwrap();
+                assert_eq!(listed[position as usize], *id, "{sort:?}");
+            }
+        }
+        assert_eq!(store.position(SortKey::Path, ids[0] + 1000).unwrap(), None);
+    }
+
+    #[test]
+    fn a_position_moves_when_an_image_is_inserted_before_it() {
+        let (_tmp, store) = open_temp();
+        let b = store.upsert(&image("b.jpg")).unwrap();
+        assert_eq!(store.position(SortKey::Path, b).unwrap(), Some(0));
+        store.upsert(&image("a.jpg")).unwrap();
+        assert_eq!(store.position(SortKey::Path, b).unwrap(), Some(1));
+        store.upsert(&image("c.jpg")).unwrap();
+        assert_eq!(store.position(SortKey::Path, b).unwrap(), Some(1));
+        store.delete(&[b]).unwrap();
+        assert_eq!(store.position(SortKey::Path, b).unwrap(), None);
     }
 
     #[test]

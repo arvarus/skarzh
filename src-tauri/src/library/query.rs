@@ -136,6 +136,16 @@ pub fn get(
     Ok(index.get(id)?.map(|record| view(record, thumbnails_dir)))
 }
 
+/// The position (0-based) of an image in the order of [`list`], the `offset` at which `list`
+/// returns it; `None` when there is no such image or no index. Not meant for
+/// [`Sort::Similarity`], see [`similarity::position`](super::similarity::position).
+pub fn position(cache_dir: &Path, sort: SortKey, id: i64) -> Result<Option<u64>, LibraryError> {
+    match IndexStore::open_read_only(cache_dir)? {
+        Some(index) => index.position(sort, id),
+        None => Ok(None),
+    }
+}
+
 /// A Hamming distance given by the front end: [`DEFAULT_MAX_DISTANCE`] when absent, 0 to
 /// [`MAX_DISTANCE_LIMIT`] allowed, anything else is an `invalid_argument` error naming `name`.
 pub fn parse_distance(name: &str, value: Option<i64>) -> Result<u32, QueryError> {

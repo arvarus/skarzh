@@ -93,6 +93,7 @@ export class ImagePages {
   readonly #pages = new Map<number, CachedPage>();
   readonly #inflight = new Map<number, Token>();
   readonly #failed = new Set<number>();
+  #idleWaiters: (() => void)[] = [];
   #epoch = 0;
   #tick = 0;
   #windowStart = 0;
@@ -113,6 +114,62 @@ export class ImagePages {
     void this.version;
     const page = this.#pages.get(Math.floor(index / this.pageSize));
     return page?.records[index % this.pageSize];
+  }
+
+  /**
+   * The record at `index` when its page is up to date, `undefined` while it is not loaded or
+   * outdated (served by `get` until the fresh one arrives, but not to be trusted to tell which
+   * image is at a position).
+   */
+  getFresh(index: number): ImageRecord | undefined {
+    void this.version;
+    const page = this.#pages.get(Math.floor(index / this.pageSize));
+    return page && page.epoch === this.#epoch
+      ? page.records[index % this.pageSize]
+      : undefined;
+  }
+
+  /**
+   * Where a loaded image is: its index and its record, `undefined` when no page in memory holds
+   * it (it may be in a page that is not loaded, or gone). Reactive like `get`. While the pages
+   * are being refreshed an image can be in an outdated page and in a fresher one: the fresher
+   * wins. `fresh` tells whether the page is up to date: the index of an image found in an
+   * outdated page (one the window left before the library changed stays cached) is where the
+   * image was, not where it is.
+   */
+  locate(
+    id: number,
+  ): { index: number; record: ImageRecord; fresh: boolean } | undefined {
+    void this.version;
+    let found:
+      { index: number; record: ImageRecord; epoch: number } | undefined;
+    for (const [page, cached] of this.#pages) {
+      if (found && found.epoch >= cached.epoch) continue;
+      const offset = cached.records.findIndex((record) => record.id === id);
+      if (offset >= 0) {
+        found = {
+          index: page * this.pageSize + offset,
+          record: cached.records[offset],
+          epoch: cached.epoch,
+        };
+      }
+    }
+    return (
+      found && {
+        index: found.index,
+        record: found.record,
+        fresh: found.epoch === this.#epoch,
+      }
+    );
+  }
+
+  /**
+   * Resolves once no request is in flight: the pages of the window (and their neighbours) have
+   * caught up with the last invalidation, or failed to. Not reactive, one-shot.
+   */
+  whenIdle(): Promise<void> {
+    if (this.#inflight.size === 0) return Promise.resolve();
+    return new Promise((resolve) => this.#idleWaiters.push(resolve));
   }
 
   /** Pages in memory (for tests and diagnostics). */
@@ -240,6 +297,11 @@ export class ImagePages {
       this.#load(page);
     }
     this.#evict(new Set(wanted));
+    if (this.#inflight.size === 0 && this.#idleWaiters.length > 0) {
+      const waiters = this.#idleWaiters;
+      this.#idleWaiters = [];
+      for (const resolve of waiters) resolve();
+    }
   }
 
   #load(page: number): void {

@@ -42,6 +42,12 @@
 //! The generation is read **before** the index is, so the data of an entry is at least as recent
 //! as its key.
 //!
+//! [`position`] (where an image is in the order) asks for the same entries as [`list_page`]. An
+//! image that has a row but is missing from the cached order (added since) is reported with
+//! [`SimilarityCache::note_progress`], like a batch of a job: at most one bump per
+//! [`BUMP_INTERVAL`] however many requests ask, then the request looks once more and answers
+//! `None` when the order did not catch up (the front end asks again at its next refresh).
+//!
 //! # Epoch and reset
 //!
 //! The **epoch** is a second counter, bumped (together with the generation) only by what can make
@@ -469,6 +475,61 @@ fn list_page_using(
     }
     // The epoch moved twice during one request: give nothing rather than ids of the past.
     Ok(Vec::new())
+}
+
+/// The position of an image in the similarity order for `max_distance`: the `offset` at which
+/// [`list_page`] serves it (the offsets of a page are positions of the cached order). `None` when
+/// the image is not in the library.
+///
+/// Uses the same cache, generation and epoch rules as [`list_page`] (it shares the order with the
+/// pages of the same moment), takes the read side of the gate itself, once to check the image
+/// still has a row and never while ordering: the caller must not hold it. An image that has a row
+/// but is not in the cached order yet only marks the cache dirty through the throttle of the
+/// progress reports (see the module doc): repeated requests cannot make the orders be computed
+/// again more than once per [`BUMP_INTERVAL`].
+///
+/// Like an empty page, `None` is also the answer when the library changes under the request (the
+/// epoch moved twice, see the module doc): a caller that acts on "gone" checks with
+/// [`query::get`] first.
+pub fn position(
+    job: &LibraryJob,
+    cache_dir: &Path,
+    max_distance: u32,
+    id: i64,
+) -> Result<Option<u64>, LibraryError> {
+    let cache = job.similarity();
+    for attempt in 0..2 {
+        let epoch = cache.epoch();
+        let (ids, _) = cache.get_or_compute(max_distance, || {
+            compute_order(job, cache_dir, max_distance, &order)
+        })?;
+        let _access = job.read_access();
+        if cache.epoch() != epoch {
+            continue;
+        }
+        let Some(index) = IndexStore::open_read_only(cache_dir)? else {
+            return Ok(None);
+        };
+        // The order may be a progress generation old: an image deleted since is not there any
+        // more, whatever the order says.
+        if index.get(id)?.is_none() {
+            return Ok(None);
+        }
+        if let Some(position) = ids.iter().position(|candidate| *candidate == id) {
+            return Ok(Some(position as u64));
+        }
+        // A row the order does not know yet (added after it was computed): it is reported like
+        // a batch of the job, so the order is made again at most once per [`BUMP_INTERVAL`]
+        // whatever the number of requests (it never forces a computation by itself), and this
+        // request tries once more in case that bumped the generation.
+        if attempt == 0 {
+            cache.note_progress(Instant::now());
+        }
+    }
+    // The epoch moved twice during the request, or the order did not catch up with the image
+    // yet: no position, like a page that comes back empty in the same case. The front end asks
+    // `library_get` before concluding the image is gone and asks again at its next refresh.
+    Ok(None)
 }
 
 #[cfg(test)]
