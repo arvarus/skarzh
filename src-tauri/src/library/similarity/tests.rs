@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -192,6 +192,15 @@ fn a_panicking_computation_leaves_nothing_behind() {
     assert!(cache.get_or_compute(5, || Ok::<_, ()>(vec![1])).is_ok());
 }
 
+/// Waits, without sleeping for a fixed time, until `condition` holds.
+fn wait_until(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timeout");
+        thread::yield_now();
+    }
+}
+
 #[test]
 fn two_callers_of_the_same_key_compute_once() {
     let cache = SimilarityCache::new();
@@ -216,7 +225,7 @@ fn two_callers_of_the_same_key_compute_once() {
                 .get_or_compute(5, || counted(computed, vec![9]))
                 .unwrap()
         });
-        thread::sleep(Duration::from_millis(100));
+        wait_until(|| cache.waiting.load(Ordering::SeqCst) == 1);
         assert!(!waiter.is_finished());
         release.send(()).unwrap();
         let (a, _) = owner.join().unwrap();
@@ -243,7 +252,7 @@ fn a_waiter_starts_over_when_the_owner_fails() {
         });
         started.recv().unwrap();
         let waiter = scope.spawn(move || cache.get_or_compute(5, || Ok::<_, &str>(vec![4])));
-        thread::sleep(Duration::from_millis(100));
+        wait_until(|| cache.waiting.load(Ordering::SeqCst) == 1);
         release.send(()).unwrap();
         assert_eq!(owner.join().unwrap().err(), Some("boom"));
         let (order, _) = waiter.join().unwrap().unwrap();
@@ -252,14 +261,130 @@ fn a_waiter_starts_over_when_the_owner_fails() {
 }
 
 #[test]
-fn progress_bumps_the_generation_at_most_once_per_interval() {
+fn one_order_is_computed_at_a_time() {
+    let cache = SimilarityCache::new();
+    let active = AtomicUsize::new(0);
+    let overlaps = AtomicUsize::new(0);
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let second_started = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let (cache, active, overlaps, second_started) =
+            (&cache, &active, &overlaps, &second_started);
+        let first = scope.spawn(move || {
+            cache
+                .get_or_compute(1, || {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, ()>(vec![1])
+                })
+                .unwrap()
+        });
+        started.recv().unwrap();
+        // Another distance waits for its turn, and starts only when the first one ended.
+        let second = scope.spawn(move || {
+            cache
+                .get_or_compute(2, || {
+                    second_started.store(true, Ordering::SeqCst);
+                    if active.fetch_add(1, Ordering::SeqCst) != 0 {
+                        overlaps.fetch_add(1, Ordering::SeqCst);
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, ()>(vec![2])
+                })
+                .unwrap()
+        });
+        wait_until(|| cache.queued.load(Ordering::SeqCst) == 1);
+        assert!(!second_started.load(Ordering::SeqCst));
+        release.send(()).unwrap();
+        assert_eq!(&*first.join().unwrap().0, [1]);
+        assert_eq!(&*second.join().unwrap().0, [2]);
+    });
+    assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_computation_in_flight_is_never_evicted_and_new_callers_join_it() {
+    let cache = SimilarityCache::new();
+    let computed = AtomicUsize::new(0);
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        let (cache, computed) = (&cache, &computed);
+        let first = scope.spawn(move || {
+            cache
+                .get_or_compute(0, || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    counted(computed, vec![0])
+                })
+                .unwrap()
+        });
+        started.recv().unwrap();
+        // More distances than the cache keeps, all waiting for their turn behind the first.
+        let others: Vec<_> = (1..=MAX_CACHED as u32)
+            .map(|distance| {
+                scope.spawn(move || {
+                    cache
+                        .get_or_compute(distance, || counted(computed, vec![i64::from(distance)]))
+                        .unwrap()
+                })
+            })
+            .collect();
+        wait_until(|| cache.queued.load(Ordering::SeqCst) == MAX_CACHED);
+        assert_eq!(cache.len(), MAX_CACHED + 1, "nothing in flight is evicted");
+        // The first distance again: it joins the computation of the first caller.
+        let joiner = scope.spawn(move || {
+            cache
+                .get_or_compute(0, || counted(computed, vec![99]))
+                .unwrap()
+        });
+        wait_until(|| cache.waiting.load(Ordering::SeqCst) == 1);
+        release.send(()).unwrap();
+        assert_eq!(&*first.join().unwrap().0, [0]);
+        assert_eq!(&*joiner.join().unwrap().0, [0]);
+        for other in others {
+            other.join().unwrap();
+        }
+    });
+    // One computation per distance, none for the joiner.
+    assert_eq!(computed.load(Ordering::SeqCst), MAX_CACHED + 1);
+    assert_eq!(cache.len(), MAX_CACHED, "trimmed once everything is ready");
+}
+
+#[test]
+fn progress_bumps_the_generation_lazily_without_losing_a_report() {
     let cache = SimilarityCache::new();
     let start = Instant::now();
+    // The first report bumps at once.
     assert!(cache.note_progress(start));
+    assert_eq!(cache.generation_at(start), 1);
+    // A second one, within the interval, only marks the cache dirty...
     assert!(!cache.note_progress(start + BUMP_INTERVAL / 2));
-    assert_eq!(cache.generation(), 1);
-    assert!(cache.note_progress(start + BUMP_INTERVAL));
-    assert_eq!(cache.generation(), 2);
+    assert_eq!(cache.generation_at(start + BUMP_INTERVAL / 2), 1);
+    // ...and the next look once the interval has elapsed finds the bump.
+    assert_eq!(cache.generation_at(start + BUMP_INTERVAL), 2);
+    // Nothing is pending any more.
+    assert_eq!(cache.generation_at(start + BUMP_INTERVAL * 5), 2);
+    // A report after the interval bumps at once.
+    assert!(cache.note_progress(start + BUMP_INTERVAL * 6));
+    assert_eq!(cache.generation_at(start + BUMP_INTERVAL * 6), 3);
+}
+
+#[test]
+fn a_hard_bump_covers_the_pending_reports_and_the_epoch_moves_only_when_asked() {
+    let cache = SimilarityCache::new();
+    let start = Instant::now();
+    let later = start + BUMP_INTERVAL * 3;
+    cache.note_progress(start);
+    cache.note_progress(start + BUMP_INTERVAL / 4);
+    assert_eq!((cache.generation_at(start), cache.epoch()), (1, 0));
+    cache.bump();
+    assert_eq!((cache.generation_at(later), cache.epoch()), (2, 0));
+    cache.bump_epoch();
+    assert_eq!((cache.generation_at(later), cache.epoch()), (3, 1));
 }
 
 // --- Pages ----------------------------------------------------------------------------------
@@ -471,6 +596,70 @@ fn a_reset_is_not_blocked_by_the_computation_and_the_order_is_computed_again() {
     // The stale result was thrown away and the order computed once more.
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(page.len(), 9);
+}
+
+#[test]
+fn an_order_one_progress_generation_old_is_served_without_computing_again() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let calls = AtomicUsize::new(0);
+    let order_of = |rows: &[(i64, Option<u64>)], distance: u32| {
+        // A batch is committed and reported while the order is being computed.
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            fixture.job.similarity().bump();
+        }
+        order(rows, distance)
+    };
+    let page = list_page_using(
+        &fixture.job,
+        &fixture.cache,
+        &fixture.thumbnails,
+        5,
+        0,
+        100,
+        &order_of,
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(page.len(), 9);
+    // The next request finds a newer generation and computes again.
+    list_page_using(
+        &fixture.job,
+        &fixture.cache,
+        &fixture.thumbnails,
+        5,
+        0,
+        100,
+        &order_of,
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_page_is_empty_when_the_epoch_moves_twice_during_the_request() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let calls = AtomicUsize::new(0);
+    let order_of = |rows: &[(i64, Option<u64>)], distance: u32| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        fixture.job.similarity().bump_epoch();
+        order(rows, distance)
+    };
+    let page = list_page_using(
+        &fixture.job,
+        &fixture.cache,
+        &fixture.thumbnails,
+        5,
+        0,
+        100,
+        &order_of,
+    )
+    .unwrap();
+    assert!(page.is_empty(), "no id of a previous epoch is served");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Once things are quiet the page comes back.
+    assert_eq!(fixture.page(5, 0, 100), SAMPLE_ORDER);
 }
 
 #[test]

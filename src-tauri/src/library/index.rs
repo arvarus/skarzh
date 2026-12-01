@@ -53,6 +53,10 @@ const MIGRATIONS: [&str; 1] = ["
 /// bound parameters).
 const IDS_PER_QUERY: usize = 500;
 
+/// The `ORDER BY` of [`SortKey::Path`]: case-insensitive path, then id. The similarity order
+/// ([`IndexStore::similarity_rows`]) ranks the images with the same clause.
+const PATH_ORDER: &str = "path COLLATE NOCASE, id";
+
 const COLUMNS: &str = "id, path, size, mtime_ns, width, height, format, date_taken, camera_make, \
                        camera_model, orientation, thumbnail, dhash, error, scanned_at";
 
@@ -318,8 +322,8 @@ impl IndexStore {
         limit: u64,
     ) -> Result<Vec<ImageRecord>, LibraryError> {
         let order = match sort {
-            SortKey::Path => "path COLLATE NOCASE, id",
-            SortKey::DateTaken => "date_taken IS NULL, date_taken, path COLLATE NOCASE, id",
+            SortKey::Path => PATH_ORDER.to_string(),
+            SortKey::DateTaken => format!("date_taken IS NULL, date_taken, {PATH_ORDER}"),
         };
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM images ORDER BY {order} LIMIT ?1 OFFSET ?2"
@@ -334,8 +338,8 @@ impl IndexStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The rows with these ids, in the order of `ids` (an id given twice gives its row twice);
-    /// ids that have no row any more are skipped. Reads by chunks of [`IDS_PER_QUERY`].
+    /// The rows with these ids, in the order of `ids` (the ids are expected to be distinct: a
+    /// repeated id gives its row once); ids that have no row any more are skipped. Reads by chunks of [`IDS_PER_QUERY`].
     pub fn get_many(&self, ids: &[i64]) -> Result<Vec<ImageRecord>, LibraryError> {
         let mut found: HashMap<i64, ImageRecord> = HashMap::with_capacity(ids.len());
         for chunk in ids.chunks(IDS_PER_QUERY) {
@@ -349,16 +353,16 @@ impl IndexStore {
                 found.insert(record.id, record);
             }
         }
-        Ok(ids.iter().filter_map(|id| found.get(id).cloned()).collect())
+        Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
     }
 
     /// The `(id, hash)` of every row, in the order of [`SortKey::Path`] (`hash` is `None` for a
     /// row without one): the input of [`similarity::order`](super::similarity::order), which only
     /// needs the ids and the hashes, the position giving the order of the paths.
     pub fn similarity_rows(&self) -> Result<Vec<(i64, Option<u64>)>, LibraryError> {
-        let mut statement = self
-            .conn
-            .prepare_cached("SELECT id, dhash FROM images ORDER BY path COLLATE NOCASE, id")?;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT id, dhash FROM images ORDER BY {PATH_ORDER}"
+        ))?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -720,6 +724,30 @@ mod tests {
         assert_eq!(paths(&[ids[2], ids[0], 999, ids[3]]), ["c", "a", "d"]);
         assert!(paths(&[]).is_empty());
         assert!(paths(&[999]).is_empty());
+    }
+
+    #[test]
+    fn the_similarity_rows_and_the_path_sort_rank_a_mixed_case_set_the_same_way() {
+        let (_tmp, store) = open_temp();
+        for name in [
+            "b.jpg", "A.jpg", "a.jpg", "B2.jpg", "Z.jpg", "c.JPG", "C.jpg", "a_.jpg", "_x.jpg",
+        ] {
+            store.upsert(&image(name)).unwrap();
+        }
+        let listed: Vec<i64> = store
+            .list(SortKey::Path, 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        let ranked: Vec<i64> = store
+            .similarity_rows()
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ranked, listed);
+        assert_eq!(listed.len(), 9);
     }
 
     #[test]
