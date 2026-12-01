@@ -30,15 +30,17 @@
 //! 2. no gate: open, decode (permit wait included), scale and encode the JPEG in memory;
 //! 3. under the gate again: `finish` checks that no reset began since step 1 and that the index
 //!    is still there, then writes the file. A reset cancels the token **before** it waits for the
-//!    write side and holds that side while it deletes, so the check cannot miss it: either the
+//!    write side and **again once it holds it** (the token a previous reset stored under the gate
+//!    may have been taken by a preview meanwhile), and holds that side while it deletes, so the
+//!    check cannot miss it: either the
 //!    token is cancelled (the result is [`PreviewError::Cancelled`] and nothing is written, not
 //!    even the `previews/` folder) or the reset has not begun and waits for the short local write.
 //!
 //! The token (and not the epoch of the similarity cache) is what step 3 looks at: it moves only
 //! for a reset, whereas the epoch also moves when a scan ends, which deletes nothing and must not
 //! fail a preview. The token of a reset that gave up (`scan_cancel_timeout`) is replaced, but the
-//! previews that were in flight keep the cancelled one and end as cancelled: the front end asks
-//! again.
+//! previews that were in flight keep the cancelled one and end as cancelled: the user presses
+//! Try again (there is no automatic retry).
 //!
 //! # Cache policy
 //!

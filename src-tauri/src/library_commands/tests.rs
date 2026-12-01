@@ -844,3 +844,60 @@ fn a_preview_stuck_in_a_slow_read_still_ends_normally_without_a_reset() {
     assert!(Path::new(&path).starts_with(&dirs.previews));
     assert!(Path::new(&path).is_file());
 }
+
+#[test]
+fn a_preview_that_took_the_token_of_a_previous_reset_is_cancelled_by_the_next_one() {
+    // Two overlapping resets, R0 then R1. R0's guard drop stores a live token under the gate;
+    // the preview takes it before R1 holds the write side (R1 had only cancelled the old one).
+    let (fixture, ids) = scanned(1);
+    let dirs = fixture.dirs();
+    let job = &fixture.job;
+
+    let (read_tx, read_reached) = mpsc::channel();
+    let (read_release, read_release_rx) = mpsc::channel::<()>();
+    let (gate_tx, gate_reached) = mpsc::channel();
+    let (gate_release, gate_release_rx) = mpsc::channel::<()>();
+
+    thread::scope(|scope| {
+        // R0 holds the gate: the preview below waits for it, R1 has nothing to cancel yet.
+        let first = job.begin_reset(Duration::from_secs(10)).unwrap();
+        let (job_ref, dirs_ref, id) = (job, &dirs, ids[0]);
+        let preview = scope.spawn(move || {
+            preview_in_using(job_ref, dirs_ref, id, &|| {
+                let _ = read_tx.send(());
+                let _ = read_release_rx.recv();
+            })
+        });
+        // R1 stops after its first cancellation, before it asks for the write side.
+        let session = &fixture.session;
+        let second = scope.spawn(move || {
+            let guard = job
+                .begin_reset_using(Duration::from_secs(10), &|| {
+                    let _ = gate_tx.send(());
+                    let _ = gate_release_rx.recv();
+                })
+                .unwrap();
+            session.lock().reset().unwrap();
+            drop(guard);
+        });
+        gate_reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        // R0 ends (its guard stores a live token); the preview takes it and reaches its read.
+        drop(first);
+        read_reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        // R1 goes on: it holds the write side (the preview holds nothing), deletes the session.
+        gate_release.send(()).unwrap();
+        second.join().unwrap();
+        assert!(!fixture.session_dir().exists());
+
+        // A new session exists, with an index, when the old preview ends.
+        fixture.create();
+        fixture.start().unwrap();
+        assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+        read_release.send(()).unwrap();
+
+        assert_eq!(error_code(preview.join().unwrap()), "preview_cancelled");
+    });
+    assert!(!fixture.dirs().previews.exists(), "nothing was written");
+}
