@@ -41,9 +41,10 @@ export interface LibraryViewOptions {
  * the grid: `select(index)` takes the image that is there, and from then on the selection is
  * that image's id plus its last known record and position. While a scan inserts or reorders
  * images (every refresh of the pages), the panel and the viewer keep showing the same image, and
- * its position (`selectedIndex`) is found again: in the loaded pages (`ImagePages.locate`, what
- * the grid shows), otherwise with `library_position`, asked after every refresh that invalidated
- * the pages. An image the library no longer has (`library_position` finds nothing and
+ * its position (`selectedIndex`) is found again: in a loaded page that is up to date
+ * (`ImagePages.locate`; an outdated page only says where the image was), otherwise with
+ * `library_position`, asked (one request at a time, once the pages caught up) after a refresh
+ * that invalidated the pages. An image the library no longer has (`library_position` finds nothing and
  * `library_get` confirms it) drops the selection. Otherwise only the sort, the similarity level
  * (under the `similarity` sort) and a library that shrinks under a selection not yet tied to an
  * image drop it. An image selected before its page was loaded stays a position until the page
@@ -89,6 +90,9 @@ export class LibraryView {
   #knownPosition = $state(0);
   /** Numbers the lookups of the position: a late answer of an older one is ignored. */
   #lookup = 0;
+  /** A lookup of the position is running / another one is wanted once it ends. */
+  #lookupRunning = false;
+  #lookupWanted = false;
 
   readonly #refreshStatsThrottled: ReturnType<typeof throttle>;
   #destroyed = false;
@@ -103,7 +107,7 @@ export class LibraryView {
         total: () => this.total,
         selectedIndex: () => this.selectedIndex,
         select: (index) => this.select(index),
-        record: (index) => this.pages.get(index),
+        record: (index) => this.pages.getFresh(index),
         previewState: () => this.preview.state,
       },
       options.viewer,
@@ -141,7 +145,10 @@ export class LibraryView {
    */
   get selectedIndex(): number | null {
     if (!this.#hasSelection || this.total === 0) return null;
-    const position = this.#locate()?.index ?? this.#knownPosition;
+    // Only a page that is up to date tells where the image is: an outdated one (kept in memory
+    // after the window left it) tells where it was.
+    const located = this.#locate();
+    const position = located?.fresh ? located.index : this.#knownPosition;
     return Math.min(position, this.total - 1);
   }
 
@@ -174,7 +181,7 @@ export class LibraryView {
       return;
     }
     this.#lookup++;
-    const record = this.pages.get(index);
+    const record = this.pages.getFresh(index);
     this.#hasSelection = true;
     this.#selectedId = record?.id ?? null;
     this.#knownRecord = record;
@@ -232,7 +239,7 @@ export class LibraryView {
       }
       if (changed || force) {
         this.pages.invalidate();
-        if (this.#selectedId !== null) void this.#follow(this.#selectedId);
+        this.#wantLookup();
       }
     } catch (error) {
       if (this.#destroyed || request !== this.#statsRequest) return;
@@ -266,7 +273,8 @@ export class LibraryView {
   }
 
   /** Where the loaded pages hold the selected image, `undefined` when they do not (or none). */
-  #locate(): { index: number; record: ImageRecord } | undefined {
+  #locate():
+    { index: number; record: ImageRecord; fresh: boolean } | undefined {
     const id = this.#selectedId;
     return id === null ? undefined : this.pages.locate(id);
   }
@@ -279,7 +287,7 @@ export class LibraryView {
   #settle(): void {
     if (!this.#hasSelection) return;
     if (this.#selectedId === null) {
-      const record = this.pages.get(this.#knownPosition);
+      const record = this.pages.getFresh(this.#knownPosition);
       if (record) {
         this.#selectedId = record.id;
         this.#knownRecord = record;
@@ -289,19 +297,54 @@ export class LibraryView {
     const found = this.#locate();
     if (found) {
       this.#knownRecord = found.record;
-      this.#knownPosition = found.index;
+      // An outdated page must not overwrite what the backend told.
+      if (found.fresh) this.#knownPosition = found.index;
     }
   }
 
   /**
-   * Asks the backend where the selected image is now, for when no loaded page holds it, and drops
-   * the selection when the library no longer has it. An answer that arrives after the selection
-   * or the order changed is ignored; a failure keeps the selection (the next refresh asks again).
+   * A refresh changed the list: the position of the selected image has to be checked. One lookup
+   * runs at a time (a slow answer is never discarded by the next refresh, and requests do not
+   * pile up): what was wanted meanwhile runs once it ends, with the state of that moment.
    */
-  async #follow(id: number): Promise<void> {
+  #wantLookup(): void {
+    if (this.#selectedId === null) return;
+    this.#lookupWanted = true;
+    if (!this.#lookupRunning) void this.#drainLookups();
+  }
+
+  async #drainLookups(): Promise<void> {
+    this.#lookupRunning = true;
+    try {
+      while (this.#lookupWanted && !this.#destroyed) {
+        this.#lookupWanted = false;
+        await this.#follow();
+      }
+    } finally {
+      this.#lookupRunning = false;
+    }
+  }
+
+  /**
+   * Finds where the selected image is now, once the pages have caught up with the refresh: from
+   * an up to date page when one holds it, otherwise by asking the backend. Drops the selection
+   * when the library no longer has the image. An answer that arrives after the selection or the
+   * order changed is ignored; a failure keeps the selection (the next refresh asks again).
+   */
+  async #follow(): Promise<void> {
     const request = ++this.#lookup;
     const stale = (): boolean => this.#destroyed || request !== this.#lookup;
     try {
+      await this.pages.whenIdle();
+      if (stale()) return;
+      const id = this.#selectedId;
+      if (id === null) return;
+      const found = this.#locate();
+      if (found?.fresh) {
+        this.#knownRecord = found.record;
+        this.#knownPosition = found.index;
+        return;
+      }
       const position = await getImagePosition(id, {
         sort: this.pages.sort,
         similarityDistance: this.pages.similarityDistance,

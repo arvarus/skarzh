@@ -62,6 +62,24 @@ describe("ImageViewer opening and closing", () => {
     expect(viewer.index).toBeNull();
   });
 
+  it("opens on the image even when a refresh has moved it away from the position asked", () => {
+    const { viewer, state, select } = setup();
+    // The cell shown at 3 came from an outdated page: the selected image is at 7 now.
+    select.mockImplementation(() => {
+      state.selected = 7;
+    });
+    viewer.openAt(3);
+    expect(viewer.open).toBe(true);
+    expect(viewer.index).toBe(7);
+  });
+
+  it("does not open when nothing got selected", () => {
+    const { viewer, select } = setup();
+    select.mockImplementation(() => {});
+    viewer.openAt(3);
+    expect(viewer.open).toBe(false);
+  });
+
   it("opens on an image and selects it", () => {
     const { viewer, select, state } = setup();
     viewer.openAt(3);

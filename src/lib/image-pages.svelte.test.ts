@@ -153,7 +153,11 @@ describe("locating an image", () => {
     pages.setWindow(250, 290);
     requests.forEach((r) => r.resolve());
     await flush();
-    expect(pages.locate(250)).toEqual({ index: 250, record: record(250) });
+    expect(pages.locate(250)).toEqual({
+      index: 250,
+      record: record(250),
+      fresh: true,
+    });
     expect(pages.locate(310)?.index).toBe(310);
     expect(pages.locate(500)).toBeUndefined(); // not loaded
     expect(pages.locate(-1)).toBeUndefined();
@@ -172,6 +176,40 @@ describe("locating an image", () => {
     fresh?.resolve(Array.from({ length: 100 }, (_, i) => record(51 + i)));
     await flush();
     expect(pages.locate(150)?.index).toBe(199);
+  });
+
+  it("says whether the page that holds the image is up to date", async () => {
+    const { pages, requests } = setup(300);
+    pages.setWindow(0, 250);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.locate(150)?.fresh).toBe(true);
+    expect(pages.getFresh(150)?.id).toBe(150);
+
+    // Every page is outdated once the library changed; only a page fetched again is fresh.
+    pages.invalidate();
+    expect(pages.locate(150)?.fresh).toBe(false);
+    expect(pages.get(150)?.id).toBe(150);
+    expect(pages.getFresh(150)).toBeUndefined();
+    requests.find((r) => r.request.offset === 100)?.resolve();
+    await flush();
+    expect(pages.locate(150)?.fresh).toBe(true);
+    expect(pages.getFresh(150)?.id).toBe(150);
+    expect(pages.getFresh(5)).toBeUndefined();
+    expect(pages.locate(5)?.fresh).toBe(false);
+  });
+
+  it("tells when the requests are over", async () => {
+    const { pages, requests } = setup(300);
+    await pages.whenIdle(); // nothing asked yet
+    pages.setWindow(0, 150);
+    let idle = false;
+    void pages.whenIdle().then(() => (idle = true));
+    await flush();
+    expect(idle).toBe(false);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(idle).toBe(true);
   });
 
   it("is reactive: it reads the version like get", async () => {

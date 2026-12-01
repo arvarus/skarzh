@@ -114,6 +114,7 @@ describe("the selected image stays when images are inserted before it", () => {
     expect(view.selectedIndex).toBe(8);
     expect(view.pages.get(8)?.id).toBe(5);
     expect(view.hasSelection).toBe(true);
+    expect(calls("library_position")).toHaveLength(0);
     view.destroy();
   });
 
@@ -325,38 +326,64 @@ describe("answers of the position lookup that come too late", () => {
     return view;
   }
 
-  it("ignores the answer of an older lookup", async () => {
+  it("runs one lookup at a time and asks again, with the latest state, when it ends", async () => {
     const view = await heldLookup();
     await insert(view, 0, 3);
     await insert(view, 0, 4);
-    expect(heldPositions).toHaveLength(2);
+    // The second refresh did not start another request (and did not discard the first).
+    expect(heldPositions).toHaveLength(1);
 
+    heldPositions[0].answer(8);
+    await settle();
+    expect(view.selectedIndex).toBe(8);
+    // What was wanted meanwhile runs now.
+    expect(heldPositions).toHaveLength(2);
     heldPositions[1].answer(12);
     await settle();
     expect(view.selectedIndex).toBe(12);
-    heldPositions[0].answer(8);
-    await settle();
-    expect(view.selectedIndex).toBe(12);
+    // Nothing more was wanted.
+    expect(heldPositions).toHaveLength(2);
+    view.destroy();
+  });
+
+  it("does not pile up requests when the answers are slower than the refreshes", async () => {
+    const view = await heldLookup();
+    for (let i = 0; i < 5; i++) await insert(view, 0, 1);
+    expect(heldPositions).toHaveLength(1);
     view.destroy();
   });
 
   it("ignores an answer for an order that is gone", async () => {
     const view = await heldLookup();
+    order = order.filter((id) => id !== 5);
     await insert(view, 0, 3);
+    expect(heldPositions).toHaveLength(1);
+
+    // The order changes and another image is selected before the answer: "gone" is for the
+    // old selection and the old order.
     view.setSort("dateTaken");
-    heldPositions[0].answer(8);
+    view.pages.setWindow(0, 20);
     await settle();
-    expect(view.hasSelection).toBe(false);
+    view.select(2);
+    heldPositions[0].answer(null);
+    await settle();
+
+    expect(view.hasSelection).toBe(true);
+    expect(view.selectedRecord?.id).toBe(order[2]);
+    expect(calls("library_get")).toHaveLength(0);
     view.destroy();
   });
 
   it("ignores an answer for an image that is not selected any more", async () => {
     const view = await heldLookup();
     await insert(view, 0, 3);
-    view.select(70);
+    // Another image, in a page that is not loaded: only a position, which a stray answer for the
+    // first image would move.
+    view.select(30);
+    expect(view.selectedIndex).toBe(30);
     heldPositions[0].answer(8);
     await settle();
-    expect(view.selectedIndex).toBe(70);
+    expect(view.selectedIndex).toBe(30);
     view.destroy();
   });
 
@@ -367,7 +394,7 @@ describe("answers of the position lookup that come too late", () => {
     order = order.filter((id) => id !== 5);
     heldPositions[0].answer(null);
     await settle();
-    expect(view.hasSelection).toBe(false);
+    expect(calls("library_get")).toHaveLength(0);
     view.select(2);
     expect(view.hasSelection).toBe(true);
     view.destroy();
@@ -380,6 +407,74 @@ describe("answers of the position lookup that come too late", () => {
     heldPositions[0].answer(null);
     await settle();
     expect(calls("library_get")).toHaveLength(0);
+  });
+});
+
+describe("an outdated page does not tell where the image is", () => {
+  // Default page cache: the page of the image stays in memory after the window left it, with
+  // the records of before the refresh.
+  async function scrolledAway() {
+    const view = await opened();
+    view.select(5);
+    await scrollAway(view, 80);
+    expect(view.pages.hasPage(0)).toBe(true);
+    return view;
+  }
+
+  it("takes the position from the backend, not from the outdated page", async () => {
+    const view = await scrolledAway();
+
+    await insert(view, 0, 30);
+
+    expect(view.pages.hasPage(0)).toBe(true);
+    expect(view.pages.locate(5)?.index).toBe(5); // where it was
+    expect(view.pages.locate(5)?.fresh).toBe(false);
+    expect(calls("library_position")).toHaveLength(1);
+    expect(view.selectedIndex).toBe(35);
+    expect(view.selectedRecord?.id).toBe(5);
+    view.destroy();
+  });
+
+  it("never copies the outdated position over what the backend said", async () => {
+    const view = await scrolledAway();
+    await insert(view, 0, 30);
+    // A refresh that changes nothing for the image reads the pages again before asking: the
+    // answer of that one is still on its way, what is known must not go back to the old place.
+    holdPositions = true;
+    await view.refreshStats(true);
+    await settle();
+    expect(heldPositions).toHaveLength(1);
+    expect(view.selectedIndex).toBe(35);
+    heldPositions[0].answer(35);
+    await settle();
+    expect(view.selectedIndex).toBe(35);
+    view.destroy();
+  });
+
+  it("moves on from the real position, in the viewer and in the grid", async () => {
+    const view = await scrolledAway();
+    await insert(view, 0, 30);
+
+    view.viewer.openAt(view.selectedIndex!);
+    expect(view.viewer.open).toBe(true);
+    // The page of the next position is outdated too (it still holds the old order).
+    view.viewer.next();
+    await scrollAway(view, 30);
+    expect(view.selectedIndex).toBe(36);
+    expect(view.selectedRecord?.id).toBe(6);
+    view.viewer.previous();
+    expect(view.selectedIndex).toBe(35);
+    view.destroy();
+  });
+
+  it("asks the backend only when no up to date page holds the image", async () => {
+    const view = await opened();
+    view.select(5);
+    await insert(view, 0, 30);
+    // Its page was refreshed (the window is still there): no request needed.
+    expect(calls("library_position")).toHaveLength(0);
+    expect(view.selectedIndex).toBe(35);
+    view.destroy();
   });
 });
 

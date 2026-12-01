@@ -77,7 +77,9 @@ export class ImageViewer {
   /** Opens the viewer on the image at `index`, which becomes the selection (out of range: nothing). */
   openAt(index: number): void {
     this.#host.select(index);
-    this.#isOpen = this.#host.selectedIndex() === index;
+    // The position of the image may not be `index` (a refresh moved it): what counts is that an
+    // image is selected.
+    this.#isOpen = this.#host.selectedIndex() !== null;
   }
 
   /** Closes the viewer; the selection (and so the side panel) stays. */
