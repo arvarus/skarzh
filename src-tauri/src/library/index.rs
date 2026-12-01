@@ -356,7 +356,9 @@ impl IndexStore {
     pub fn position(&self, sort: SortKey, id: i64) -> Result<Option<u64>, LibraryError> {
         let order = sort.order_by();
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT position FROM                  (SELECT id, ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS position FROM images)              WHERE id = ?1"
+            "SELECT position FROM ( \
+                 SELECT id, ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS position FROM images \
+             ) WHERE id = ?1"
         ))?;
         let position: Option<i64> = statement.query_row([id], |row| row.get(0)).optional()?;
         Ok(position.map(|position| position as u64))

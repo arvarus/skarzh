@@ -734,6 +734,34 @@ fn a_position_moves_with_the_order_and_a_new_image_is_found() {
 }
 
 #[test]
+fn an_image_the_order_does_not_know_never_bumps_the_generation_more_than_once_per_interval() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let cache = fixture.job.similarity();
+    // The order is computed and cached.
+    assert_eq!(fixture.page(5, 0, 100), SAMPLE_ORDER);
+    let first = fixture.add(&[("0-first.jpg", None)]);
+
+    // The first request marks the cache (it bumps at once: nothing was bumped before) and finds
+    // the image in the order made again.
+    assert!(
+        position(&fixture.job, &fixture.cache, 5, first[0])
+            .unwrap()
+            .is_some()
+    );
+    let second = fixture.add(&[("0-second.jpg", None)]);
+    let generation = cache.generation();
+    // Within the interval, requests for images added since are not answered and bump nothing.
+    for _ in 0..5 {
+        assert_eq!(
+            position(&fixture.job, &fixture.cache, 5, second[0]).unwrap(),
+            None
+        );
+    }
+    assert_eq!(cache.generation(), generation);
+}
+
+#[test]
 fn a_deleted_image_has_no_position_even_when_the_cached_order_has_it() {
     let fixture = Fixture::new();
     let ids = sample(&fixture);

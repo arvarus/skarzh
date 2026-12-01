@@ -42,6 +42,12 @@
 //! The generation is read **before** the index is, so the data of an entry is at least as recent
 //! as its key.
 //!
+//! [`position`] (where an image is in the order) asks for the same entries as [`list_page`]. An
+//! image that has a row but is missing from the cached order (added since) is reported with
+//! [`SimilarityCache::note_progress`], like a batch of a job: at most one bump per
+//! [`BUMP_INTERVAL`] however many requests ask, then the request looks once more and answers
+//! `None` when the order did not catch up (the front end asks again at its next refresh).
+//!
 //! # Epoch and reset
 //!
 //! The **epoch** is a second counter, bumped (together with the generation) only by what can make
@@ -477,7 +483,10 @@ fn list_page_using(
 ///
 /// Uses the same cache, generation and epoch rules as [`list_page`] (it shares the order with the
 /// pages of the same moment), takes the read side of the gate itself, once to check the image
-/// still has a row and never while ordering: the caller must not hold it.
+/// still has a row and never while ordering: the caller must not hold it. An image that has a row
+/// but is not in the cached order yet only marks the cache dirty through the throttle of the
+/// progress reports (see the module doc): repeated requests cannot make the orders be computed
+/// again more than once per [`BUMP_INTERVAL`].
 ///
 /// Like an empty page, `None` is also the answer when the library changes under the request (the
 /// epoch moved twice, see the module doc): a caller that acts on "gone" checks with
@@ -509,13 +518,17 @@ pub fn position(
         if let Some(position) = ids.iter().position(|candidate| *candidate == id) {
             return Ok(Some(position as u64));
         }
-        // A row the order does not know yet (added after it was computed): order again, once.
+        // A row the order does not know yet (added after it was computed): it is reported like
+        // a batch of the job, so the order is made again at most once per [`BUMP_INTERVAL`]
+        // whatever the number of requests (it never forces a computation by itself), and this
+        // request tries once more in case that bumped the generation.
         if attempt == 0 {
-            cache.bump();
+            cache.note_progress(Instant::now());
         }
     }
-    // The epoch moved twice during the request, or the order never caught up with the image:
-    // no position, like a page that comes back empty in the same case.
+    // The epoch moved twice during the request, or the order did not catch up with the image
+    // yet: no position, like a page that comes back empty in the same case. The front end asks
+    // `library_get` before concluding the image is gone and asks again at its next refresh.
     Ok(None)
 }
 
