@@ -565,6 +565,35 @@ describe("full screen view", () => {
     view.destroy();
   });
 
+  it("closes when the similarity level changes under the similarity sort, and goes back to the top", async () => {
+    const view = await opened();
+    view.setSort("similarity");
+    view.pages.setWindow(0, 20);
+    await settle();
+    view.viewer.openAt(7);
+    const generation = view.generation;
+
+    view.setSimilarityLevel("wide");
+
+    expect(view.viewer.open).toBe(false);
+    expect(view.selectedIndex).toBeNull();
+    expect(view.generation).toBe(generation + 1);
+    view.destroy();
+  });
+
+  it("is not touched by a level that only matters later", async () => {
+    const view = await opened();
+    view.viewer.openAt(7);
+    const generation = view.generation;
+
+    view.setSimilarityLevel("wide");
+
+    expect(view.viewer.open).toBe(true);
+    expect(view.selectedIndex).toBe(7);
+    expect(view.generation).toBe(generation);
+    view.destroy();
+  });
+
   it("closes when the sort changes and when the library shrinks under the image", async () => {
     const view = await opened();
     view.viewer.openAt(7);

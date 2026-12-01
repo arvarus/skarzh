@@ -706,6 +706,29 @@ describe("similarity sort", () => {
     expect(panel()).toBeNull();
   });
 
+  it("closes the full screen view and the panel when the level changes, and goes back to the top", async () => {
+    await openLibrary();
+    await fireEvent.change(sortSelect(), { target: { value: "similarity" } });
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+    for (let i = 0; i < 24; i++) {
+      await fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    }
+    await screen.findByRole("dialog", { name: "img-24.jpg" });
+    expect(grid().scrollTop).toBeGreaterThan(0);
+
+    await fireEvent.change(levelSelect()!, { target: { value: "strict" } });
+
+    expect(viewer()).toBeNull();
+    expect(panel()).toBeNull();
+    expect(grid().scrollTop).toBe(0);
+    await waitFor(() =>
+      expect(listCalls().at(-1)).toEqual(
+        expect.objectContaining({ sort: "similarity", similarityDistance: 2 }),
+      ),
+    );
+  });
+
   it("describes the level, without moving the focus", async () => {
     await openLibrary();
     sortSelect().focus();
