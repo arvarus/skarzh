@@ -987,3 +987,123 @@ fn a_position_follows_a_new_scan_and_is_none_after_a_reset() {
     }
     assert!(!fixture.session_dir().exists());
 }
+
+// --- Ids of a range -------------------------------------------------------------------------
+
+fn listed_ids(
+    fixture: &Fixture,
+    sort: Sort,
+    offset: u64,
+    limit: u64,
+    distance: Option<i64>,
+) -> Vec<i64> {
+    list_in(&fixture.job, &fixture.dirs(), sort, offset, limit, distance)
+        .unwrap()
+        .iter()
+        .map(|view| view.record.id)
+        .collect()
+}
+
+#[test]
+fn the_ids_of_a_range_are_the_ids_of_the_pages_in_every_sort() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    for (sort, distance) in [
+        (Sort::Path, None),
+        (Sort::DateTaken, None),
+        (Sort::Similarity, None),
+        (Sort::Similarity, Some(0)),
+        (Sort::Similarity, Some(64)),
+    ] {
+        for (offset, limit) in [(0, 100), (0, 2), (2, 3), (5, 10), (6, 10), (100, 10)] {
+            let range = ids_in(&fixture.job, &dirs, sort, offset, limit, distance).unwrap();
+            assert_eq!(
+                range.iter().map(|image| image.id).collect::<Vec<_>>(),
+                listed_ids(&fixture, sort, offset, limit, distance),
+                "{sort:?} {distance:?} {offset}+{limit}"
+            );
+        }
+        // The size is the one of the record.
+        let views = list_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
+        let range = ids_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
+        for (view, image) in views.iter().zip(&range) {
+            assert_eq!(view.record.data.size, image.size);
+        }
+    }
+}
+
+#[test]
+fn the_ids_of_a_range_check_the_distance_only_for_the_similarity_sort() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    for distance in [-1, 65, i64::MAX] {
+        assert_eq!(
+            error_code(ids_in(
+                &fixture.job,
+                &dirs,
+                Sort::Similarity,
+                0,
+                10,
+                Some(distance)
+            )),
+            "invalid_argument"
+        );
+        // Ignored by the other sorts, like for `list_in`.
+        assert_eq!(
+            ids_in(&fixture.job, &dirs, Sort::Path, 0, 10, Some(distance))
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+}
+
+#[test]
+fn the_ids_of_a_range_follow_a_new_scan_and_are_empty_after_a_reset() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let before = ids_in(&fixture.job, &dirs, Sort::Similarity, 0, 100, None).unwrap();
+    write_jpeg(
+        &fixture.tmp.path().join("photos").join("0-new.jpg"),
+        &blob_image(64, 48, 9),
+    );
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    for sort in [Sort::Path, Sort::DateTaken, Sort::Similarity] {
+        let range = ids_in(&fixture.job, &dirs, sort, 0, 100, None).unwrap();
+        assert_eq!(range.len(), 7, "{sort:?}");
+        assert_eq!(
+            range.iter().map(|image| image.id).collect::<Vec<_>>(),
+            listed_ids(&fixture, sort, 0, 100, None),
+            "{sort:?}"
+        );
+    }
+    assert!(before.len() < 7);
+
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+    for sort in [Sort::Path, Sort::DateTaken, Sort::Similarity] {
+        assert!(
+            ids_in(&fixture.job, &dirs, sort, 0, 100, None)
+                .unwrap()
+                .is_empty(),
+            "{sort:?}"
+        );
+    }
+    assert!(!fixture.session_dir().exists());
+}
+
+#[test]
+fn the_ids_of_a_range_wait_for_a_reset_in_progress() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    for sort in [Sort::Path, Sort::Similarity] {
+        let guard = fixture.job.begin_reset(Duration::from_secs(5)).unwrap();
+        thread::scope(|scope| {
+            let query = scope.spawn(|| ids_in(&fixture.job, &dirs, sort, 0, 100, None));
+            thread::sleep(Duration::from_millis(100));
+            assert!(!query.is_finished(), "{sort:?}: the gate is closed");
+            drop(guard);
+            assert_eq!(query.join().unwrap().unwrap().len(), 6, "{sort:?}");
+        });
+    }
+}

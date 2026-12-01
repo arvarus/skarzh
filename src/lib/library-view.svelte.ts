@@ -1,14 +1,18 @@
 import { ImagePages, type ImagePagesOptions } from "./image-pages.svelte";
 import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
+import { ImageSelection, type SelectedImages } from "./image-selection.svelte";
 import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
 import {
   DEFAULT_SIMILARITY_LEVEL,
   getImage,
   getImagePosition,
   getLibraryStats,
+  listImageIds,
+  MAX_IDS_PAGE,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
   type ImageRecord,
+  type ImageRef,
   type ImageSort,
   type LibraryStats,
   type SimilarityLevel,
@@ -20,12 +24,34 @@ import { throttle } from "./throttle";
 /** How often the number of images is read while a scan runs. */
 export const STATS_REFRESH_MS = 1000;
 
+/**
+ * The longest range of images that `selectRange` takes from loaded records when it can; a longer
+ * one is read from the backend (which does not need the pages).
+ */
+export const MAX_LOCAL_RANGE = 1000;
+
+/** How many times a read of a range of ids is repeated when its answer does not hold. */
+const MAX_READ_ATTEMPTS = 3;
+
+/** The answer of a read of a range of the order: the images, or why they cannot be trusted. */
+type RangeRead =
+  | { status: "ok"; images: ImageRef[] }
+  // The selection changed (or the screen went away) while the ids were being read.
+  | { status: "stale" }
+  // Incomplete, shifted or from another state of the library: must not be applied.
+  | { status: "unreliable" };
+
 export interface LibraryViewOptions {
   pages?: ImagePagesOptions;
   preview?: ImagePreviewOptions;
   viewer?: ImageViewerOptions;
   /** Minimum time between two readings of the number of images while a scan runs. */
   statsRefreshMs?: number;
+}
+
+/** What a selection keeps of an image. */
+function refOf(record: ImageRecord): ImageRef {
+  return { id: record.id, size: record.size };
 }
 
 /**
@@ -50,9 +76,24 @@ export interface LibraryViewOptions {
  * image drop it. An image selected before its page was loaded stays a position until the page
  * is there; it is tied to its image at the next refresh at the latest.
  *
- * `revealKey` changes whenever the selection is made by an action (a click, a key, the viewer
- * moving on), never by a refresh that only moves the selected image: the grid scrolls to the
- * selection on the former only.
+ * **Several images** can be selected (`selection`: the set of their ids, their number and total
+ * size). `select` is a plain selection (one image), `toggle` adds or removes one, `selectRange`
+ * selects everything between the focused image (the anchor: the one of the last `select` or
+ * `toggle`) and another one in the current order, `selectAll` the whole library. The ids of a
+ * range come from the backend (`library_ids`), so none of them needs a loaded page. The set is
+ * made of ids, so it follows the images when the order changes; after a refresh that may have
+ * removed images (the end of a scan, a library that shrinks) the ids the library no longer has
+ * leave it (checked only for two images or more; a single image is dropped by the lookup of its
+ * position). An answer of the backend that is incomplete or shifted never replaces the selection.
+ * With one image selected everything above applies as it always did; with two or more
+ * the side panel shows a summary and no preview is asked for (`previewTarget` is `null`). The
+ * focused image (`selectedIndex`, `selectedRecord`) is then the anchor of the ranges and what the
+ * keyboard cursor sits on: it may be outside the set (it was removed with Ctrl+click) or missing
+ * (it vanished); the set is the selection.
+ *
+ * `revealKey` changes whenever the focus is moved by an action (a click, a key, the viewer
+ * moving on), never by a refresh that only moves the focused image, nor by a range that leaves
+ * the anchor where it is: the grid scrolls to the focused image on the former only.
  *
  * The full screen view (`viewer`) shows the selected image: opening it selects the image, moving
  * in it moves the selection (to the previous or next image of the current order), closing it
@@ -77,22 +118,50 @@ export class LibraryView {
   /** Level of the `similarity` sort; only used while that sort is active. */
   similarityLevel = $state<SimilarityLevel>(DEFAULT_SIMILARITY_LEVEL);
 
-  /** Changes at every selection made by an action: the grid scrolls to the selection then. */
+  /** Changes at every move of the focus made by an action: the grid scrolls to it then. */
   revealKey = $state(0);
 
-  /** Whether an image is selected (the side panel is open). */
-  #hasSelection = $state(false);
-  /** Id of the selected image; `null` while the selection is only a position (page not loaded). */
+  /** Whether there is a focused image (the anchor; with one image selected, that image). */
+  #hasFocus = $state(false);
+  /** Id of the focused image; `null` while the focus is only a position (page not loaded). */
   #selectedId = $state<number | null>(null);
-  /** The last record seen of the selected image, shown while its page is not loaded. */
+  /** The last record seen of the focused image, shown while its page is not loaded. */
   #knownRecord = $state.raw<ImageRecord | undefined>(undefined);
-  /** The last position seen of the selected image (the wanted one while it has no id yet). */
+  /** The last position seen of the focused image (the wanted one while it has no id yet). */
   #knownPosition = $state(0);
   /** Numbers the lookups of the position: a late answer of an older one is ignored. */
   #lookup = 0;
   /** A lookup of the position is running / another one is wanted once it ends. */
   #lookupRunning = false;
   #lookupWanted = false;
+
+  /** The selected images (ids and sizes). */
+  readonly #selection = new ImageSelection();
+  /** Numbers the changes of the selection: the answer of a range asked before one is dropped. */
+  #op = 0;
+  /** A check that the selected images still exist is running / wanted once it ends. */
+  #pruneRunning = false;
+  #pruneWanted = false;
+  /** The last check could not be done (unreliable answer, failure): to do again when stable. */
+  #pruneGaveUp = false;
+  /**
+   * The position of the focused image is not known: it is in no up to date page and the backend
+   * is being asked (or failed to answer). Nothing is marked as selected meanwhile.
+   */
+  #positionUnknown = $state(false);
+  /** The records of the images selected one by one, so that the one left can still be shown. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read once, when the focus moves
+  readonly #seen = new Map<number, ImageRecord>();
+  /** Position of the focused image, computed once whatever the number of cells that ask. */
+  readonly #focusedIndex = $derived.by((): number | null => {
+    if (!this.#hasFocus || this.total === 0) return null;
+    // Only a page that is up to date tells where the image is: an outdated one (kept in memory
+    // after the window left it) tells where it was.
+    const located = this.#locate();
+    if (located?.fresh) return Math.min(located.index, this.total - 1);
+    if (this.#positionUnknown) return null;
+    return Math.min(this.#knownPosition, this.total - 1);
+  });
 
   readonly #refreshStatsThrottled: ReturnType<typeof throttle>;
   #destroyed = false;
@@ -133,69 +202,153 @@ export class LibraryView {
     return this.pages.sort;
   }
 
-  /** Whether an image is selected (the side panel is open). */
+  /** The selected images: their ids, their number and their total size. */
+  get selection(): SelectedImages {
+    return this.#selection;
+  }
+
+  /** Whether something is selected (the side panel is open). */
   get hasSelection(): boolean {
-    return this.#hasSelection;
+    return this.#hasFocus || this.#selection.count > 0;
+  }
+
+  /** Whether several images are selected (the panel shows a summary, not a preview). */
+  get isMultiple(): boolean {
+    return this.#selection.count >= 2;
   }
 
   /**
-   * Position of the selected image in the sorted list, `null` when none (the side panel is
-   * closed). It follows the image when the order changes; it is the last known one while the
-   * image is in no loaded page.
+   * Whether the image at `index` is selected, for the grid: the image of a loaded record that is
+   * in the set, or, with at most one image selected, the focused one (also while its record is
+   * not loaded).
+   */
+  isSelected(index: number): boolean {
+    if (this.#selection.count >= 2) {
+      const record = this.pages.get(index);
+      return record !== undefined && this.#selection.has(record.id);
+    }
+    return this.#hasFocus && index === this.#focusedIndex;
+  }
+
+  /**
+   * Position of the focused image in the sorted list, `null` when none. With a single selection
+   * it is the selected image (the side panel is open). It follows the image when the order
+   * changes; it is the last known one while the image is in no loaded page, and `null` while it
+   * is not known at all (the image left of a selection, being looked for).
    */
   get selectedIndex(): number | null {
-    if (!this.#hasSelection || this.total === 0) return null;
-    // Only a page that is up to date tells where the image is: an outdated one (kept in memory
-    // after the window left it) tells where it was.
-    const located = this.#locate();
-    const position = located?.fresh ? located.index : this.#knownPosition;
-    return Math.min(position, this.total - 1);
+    return this.#focusedIndex;
   }
 
   /**
-   * The selected image, with its last known record while its page is not loaded; `undefined`
-   * when none (or when the selection is a position whose page is not loaded yet).
+   * The focused image, with its last known record while its page is not loaded; `undefined`
+   * when none (or when the focus is a position whose page is not loaded yet).
    */
   get selectedRecord(): ImageRecord | undefined {
-    if (!this.#hasSelection) return undefined;
+    if (!this.#hasFocus) return undefined;
     if (this.#selectedId === null) return this.pages.get(this.#knownPosition);
     return this.#locate()?.record ?? this.#knownRecord;
   }
 
   /**
-   * The id of the image whose large preview is wanted: the selected one, unless it could not be
-   * processed by the scan (it has no preview to ask for) or is not loaded yet.
+   * The id of the image whose large preview is wanted: the selected one, unless several images
+   * are selected, it could not be processed by the scan (it has no preview to ask for) or it is
+   * not loaded yet.
    */
   get previewTarget(): number | null {
+    if (this.isMultiple) return null;
     const record = this.selectedRecord;
     return record && !record.error ? record.id : null;
   }
 
   /**
-   * Selects the image at `index` (out of range: nothing is selected). The image is the one in
-   * the loaded record at that position; when its page is not loaded the selection waits for it.
+   * Selects only the image at `index` (out of range: nothing is selected): a click, Space, a
+   * move of the keyboard while something is selected. The image is the one in the loaded record
+   * at that position; when its page is not loaded the selection waits for it.
    */
   select(index: number): void {
     if (!Number.isInteger(index) || index < 0 || index >= this.total) {
       this.clearSelection();
       return;
     }
-    this.#lookup++;
+    this.#op++;
     const record = this.pages.getFresh(index);
-    this.#hasSelection = true;
-    this.#selectedId = record?.id ?? null;
-    this.#knownRecord = record;
-    this.#knownPosition = index;
-    this.revealKey++;
+    this.#setFocus(index, record);
+    this.#seen.clear();
+    if (record) this.#seen.set(record.id, record);
+    // A focus that is still only a position has no image to hold yet: `#syncFocus` adds it.
+    this.#selection.replace(record ? [refOf(record)] : []);
   }
 
-  /** Closes the side panel (and the full screen view, which needs a selection). */
+  /**
+   * Adds the image at `index` to the selection, or removes it when it is selected (Ctrl+click,
+   * Ctrl+Space): it becomes the focused image, the anchor of the next range. Does nothing out of
+   * range or while the record of that position is not loaded (there is no image to add).
+   * Removing the last image clears the selection; going down to one image makes that image the
+   * focused one, as a plain selection would.
+   */
+  toggle(index: number): void {
+    if (!Number.isInteger(index) || index < 0 || index >= this.total) return;
+    const record = this.pages.getFresh(index);
+    if (!record) return;
+    this.#syncFocus();
+    this.#op++;
+    if (this.#selection.remove(record.id)) {
+      this.#seen.delete(record.id);
+    } else {
+      this.#selection.add(refOf(record));
+      this.#seen.set(record.id, record);
+    }
+    this.#setFocus(index, record);
+    this.#reconcile();
+  }
+
+  /**
+   * Selects the images from the focused one (the anchor, which stays) to the one at `index`, in
+   * the current order (Shift+click, Shift+arrows), replacing what was selected. Without a
+   * focused image it is a plain `select(index)`. A range of loaded records is selected at once,
+   * any other is read from the backend (`library_ids`) and applied when it arrives, unless the
+   * selection changed meanwhile.
+   */
+  selectRange(index: number): void {
+    if (!Number.isInteger(index) || index < 0 || index >= this.total) return;
+    const anchor = this.selectedIndex;
+    if (anchor === null) {
+      this.select(index);
+      return;
+    }
+    const first = Math.min(anchor, index);
+    const last = Math.max(anchor, index);
+    const op = ++this.#op;
+    const loaded = this.#loadedRange(first, last);
+    if (loaded) {
+      this.#selection.replace(loaded);
+      this.#reconcile();
+      return;
+    }
+    void this.#applyRange(op, first, last);
+  }
+
+  /**
+   * Selects every image of the library (Ctrl+A). The ids come from the backend in as many calls
+   * as `ceil(total / MAX_IDS_PAGE)`; the focused image, if any, stays the anchor.
+   */
+  selectAll(): void {
+    if (this.total === 0) return;
+    void this.#applyRange(++this.#op, 0, this.total - 1);
+  }
+
+  /** Empties the selection: closes the side panel (and the full screen view, which needs one). */
   clearSelection(): void {
+    this.#op++;
     this.#lookup++;
-    this.#hasSelection = false;
+    this.#hasFocus = false;
     this.#selectedId = null;
     this.#knownRecord = undefined;
     this.#knownPosition = 0;
+    this.#positionUnknown = false;
+    this.#seen.clear();
+    this.#selection.clear();
     this.viewer.close();
   }
 
@@ -225,22 +378,32 @@ export class LibraryView {
     try {
       const stats = await getLibraryStats();
       if (this.#destroyed || request !== this.#statsRequest) return;
-      const changed = stats.total !== this.total;
+      const before = this.total;
+      const changed = stats.total !== before;
       this.stats = stats;
       this.statsError = null;
       this.pages.setTotal(stats.total);
-      this.#settle();
-      if (
-        this.#hasSelection &&
-        (stats.total === 0 ||
-          (this.#selectedId === null && this.#knownPosition >= stats.total))
+      this.#syncFocus();
+      if (stats.total === 0) {
+        if (this.hasSelection) this.clearSelection();
+      } else if (
+        this.#hasFocus &&
+        this.#selectedId === null &&
+        this.#knownPosition >= stats.total
       ) {
-        this.clearSelection();
+        this.#dropFocus();
       }
       if (changed || force) {
         this.pages.invalidate();
         this.#wantLookup();
+        // Images only leave the index at the end of a scan; a smaller library says it too.
+        if (force || stats.total < before) this.#wantPrune();
+      } else if (this.#pruneGaveUp) {
+        // The library is quiet again: the check that could not be done is done now.
+        this.#wantPrune();
       }
+      // A position that could not be found (a failed request) is asked again.
+      if (this.#positionUnknown) this.#wantLookup();
     } catch (error) {
       if (this.#destroyed || request !== this.#statsRequest) return;
       this.statsError = toAppError(error);
@@ -272,25 +435,236 @@ export class LibraryView {
     }
   }
 
-  /** Where the loaded pages hold the selected image, `undefined` when they do not (or none). */
+  /** Where the loaded pages hold the focused image, `undefined` when they do not (or none). */
   #locate():
     { index: number; record: ImageRecord; fresh: boolean } | undefined {
     const id = this.#selectedId;
     return id === null ? undefined : this.pages.locate(id);
   }
 
+  /** Focuses the image at `index` (whose record is `record` when it is loaded), by an action. */
+  #setFocus(index: number, record: ImageRecord | undefined): void {
+    this.#lookup++;
+    this.#hasFocus = true;
+    this.#selectedId = record?.id ?? null;
+    this.#knownRecord = record;
+    this.#knownPosition = index;
+    this.#positionUnknown = false;
+    this.revealKey++;
+  }
+
   /**
-   * Takes what the loaded pages know before they are refreshed: a selection that is only a
-   * position gets its image when that record is loaded, a selected image keeps its latest record
-   * and position.
+   * Focuses an image known by its id only (the one left selected when others were removed):
+   * where it is and what it looks like is found in the loaded pages, otherwise asked. The grid
+   * does not scroll to it.
    */
-  #settle(): void {
-    if (!this.#hasSelection) return;
+  #focusOnImage(id: number): void {
+    const found = this.pages.locate(id);
+    this.#lookup++;
+    this.#hasFocus = true;
+    this.#selectedId = id;
+    // The last record seen of it keeps the panel from going blank while it is looked for.
+    this.#knownRecord = found?.record ?? this.#seen.get(id);
+    if (found?.fresh) this.#knownPosition = found.index;
+    // The old position is the one of the image just left: better none than a wrong one.
+    this.#positionUnknown = !found?.fresh;
+    this.#wantLookup();
+  }
+
+  /**
+   * The focused image is gone: the selection goes with it when it was the only one, otherwise
+   * the others stay selected and there is no anchor any more.
+   */
+  #dropFocus(): void {
+    if (this.#selection.count === 0) {
+      this.clearSelection();
+      return;
+    }
+    this.#lookup++;
+    this.#hasFocus = false;
+    this.#selectedId = null;
+    this.#knownRecord = undefined;
+    this.#knownPosition = 0;
+    this.#positionUnknown = false;
+    this.viewer.close();
+    this.#reconcile();
+  }
+
+  /**
+   * Brings the focus in line with the set after it changed: nothing left closes the panel, and
+   * one image left is the focused one (the panel shows it as a plain selection).
+   */
+  #reconcile(): void {
+    const count = this.#selection.count;
+    if (count === 0) {
+      // A focus that is only a position still waits for its image.
+      if (this.#selectedId !== null) this.clearSelection();
+      return;
+    }
+    if (count === 1) {
+      const only = this.#selection.only;
+      if (only !== null && only !== this.#selectedId) this.#focusOnImage(only);
+    }
+  }
+
+  /** The records of the positions `first` to `last` when all are loaded and up to date. */
+  #loadedRange(first: number, last: number): ImageRef[] | null {
+    if (last - first >= MAX_LOCAL_RANGE) return null;
+    const images: ImageRef[] = [];
+    for (let index = first; index <= last; index++) {
+      const record = this.pages.getFresh(index);
+      if (!record) return null;
+      images.push(refOf(record));
+    }
+    return images;
+  }
+
+  /**
+   * The images of the positions `first` to `last` of the current order, read from the backend
+   * by ranges of `MAX_IDS_PAGE` and **checked**: every block has the number of images asked, no
+   * id comes twice, the number of images of the library did not change during the read (and,
+   * when it took several blocks, still is the same when it ended: an image inserted or deleted
+   * between two blocks shifts the second one). Anything else is `unreliable`: the order moved
+   * under the read, and a range with a hole or a repetition must never become a selection.
+   * `stale` when the selection changed (or the screen went away) meanwhile.
+   */
+  async #readRange(
+    op: number,
+    first: number,
+    last: number,
+  ): Promise<RangeRead> {
+    const sort = this.pages.sort;
+    const similarityDistance = this.pages.similarityDistance;
+    const total = this.total;
+    const images: ImageRef[] = [];
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, not state
+    const seen = new Set<number>();
+    let blocks = 0;
+    for (let offset = first; offset <= last; offset += MAX_IDS_PAGE) {
+      const limit = Math.min(MAX_IDS_PAGE, last - offset + 1);
+      const chunk = await listImageIds({
+        sort,
+        offset,
+        limit,
+        similarityDistance,
+      });
+      if (this.#destroyed || op !== this.#op) return { status: "stale" };
+      blocks++;
+      if (chunk.length !== limit) return { status: "unreliable" };
+      for (const image of chunk) {
+        if (seen.has(image.id)) return { status: "unreliable" };
+        seen.add(image.id);
+        images.push(image);
+      }
+    }
+    if (this.total !== total) return { status: "unreliable" };
+    if (blocks > 1) {
+      const stats = await getLibraryStats();
+      if (this.#destroyed || op !== this.#op) return { status: "stale" };
+      if (stats.total !== total) return { status: "unreliable" };
+    }
+    return { status: "ok", images };
+  }
+
+  /** `#readRange`, repeated while its answer is unreliable (at most `MAX_READ_ATTEMPTS` times). */
+  async #readReliably(
+    op: number,
+    first: number,
+    last: number,
+  ): Promise<RangeRead> {
+    let read: RangeRead = { status: "unreliable" };
+    for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt++) {
+      read = await this.#readRange(op, first, last);
+      if (read.status !== "unreliable") return read;
+    }
+    return read;
+  }
+
+  /**
+   * Makes the images of a range of the order the selection, once the backend gave them. An answer
+   * that cannot be trusted, or a failure, leaves the selection as it is.
+   */
+  async #applyRange(op: number, first: number, last: number): Promise<void> {
+    try {
+      const read = await this.#readReliably(op, first, last);
+      if (read.status !== "ok") return;
+      this.#selection.replace(read.images);
+      this.#reconcile();
+    } catch {
+      // The selection stays as it is.
+    }
+  }
+
+  /**
+   * A refresh may have removed images: the selected ones have to be checked. Only a selection of
+   * several images is: with one image the lookup of its position already drops it when it is gone.
+   */
+  #wantPrune(): void {
+    if (this.#selection.count < 2) return;
+    this.#pruneGaveUp = false;
+    this.#pruneWanted = true;
+    if (!this.#pruneRunning) void this.#drainPrunes();
+  }
+
+  async #drainPrunes(): Promise<void> {
+    this.#pruneRunning = true;
+    try {
+      while (this.#pruneWanted && !this.#destroyed) {
+        this.#pruneWanted = false;
+        if (this.#selection.count < 2) break;
+        await this.#prune();
+      }
+    } finally {
+      this.#pruneRunning = false;
+    }
+  }
+
+  /**
+   * Drops the selected ids the library no longer has (and refreshes the sizes of the others),
+   * from the ids of the whole current order. An answer that cannot be trusted (see `#readRange`,
+   * tried `MAX_READ_ATTEMPTS` times), or a failure, drops nothing and makes the next refresh of
+   * a quiet library do it again (`#pruneGaveUp`); an answer that comes after the selection
+   * changed is not used and the check starts again.
+   */
+  async #prune(): Promise<void> {
+    const total = this.total;
+    if (total === 0) return;
+    try {
+      const read = await this.#readReliably(this.#op, 0, total - 1);
+      if (this.#destroyed) return;
+      if (read.status === "stale") {
+        this.#pruneWanted = true;
+        return;
+      }
+      if (read.status === "unreliable") {
+        this.#pruneGaveUp = true;
+        return;
+      }
+      const focus = this.#selectedId;
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, not state
+      const alive = new Set(read.images.map((image) => image.id));
+      this.#selection.retain(read.images);
+      if (focus !== null && !alive.has(focus)) this.#dropFocus();
+      else this.#reconcile();
+    } catch {
+      this.#pruneGaveUp = true;
+    }
+  }
+
+  /**
+   * Takes what the loaded pages know before they are refreshed: a focus that is only a position
+   * gets its image when that record is loaded (and, as a plain selection, the image is selected),
+   * a focused image keeps its latest record and position.
+   */
+  #syncFocus(): void {
+    if (!this.#hasFocus) return;
     if (this.#selectedId === null) {
       const record = this.pages.getFresh(this.#knownPosition);
       if (record) {
         this.#selectedId = record.id;
         this.#knownRecord = record;
+        if (this.#selection.count === 0)
+          this.#selection.replace([refOf(record)]);
       }
       return;
     }
@@ -298,12 +672,16 @@ export class LibraryView {
     if (found) {
       this.#knownRecord = found.record;
       // An outdated page must not overwrite what the backend told.
-      if (found.fresh) this.#knownPosition = found.index;
+      if (found.fresh) {
+        this.#knownPosition = found.index;
+        this.#positionUnknown = false;
+        this.#selection.resize(refOf(found.record));
+      }
     }
   }
 
   /**
-   * A refresh changed the list: the position of the selected image has to be checked. One lookup
+   * A refresh changed the list: the position of the focused image has to be checked. One lookup
    * runs at a time (a slow answer is never discarded by the next refresh, and requests do not
    * pile up): what was wanted meanwhile runs once it ends, with the state of that moment.
    */
@@ -326,10 +704,11 @@ export class LibraryView {
   }
 
   /**
-   * Finds where the selected image is now, once the pages have caught up with the refresh: from
-   * an up to date page when one holds it, otherwise by asking the backend. Drops the selection
-   * when the library no longer has the image. An answer that arrives after the selection or the
-   * order changed is ignored; a failure keeps the selection (the next refresh asks again).
+   * Finds where the focused image is now, once the pages have caught up with the refresh: from
+   * an up to date page when one holds it, otherwise by asking the backend. Drops the focus (and
+   * the selection when it was the only image) when the library no longer has the image. An answer
+   * that arrives after the selection or the order changed is ignored; a failure keeps the
+   * selection (the next refresh asks again).
    */
   async #follow(): Promise<void> {
     const request = ++this.#lookup;
@@ -343,6 +722,7 @@ export class LibraryView {
       if (found?.fresh) {
         this.#knownRecord = found.record;
         this.#knownPosition = found.index;
+        this.#positionUnknown = false;
         return;
       }
       const position = await getImagePosition(id, {
@@ -352,12 +732,22 @@ export class LibraryView {
       if (stale()) return;
       if (position !== null) {
         this.#knownPosition = position;
+        this.#positionUnknown = false;
+        // An image focused by its id only (the one left of a selection) has no record yet.
+        if (this.#knownRecord === undefined) {
+          const image = await getImage(id);
+          if (stale()) return;
+          if (image !== null) this.#knownRecord = image;
+        }
         return;
       }
       // "Not found" is also what a library that changes under a `similarity` request answers.
       const image = await getImage(id);
       if (stale()) return;
-      if (image === null) this.clearSelection();
+      if (image === null) {
+        this.#selection.remove(id);
+        this.#dropFocus();
+      }
     } catch {
       // The selection stays as it is.
     }

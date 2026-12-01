@@ -56,11 +56,16 @@ function renderGrid(
     resetKey?: number;
     selected?: number | null;
     revealKey?: number;
+    isSelected?: (index: number) => boolean;
+    selectedCount?: number;
   } = {},
 ) {
   const onRange = vi.fn(props.onRange ?? (() => {}));
   const onSelect = vi.fn();
   const onOpen = vi.fn();
+  const onToggle = vi.fn();
+  const onExtend = vi.fn();
+  const onSelectAll = vi.fn();
   const result = render(ThumbnailGrid, {
     count: props.count ?? COUNT,
     getItem: props.getItem ?? ((index: number) => record(index)),
@@ -68,10 +73,23 @@ function renderGrid(
     resetKey: props.resetKey ?? 0,
     selected: props.selected ?? null,
     revealKey: props.revealKey ?? 0,
+    isSelected: props.isSelected,
+    selectedCount: props.selectedCount ?? 0,
     onSelect,
+    onToggle,
+    onExtend,
+    onSelectAll,
     onOpen,
   });
-  return { ...result, onRange, onSelect, onOpen };
+  return {
+    ...result,
+    onRange,
+    onSelect,
+    onOpen,
+    onToggle,
+    onExtend,
+    onSelectAll,
+  };
 }
 
 describe("rendering", () => {
@@ -297,7 +315,8 @@ describe("keyboard", () => {
     renderGrid();
     const unhandled = await fireEvent.keyDown(grid(), { key: "a" });
     expect(unhandled).toBe(true); // not default-prevented
-    await fireEvent.keyDown(grid(), { key: "ArrowRight", ctrlKey: true });
+    await fireEvent.keyDown(grid(), { key: "ArrowRight", altKey: true });
+    await fireEvent.keyDown(grid(), { key: "ArrowRight", metaKey: true });
     expect(activeIndex()).toBe(0);
   });
 
@@ -487,6 +506,141 @@ describe("selection", () => {
     const { component } = renderGrid();
     (component as unknown as { focus: () => void }).focus();
     expect(grid()).toHaveFocus();
+  });
+});
+
+describe("several images", () => {
+  const press = async (key: string, init: KeyboardEventInit = {}) =>
+    fireEvent.keyDown(grid(), { key, ...init });
+  const activeIndex = () => {
+    const id = grid().getAttribute("aria-activedescendant");
+    return id ? indexOf(document.getElementById(id)!) : null;
+  };
+
+  it("a Ctrl+click toggles the clicked image, a Shift+click extends the range", async () => {
+    const { onSelect, onToggle, onExtend } = renderGrid({ selected: 2 });
+    await fireEvent.click(cells()[6], { ctrlKey: true });
+    expect(onToggle).toHaveBeenCalledExactlyOnceWith(6);
+    await fireEvent.click(cells()[8], { shiftKey: true });
+    expect(onExtend).toHaveBeenCalledExactlyOnceWith(8);
+    expect(onSelect).not.toHaveBeenCalled();
+    // The cursor goes where the click was.
+    expect(activeIndex()).toBe(8);
+  });
+
+  it("a Shift+click without a selection is a plain click", async () => {
+    const { onSelect, onExtend } = renderGrid({ selected: null });
+    await fireEvent.click(cells()[4], { shiftKey: true });
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(4);
+    expect(onExtend).not.toHaveBeenCalled();
+  });
+
+  it("a plain click is still a plain selection", async () => {
+    const { onSelect, onToggle, onExtend } = renderGrid({ selected: 2 });
+    await fireEvent.click(cells()[6]);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(6);
+    expect(onToggle).not.toHaveBeenCalled();
+    expect(onExtend).not.toHaveBeenCalled();
+  });
+
+  it("Shift+arrows extend the range from the selected image and move the cursor", async () => {
+    const { onSelect, onExtend } = renderGrid({ selected: 5 });
+    await press("ArrowRight", { shiftKey: true });
+    expect(onExtend).toHaveBeenLastCalledWith(6);
+    await press("ArrowDown", { shiftKey: true });
+    // The second move starts from the cursor, not from the anchor.
+    expect(onExtend).toHaveBeenLastCalledWith(10);
+    expect(onExtend).toHaveBeenCalledTimes(2);
+    expect(activeIndex()).toBe(10);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("Shift+arrows without a selection are a plain move", async () => {
+    const { onSelect, onExtend } = renderGrid({ selected: null });
+    await press("ArrowRight", { shiftKey: true });
+    expect(onExtend).not.toHaveBeenCalled();
+    expect(activeIndex()).toBe(1);
+    expect(onSelect).not.toHaveBeenCalled(); // like any move without a selection
+  });
+
+  it("Ctrl+Space toggles the cell with the cursor", async () => {
+    const { onSelect, onToggle, onOpen } = renderGrid();
+    await press("ArrowRight");
+    await press(" ", { ctrlKey: true });
+    expect(onToggle).toHaveBeenCalledExactlyOnceWith(1);
+    // A held key does not toggle again.
+    await press(" ", { ctrlKey: true, repeat: true });
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("Ctrl+arrows move the cursor without selecting anything", async () => {
+    const { onSelect, onToggle, onExtend } = renderGrid({ selected: 0 });
+    await press("ArrowRight", { ctrlKey: true });
+    await press("ArrowDown", { ctrlKey: true });
+    expect(activeIndex()).toBe(5);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onToggle).not.toHaveBeenCalled();
+    expect(onExtend).not.toHaveBeenCalled();
+    // The next Ctrl+Space acts on the cursor.
+    await press(" ", { ctrlKey: true });
+    expect(onToggle).toHaveBeenCalledExactlyOnceWith(5);
+  });
+
+  it("Ctrl+A selects everything, once, and keeps the browser from selecting the page", async () => {
+    const { onSelectAll } = renderGrid();
+    const proceeds = await press("a", { ctrlKey: true });
+    expect(proceeds).toBe(false); // default prevented
+    await press("A", { ctrlKey: true });
+    expect(onSelectAll).toHaveBeenCalledTimes(2);
+    await press("a", { ctrlKey: true, repeat: true });
+    expect(onSelectAll).toHaveBeenCalledTimes(2);
+  });
+
+  it("does nothing on Ctrl+A or Ctrl+Space without images", async () => {
+    const { onSelectAll, onToggle } = renderGrid({ count: 0 });
+    await press("a", { ctrlKey: true });
+    await press(" ", { ctrlKey: true });
+    expect(onSelectAll).not.toHaveBeenCalled();
+    expect(onToggle).not.toHaveBeenCalled();
+  });
+
+  it("marks the cells the owner says are selected, apart from the cursor", async () => {
+    renderGrid({
+      selected: 1,
+      isSelected: (index) => index === 2 || index === 3,
+    });
+    const marked = cells()
+      .filter((cell) => cell.getAttribute("aria-selected") === "true")
+      .map(indexOf);
+    expect(marked).toEqual([2, 3]);
+    // The cursor sits on the first cell, which is not selected.
+    expect(cells()[0]).toHaveAttribute("aria-selected", "false");
+    expect(activeIndex()).toBe(1);
+  });
+
+  it("marks only the selected image when the owner says nothing else", () => {
+    renderGrid({ selected: 4 });
+    const marked = cells()
+      .filter((cell) => cell.getAttribute("aria-selected") === "true")
+      .map(indexOf);
+    expect(marked).toEqual([4]);
+  });
+
+  it("announces the number of selected images when there are several", async () => {
+    const { rerender } = renderGrid({ selectedCount: 0 });
+    const live = () => screen.getByRole("status");
+    expect(live()).toHaveTextContent("");
+    await rerender({ selectedCount: 1 });
+    expect(live()).toHaveTextContent("");
+    await rerender({ selectedCount: 3 });
+    expect(live()).toHaveTextContent("3 images selected");
+    expect(live()).toHaveAttribute("aria-live", "polite");
+    await rerender({ selectedCount: 12 });
+    expect(live()).toHaveTextContent("12 images selected");
+    await rerender({ selectedCount: 0 });
+    expect(live()).toHaveTextContent("");
   });
 });
 

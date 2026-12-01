@@ -432,6 +432,11 @@ impl Fixture {
             .collect()
     }
 
+    /// The ids of a range of the order, as `list_ids` serves them.
+    fn range(&self, distance: u32, offset: u64, limit: u64) -> Vec<ImageRef> {
+        list_ids(&self.job, &self.cache, distance, offset, limit).unwrap()
+    }
+
     fn page(&self, distance: u32, offset: u64, limit: u64) -> Vec<String> {
         list_page(
             &self.job,
@@ -660,6 +665,122 @@ fn a_page_is_empty_when_the_epoch_moves_twice_during_the_request() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     // Once things are quiet the page comes back.
     assert_eq!(fixture.page(5, 0, 100), SAMPLE_ORDER);
+}
+
+// --- Ids of a range -------------------------------------------------------------------------
+
+fn page_ids(fixture: &Fixture, distance: u32, offset: u64, limit: u64) -> Vec<i64> {
+    list_page(
+        &fixture.job,
+        &fixture.cache,
+        &fixture.thumbnails,
+        distance,
+        offset,
+        limit,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|view| view.record.id)
+    .collect()
+}
+
+#[test]
+fn the_ids_of_a_range_are_the_ids_of_the_pages_with_their_sizes() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    for distance in [0, 5, 64] {
+        let all = page_ids(&fixture, distance, 0, 100);
+        let range = fixture.range(distance, 0, 100);
+        assert_eq!(range.iter().map(|r| r.id).collect::<Vec<_>>(), all);
+        assert!(range.iter().all(|image| image.size == 1));
+        // Any slice of the order, in the order of the pages.
+        for (offset, limit) in [(0, 1), (2, 3), (4, 100), (8, 5)] {
+            let slice = fixture.range(distance, offset, limit);
+            assert_eq!(
+                slice.iter().map(|r| r.id).collect::<Vec<_>>(),
+                page_ids(&fixture, distance, offset, limit),
+                "distance {distance}, offset {offset}"
+            );
+        }
+        // Beyond the end and an empty range.
+        assert!(fixture.range(distance, 9, 10).is_empty());
+        assert!(fixture.range(distance, 1000, 10).is_empty());
+        assert!(fixture.range(distance, 0, 0).is_empty());
+        assert!(fixture.range(distance, u64::MAX, u64::MAX).is_empty());
+    }
+}
+
+#[test]
+fn without_an_index_the_ids_are_empty_and_nothing_is_created() {
+    let fixture = Fixture::new();
+    assert!(fixture.range(5, 0, 10).is_empty());
+    assert!(!fixture.cache.exists());
+}
+
+#[test]
+fn an_image_that_disappeared_is_skipped_from_the_ids() {
+    let fixture = Fixture::new();
+    let ids = sample(&fixture);
+    let before = fixture.range(5, 0, 100);
+    assert_eq!(before.len(), 9);
+    // The order is cached, then a row is deleted behind its back.
+    fixture.store().delete(&[ids[0]]).unwrap();
+    let after = fixture.range(5, 0, 100);
+    assert_eq!(after.len(), 8);
+    assert!(after.iter().all(|image| image.id != ids[0]));
+    // The other offsets are still positions of the cached order.
+    let from_one: Vec<i64> = before[1..]
+        .iter()
+        .map(|image| image.id)
+        .filter(|id| *id != ids[0])
+        .collect();
+    let served: Vec<i64> = fixture.range(5, 1, 100).iter().map(|r| r.id).collect();
+    assert_eq!(served, from_one);
+}
+
+#[test]
+fn the_ids_are_empty_when_the_epoch_moves_twice_and_wait_for_a_reset() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let calls = AtomicUsize::new(0);
+    let order_of = |rows: &[(i64, Option<u64>)], distance: u32| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        fixture.job.similarity().bump_epoch();
+        order(rows, distance)
+    };
+    let range = list_ids_using(&fixture.job, &fixture.cache, 5, 0, 100, &order_of).unwrap();
+    assert!(range.is_empty(), "no id of a previous epoch is served");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.range(5, 0, 100).len(), 9);
+
+    let guard = fixture.job.begin_reset(Duration::from_secs(5)).unwrap();
+    thread::scope(|scope| {
+        let query = scope.spawn(|| fixture.range(5, 0, 100));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!query.is_finished(), "the gate is closed during the reset");
+        drop(guard);
+        assert_eq!(query.join().unwrap().len(), 9);
+    });
+}
+
+#[test]
+fn a_reset_is_not_blocked_by_the_computation_of_the_ids() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let calls = AtomicUsize::new(0);
+    let order_of = |rows: &[(i64, Option<u64>)], distance: u32| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let guard = fixture
+                .job
+                .begin_reset(Duration::from_secs(5))
+                .expect("a reset does not wait for the computation of an order");
+            drop(guard);
+        }
+        order(rows, distance)
+    };
+    let range = list_ids_using(&fixture.job, &fixture.cache, 5, 0, 100, &order_of).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(range.len(), 9);
 }
 
 // --- Positions ------------------------------------------------------------------------------

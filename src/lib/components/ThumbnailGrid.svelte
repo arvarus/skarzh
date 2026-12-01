@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { t } from "#lib/i18n/index.ts";
+  import { t, tn } from "#lib/i18n/index.ts";
   import type { ImageRecord } from "#lib/library.ts";
   import {
     computeLayout,
     DEFAULT_GRID_CONFIG,
     isNavigationKey,
+    type NavigationKey,
     navigate,
     pageRows,
     rowItems,
@@ -23,7 +24,12 @@
     resetKey = 0,
     selected = null,
     revealKey = 0,
+    isSelected,
+    selectedCount = 0,
     onSelect,
+    onToggle,
+    onExtend,
+    onSelectAll,
     onOpen,
     config = DEFAULT_GRID_CONFIG,
   }: {
@@ -49,8 +55,22 @@
      * image moving in a refreshed list, does not scroll.
      */
     revealKey?: number;
-    /** An image was chosen: clicked, or Space on the active cell, or a move while `selected`. */
+    /**
+     * Whether the image at an index is part of the selection (read reactively). Without it only
+     * `selected` is marked. With several images selected `selected` is the anchor of the ranges
+     * (the cursor follows it), the marked cells are the ones this tells.
+     */
+    isSelected?: (index: number) => boolean;
+    /** Number of selected images: a live region announces it when several are selected. */
+    selectedCount?: number;
+    /** An image was chosen alone: clicked, or Space on the active cell, or a move while `selected`. */
     onSelect?: (index: number) => void;
+    /** Ctrl+click, or Ctrl+Space on the active cell: add the image to the selection or remove it. */
+    onToggle?: (index: number) => void;
+    /** Shift+click, or Shift+arrows: select the range from the anchor to the image. */
+    onExtend?: (index: number) => void;
+    /** Ctrl+A: select every image. */
+    onSelectAll?: () => void;
     /** An image was asked to be opened full screen: double-clicked, or Enter on the active cell. */
     onOpen?: (index: number) => void;
     config?: GridConfig;
@@ -173,8 +193,19 @@
     if (scroller) scrollTop = scroller.scrollTop;
   }
 
+  function moveCursor(key: NavigationKey, from: number): number {
+    const target = navigate(layout, from, key, pageRows(layout, height));
+    activeRaw = target;
+    reveal(target);
+    return target;
+  }
+
   function onkeydown(event: KeyboardEvent): void {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.altKey || event.metaKey) return;
+    if (event.ctrlKey) {
+      onctrlkeydown(event);
+      return;
+    }
     if ((event.key === "Enter" || event.key === " ") && count > 0) {
       event.preventDefault();
       // A held key repeats: the first press acts, the repeats must not select or open again.
@@ -185,12 +216,31 @@
     }
     if (!isNavigationKey(event.key) || count === 0) return;
     event.preventDefault();
+    if (event.shiftKey && selected !== null && selected < count) {
+      // Extends the range from the anchor (the selected image, which stays) to the cursor.
+      onExtend?.(moveCursor(event.key, active));
+      return;
+    }
     // With a selection the move starts from the selected image, wherever it is now.
     const from = selected !== null && selected < count ? selected : active;
-    const target = navigate(layout, from, event.key, pageRows(layout, height));
-    activeRaw = target;
-    reveal(target);
+    const target = moveCursor(event.key, from);
     if (selected !== null) onSelect?.(target);
+  }
+
+  // Ctrl+A selects everything, Ctrl+Space toggles the cell with the cursor, Ctrl+arrows move the
+  // cursor without changing the selection (so that Ctrl+Space can build a selection by keyboard).
+  function onctrlkeydown(event: KeyboardEvent): void {
+    if (count === 0) return;
+    if (event.key === "a" || event.key === "A") {
+      event.preventDefault();
+      if (!event.repeat) onSelectAll?.();
+    } else if (event.key === " ") {
+      event.preventDefault();
+      if (!event.repeat) onToggle?.(active);
+    } else if (isNavigationKey(event.key) && !event.shiftKey) {
+      event.preventDefault();
+      moveCursor(event.key, active);
+    }
   }
 
   function onfocus(): void {
@@ -206,7 +256,9 @@
     const index = cellIndexOf(event);
     if (index === null) return;
     activeRaw = index;
-    onSelect?.(index);
+    if (event.ctrlKey) onToggle?.(index);
+    else if (event.shiftKey && selected !== null) onExtend?.(index);
+    else onSelect?.(index);
   }
 
   // A double click is two clicks first: the image is already selected when it opens.
@@ -222,6 +274,7 @@
   bind:this={scroller}
   class="grid"
   role="grid"
+  aria-multiselectable="true"
   tabindex="0"
   aria-label={t("grid.label")}
   aria-rowcount={layout.rows}
@@ -252,7 +305,7 @@
             colIndex={(index % layout.columns) + 1}
             record={getItem(index)}
             active={index === active}
-            selected={index === selected}
+            selected={isSelected ? isSelected(index) : index === selected}
           />
         {/each}
       </div>
@@ -260,8 +313,22 @@
   </div>
 </div>
 
+<div class="visually-hidden" role="status" aria-live="polite">
+  {#if selectedCount >= 2}{tn("selection.count", selectedCount)}{/if}
+</div>
+
 <style>
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
   .grid {
+    user-select: none;
     flex: 1;
     min-height: 0;
     min-width: 0;

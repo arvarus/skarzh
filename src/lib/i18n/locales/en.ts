@@ -202,6 +202,17 @@ export const en = {
     "The preview could not be created. Check that the photo is still there and that the application data folder is accessible.",
   "panel.details": "Image details",
 
+  // Several images selected: summary in the side panel, announcement of the grid
+  "selection.count": {
+    one: "{count} image selected",
+    other: "{count} images selected",
+  },
+  "selection.panelLabel": "Selected images",
+  "selection.clear": "Clear the selection",
+  "selection.totalSize": "Total size: {size}",
+  "selection.hint":
+    "Ctrl+click adds or removes an image, Shift+click selects a range, Ctrl+A selects them all and Escape clears the selection.",
+
   // Full screen view
   "viewer.close": "Close the full screen view",
   "viewer.previous": "Previous image",

@@ -20,6 +20,7 @@ import {
   getLibraryStats,
   getPreview,
   getScanStatus,
+  listImageIds,
   listImages,
   onScanFailed,
   onScanFinished,
@@ -184,6 +185,36 @@ describe("command wrappers", () => {
     });
     invokeMock.mockResolvedValue(null);
     expect(await getImagePosition(8)).toBeNull();
+  });
+
+  it("listImageIds asks for a range of the order, with the distance for the similarity sort only", async () => {
+    invokeMock.mockResolvedValue([{ id: 3, size: 10 }]);
+    expect(await listImageIds()).toEqual([{ id: 3, size: 10 }]);
+    expect(invokeMock).toHaveBeenLastCalledWith("library_ids", {
+      sort: undefined,
+      offset: undefined,
+      limit: undefined,
+      similarityDistance: undefined,
+    });
+    await listImageIds({
+      sort: "dateTaken",
+      offset: 5,
+      limit: 7,
+      similarityDistance: 2,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_ids", {
+      sort: "dateTaken",
+      offset: 5,
+      limit: 7,
+      similarityDistance: undefined,
+    });
+    await listImageIds({ sort: "similarity", similarityDistance: 10 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_ids", {
+      sort: "similarity",
+      offset: undefined,
+      limit: undefined,
+      similarityDistance: 10,
+    });
   });
 
   it("the similarity levels are the documented Hamming distances", () => {

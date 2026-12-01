@@ -54,7 +54,7 @@
   class:skeleton={record === undefined}
   role="gridcell"
   aria-colindex={colIndex}
-  aria-selected={selected ? "true" : undefined}
+  aria-selected={selected ? "true" : "false"}
   aria-busy={record === undefined ? "true" : undefined}
   aria-label={record === undefined ? t("grid.cell.loading") : undefined}
   data-index={index}
