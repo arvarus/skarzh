@@ -13,26 +13,44 @@ function renderActions(
     count?: number;
     showSelect?: boolean;
     canCreate?: boolean;
+    tooLarge?: boolean;
     busy?: boolean;
     error?: AppError | null;
     onRename?: (name: string) => Promise<boolean>;
+    onDissolve?: () => Promise<boolean>;
+    /** Render inside a side panel with a heading, as in the screen. */
+    inPanel?: boolean;
   } = {},
 ) {
   const handlers = {
-    onCreate: vi.fn(),
-    onSelect: vi.fn(),
+    onCreate: vi.fn(async () => true),
+    onSelect: vi.fn(async () => true),
     onRename: props.onRename ?? vi.fn(async () => true),
-    onDissolve: vi.fn(),
+    onDissolve: props.onDissolve ?? vi.fn(async () => true),
+    onFocusLost: vi.fn(),
   };
+  const { inPanel, ...rest } = props;
+  let target: HTMLElement | undefined;
+  if (inPanel) {
+    const aside = document.createElement("aside");
+    aside.setAttribute("data-side-panel", "");
+    aside.innerHTML = "<h2 tabindex='-1'>Panel</h2><div></div>";
+    document.body.append(aside);
+    target = aside.querySelector("div")!;
+  }
   const result = render(ClusterActions, {
-    cluster: null,
-    count: 1,
-    showSelect: true,
-    canCreate: true,
-    busy: false,
-    error: null,
-    ...props,
-    ...handlers,
+    ...(target ? { target } : {}),
+    props: {
+      cluster: null,
+      count: 1,
+      showSelect: true,
+      canCreate: true,
+      tooLarge: false,
+      busy: false,
+      error: null,
+      ...rest,
+      ...handlers,
+    },
   });
   return { ...result, ...handlers };
 }
@@ -180,5 +198,153 @@ describe("renaming", () => {
     expect(screen.getByLabelText("Cluster name")).toBeInTheDocument();
     await view.rerender({ cluster: { id: 3, name: null } });
     expect(screen.queryByLabelText("Cluster name")).toBeNull();
+  });
+});
+
+describe("too many images", () => {
+  it("disables Create and says why, linked to the button", () => {
+    renderActions({ count: 100_001, tooLarge: true });
+    const create = screen.getByRole("button", { name: /Create a cluster/ });
+    expect(create).toBeDisabled();
+    const hint = screen.getByText(/at most 100.000 images/);
+    expect(create).toHaveAttribute("aria-describedby", hint.id);
+  });
+
+  it("has no hint when the selection fits", () => {
+    renderActions({ count: 5 });
+    const create = screen.getByRole("button", { name: /Create a cluster/ });
+    expect(create).not.toHaveAttribute("aria-describedby");
+    expect(create).toBeEnabled();
+  });
+});
+
+describe("announcements", () => {
+  it("has a live region before any message, and fills it when a command worked", async () => {
+    renderActions({ count: 3 });
+    const region = screen.getByRole("status");
+    expect(region).toHaveAttribute("aria-live", "polite");
+    expect(region).toHaveTextContent("");
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Create a cluster/ }),
+    );
+    await vi.waitFor(() =>
+      expect(region).toHaveTextContent("Cluster created from 3 images."),
+    );
+  });
+
+  it("announces a rename and a dissolve, in the same region", async () => {
+    renderActions({ cluster: { id: 1, name: null } });
+    const region = screen.getByRole("status");
+    await fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(region).toHaveTextContent("Cluster renamed."),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Dissolve" }));
+    await vi.waitFor(() =>
+      expect(region).toHaveTextContent(
+        "Cluster dissolved. The images stay in the library.",
+      ),
+    );
+  });
+
+  it("says nothing when the command failed", async () => {
+    renderActions({
+      cluster: { id: 1, name: null },
+      onDissolve: vi.fn(async () => false),
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Dissolve" }));
+    await Promise.resolve();
+    expect(screen.getByRole("status")).toHaveTextContent("");
+  });
+});
+
+describe("focus", () => {
+  it("goes to the field when renaming starts, with the text selected", async () => {
+    renderActions({ cluster: { id: 1, name: "Beach" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    const field =
+      await screen.findByLabelText<HTMLInputElement>("Cluster name");
+    await vi.waitFor(() => expect(field).toHaveFocus());
+    expect(field.selectionStart).toBe(0);
+    expect(field.selectionEnd).toBe(5);
+  });
+
+  it("links the hints to the field and to Dissolve", async () => {
+    renderActions({ cluster: { id: 1, name: null } });
+    const dissolve = screen.getByRole("button", { name: "Dissolve" });
+    expect(dissolve).toHaveAccessibleDescription(
+      "The images stay in the library; only the grouping goes.",
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    expect(
+      await screen.findByLabelText("Cluster name"),
+    ).toHaveAccessibleDescription(
+      "Leave it empty to use the automatic name (Cluster 1).",
+    );
+  });
+
+  it("goes back to the Rename button after Save, Cancel and Escape", async () => {
+    renderActions({ cluster: { id: 1, name: null } });
+    const rename = screen.getByRole("button", { name: "Rename" });
+    for (const close of ["save", "cancel", "escape"]) {
+      await fireEvent.click(rename);
+      const field = await screen.findByLabelText("Cluster name");
+      await vi.waitFor(() => expect(field).toHaveFocus());
+      if (close === "save") {
+        await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      } else if (close === "cancel") {
+        await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      } else {
+        await fireEvent.keyDown(field, { key: "Escape" });
+      }
+      await vi.waitFor(() => expect(rename).toHaveFocus());
+      expect(screen.queryByLabelText("Cluster name")).toBeNull();
+    }
+  });
+
+  it("stays in the field when the name could not be saved", async () => {
+    renderActions({
+      cluster: { id: 1, name: null },
+      onRename: vi.fn(async () => false),
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    const field = await screen.findByLabelText("Cluster name");
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await Promise.resolve();
+    expect(screen.getByLabelText("Cluster name")).toBe(field);
+  });
+
+  it("goes to the heading of the panel after Dissolve and after Create", async () => {
+    renderActions({ cluster: { id: 1, name: null }, inPanel: true });
+    await fireEvent.click(screen.getByRole("button", { name: "Dissolve" }));
+    const heading = screen.getByRole("heading", { name: "Panel" });
+    await vi.waitFor(() => expect(heading).toHaveFocus());
+
+    heading.blur();
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Create a cluster/ }),
+    );
+    await vi.waitFor(() => expect(heading).toHaveFocus());
+  });
+
+  it("goes to the grid when the panel has no heading", async () => {
+    const { onFocusLost } = renderActions({ cluster: { id: 1, name: null } });
+    await fireEvent.click(screen.getByRole("button", { name: "Dissolve" }));
+    await vi.waitFor(() => expect(onFocusLost).toHaveBeenCalledOnce());
+  });
+
+  it("keeps the focus where it is when a command failed", async () => {
+    const { onFocusLost } = renderActions({
+      cluster: { id: 1, name: null },
+      inPanel: true,
+      onDissolve: vi.fn(async () => false),
+    });
+    const dissolve = screen.getByRole("button", { name: "Dissolve" });
+    dissolve.focus();
+    await fireEvent.click(dissolve);
+    await Promise.resolve();
+    expect(dissolve).toHaveFocus();
+    expect(onFocusLost).not.toHaveBeenCalled();
   });
 });

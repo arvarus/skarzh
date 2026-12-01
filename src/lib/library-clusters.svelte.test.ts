@@ -111,10 +111,12 @@ beforeEach(() => {
         .slice(offset, offset + limit)
         .map(recordOf);
     },
-    library_get: (args) => {
-      const { id } = args as { id: number };
-      return id >= 0 && id < total ? recordOf(id) : null;
-    },
+    library_get: (args) =>
+      maybeHeld("library_get", () => {
+        failIfAsked("library_get");
+        const { id } = args as { id: number };
+        return id >= 0 && id < total ? recordOf(id) : null;
+      }),
     library_position: (args) => {
       const { id, sort } = args as { id: number; sort?: string };
       const index = orderOf(sort).indexOf(id);
@@ -126,9 +128,11 @@ beforeEach(() => {
         offset: number;
         limit: number;
       };
-      return orderOf(sort)
-        .slice(offset, offset + Math.min(limit, MAX_IDS_PAGE))
-        .map((id) => ({ id, size: sizeOf(id) }));
+      return maybeHeld("library_ids", () =>
+        orderOf(sort)
+          .slice(offset, offset + Math.min(limit, MAX_IDS_PAGE))
+          .map((id) => ({ id, size: sizeOf(id) })),
+      );
     },
     cluster_create: (args) =>
       maybeHeld("cluster_create", () => {
@@ -239,15 +243,20 @@ describe("creating a cluster from the selection", () => {
     view.destroy();
   });
 
-  it("refuses a selection the backend would refuse, without asking it", async () => {
+  it("does nothing for more images than a cluster holds, and says so for the screen", async () => {
     total = MAX_CLUSTER_IMAGES + 1;
     const view = await opened();
+    expect(view.selectionTooLargeForCluster).toBe(false);
     view.selectAll();
     await vi.advanceTimersByTimeAsync(10);
     expect(view.selection.count).toBe(MAX_CLUSTER_IMAGES + 1);
+    expect(view.selectionTooLargeForCluster).toBe(true);
     expect(await view.createCluster()).toBe(false);
     expect(calls("cluster_create")).toHaveLength(0);
-    expect(view.clusterError?.code).toBe("invalid_argument");
+    // Not a failure of the backend: the screen shows its own message.
+    expect(view.clusterError).toBeNull();
+    view.select(0);
+    expect(view.selectionTooLargeForCluster).toBe(false);
     view.destroy();
   });
 
@@ -610,6 +619,241 @@ describe("under the cluster sort", () => {
     expect(view.selectedIndex).toBe(0);
     expect(view.selectedRecord?.id).toBe(15);
     expect(view.selectedRecord?.clusterId).toBe(1);
+    view.destroy();
+  });
+});
+
+describe("a selection that already is a whole cluster", () => {
+  beforeEach(() => {
+    clusterOfImage = new Map([
+      [2, 1],
+      [3, 1],
+      [4, 1],
+      [9, 2],
+    ]);
+    clusterNames = new Map<number, string | null>([
+      [1, "Trio"],
+      [2, null],
+    ]);
+    nextCluster = 3;
+  });
+
+  it("is recognised for the only image of a cluster", async () => {
+    const view = await opened();
+    view.select(9);
+    await settle();
+    expect(view.selectionCluster).toEqual({ id: 2, name: null, size: 1 });
+    view.select(5);
+    expect(view.selectionCluster).toBeNull();
+    view.destroy();
+  });
+
+  it("is recognised for the members picked with a range, and not for a part of them", async () => {
+    const view = await opened();
+    view.select(2);
+    await settle();
+    // One image of three: not the cluster (and the cluster is only read once).
+    expect(view.selectionCluster).toBeNull();
+    view.selectRange(4);
+    await settle();
+    expect(ids(view)).toEqual([2, 3, 4]);
+    expect(view.selectionCluster).toEqual({ id: 1, name: "Trio", size: 3 });
+    expect(calls("cluster_members")).toHaveLength(1);
+
+    // One more image, or one less: no longer the cluster.
+    view.toggle(8);
+    await settle();
+    expect(view.selectionCluster).toBeNull();
+    // Back to the three images: the cluster again (read once more from the same answer).
+    view.toggle(8);
+    await settle();
+    expect(view.selectionCluster?.id).toBe(1);
+    expect(calls("cluster_members")).toHaveLength(1);
+    view.select(2);
+    view.selectRange(3);
+    await settle();
+    expect(ids(view)).toEqual([2, 3]);
+    expect(view.selectionCluster).toBeNull();
+    view.destroy();
+  });
+
+  it("is not a cluster when the right number of images are other images", async () => {
+    const view = await opened();
+    view.select(2);
+    view.toggle(3);
+    view.toggle(9);
+    await settle();
+    expect(view.selection.count).toBe(3);
+    expect(view.selectionCluster).toBeNull();
+    view.destroy();
+  });
+
+  it("is recognised again after the clusters changed", async () => {
+    const view = await opened();
+    view.select(2);
+    view.selectRange(4);
+    await settle();
+    expect(view.selectionCluster?.id).toBe(1);
+    // The cluster gains an image elsewhere: reading it again finds the selection is not it.
+    clusterOfImage.set(5, 1);
+    await view.renameCluster(1, "Quartet");
+    await settle();
+    view.select(2);
+    view.selectRange(4);
+    await settle();
+    expect(view.selectionCluster).toBeNull();
+    view.destroy();
+  });
+
+  it("gives the same cluster back, unchanged, when it is created again", async () => {
+    clusterNames.set(1, "Trio");
+    const view = await opened();
+    view.select(2);
+    view.selectRange(4);
+    await settle();
+    // The fake backend makes a new cluster, as an old one would: the view keeps its rule.
+    expect(view.selectionCluster?.name).toBe("Trio");
+    view.destroy();
+  });
+});
+
+describe("the buttons wait for the record of the panel to be read again", () => {
+  beforeEach(() => {
+    clusterOfImage = new Map([[2, 1]]);
+    clusterNames = new Map<number, string | null>([[1, null]]);
+    nextCluster = 2;
+  });
+
+  it("keeps clusterBusy until the focused image is read again, and refuses a second dissolve", async () => {
+    const view = await opened();
+    view.select(2);
+    view.pages.setWindow(60, 80); // the record is in a page that is no longer refreshed
+    await settle();
+    expect(view.selectedRecord?.clusterId).toBe(1);
+
+    holding.add("library_get");
+    const first = view.dissolveCluster(1);
+    await settle();
+    // The backend dissolved it; the record is being read again.
+    expect(calls("cluster_dissolve")).toHaveLength(1);
+    expect(view.clusterBusy).toBe(true);
+    expect(await view.dissolveCluster(1)).toBe(false);
+    expect(await view.renameCluster(1, "x")).toBe(false);
+
+    release("library_get");
+    expect(await first).toBe(true);
+    expect(view.clusterBusy).toBe(false);
+    expect(view.selectedRecord?.clusterId).toBeNull();
+    // A cluster that was dissolved is gone for good: no second request, no `cluster_not_found`.
+    expect(await view.dissolveCluster(1)).toBe(false);
+    expect(await view.selectCluster(1)).toBe(false);
+    expect(calls("cluster_dissolve")).toHaveLength(1);
+    expect(view.clusterError).toBeNull();
+    view.destroy();
+  });
+
+  it("holds the busy state through the refresh after a create too", async () => {
+    const view = await opened();
+    view.select(7);
+    view.pages.setWindow(60, 80);
+    await settle();
+    holding.add("library_get");
+    const done = view.createCluster();
+    await settle();
+    expect(view.clusterBusy).toBe(true);
+    expect(view.selectedRecord?.clusterId).toBeNull();
+    release("library_get");
+    expect(await done).toBe(true);
+    expect(view.clusterBusy).toBe(false);
+    expect(view.selectedRecord?.clusterId).toBe(2);
+    view.destroy();
+  });
+});
+
+describe("a selection replaced while a cluster is being made", () => {
+  it("is not marked as that cluster when a range answers first", async () => {
+    const view = await withThree();
+    holding.add("cluster_create");
+    holding.add("library_ids");
+    const done = view.createCluster();
+    view.selectAll(); // Ctrl+A: its ids come back before the cluster is made
+    await settle();
+    release("library_ids");
+    await settle();
+    expect(view.selection.count).toBe(100);
+    release("cluster_create");
+    expect(await done).toBe(true);
+    await settle();
+    expect(clusterOfImage.get(3)).toBe(1);
+    expect(view.selection.count).toBe(100);
+    expect(view.selectionCluster).toBeNull();
+    view.destroy();
+  });
+
+  it("is not marked as that cluster when a range of the backend was already in flight", async () => {
+    const view = await withThree();
+    holding.add("library_ids");
+    view.selectAll();
+    holding.add("cluster_create");
+    const done = view.createCluster(); // ids 2, 3, 4: the selection of this moment
+    release("library_ids");
+    await settle();
+    release("cluster_create");
+    expect(await done).toBe(true);
+    await settle();
+    expect(view.selection.count).toBe(100);
+    expect(view.selectionCluster).toBeNull();
+    view.destroy();
+  });
+});
+
+describe("the record of the focused image after a cluster change", () => {
+  beforeEach(() => {
+    clusterOfImage = new Map([[2, 1]]);
+    clusterNames = new Map<number, string | null>([[1, null]]);
+    nextCluster = 2;
+  });
+
+  it("is not overwritten by an outdated page at the next refresh", async () => {
+    const view = await opened();
+    view.select(2);
+    view.pages.setWindow(60, 80); // page 0 stays in memory but is not refreshed
+    await settle();
+    await view.dissolveCluster(1);
+    await settle();
+    expect(view.selectedRecord?.clusterId).toBeNull();
+    // Page 0 still says "in cluster 1" (it is outdated): a refresh must not bring that back.
+    expect(view.pages.get(2)?.clusterId).toBe(1);
+    total = 101;
+    await view.refreshStats(false);
+    await settle();
+    expect(view.selectedRecord?.clusterId).toBeNull();
+    view.destroy();
+  });
+
+  it("keeps the previous record when it cannot be read again, shows nothing, and tries at the next refresh", async () => {
+    const view = await opened();
+    view.select(2);
+    view.pages.setWindow(60, 80);
+    await settle();
+    failing.library_get = backendError("index_database", "raw text");
+    expect(await view.dissolveCluster(1)).toBe(true);
+    await settle();
+    expect(view.clusterBusy).toBe(false);
+    expect(view.clusterError).toBeNull();
+    expect(view.selectedRecord?.clusterId).toBe(1);
+
+    const reads = calls("library_get").length;
+    failing = {};
+    await view.refreshStats(false);
+    await settle();
+    expect(calls("library_get").length).toBeGreaterThan(reads);
+    expect(view.selectedRecord?.clusterId).toBeNull();
+    // Read again: not asked for again.
+    const after = calls("library_get").length;
+    await view.refreshStats(false);
+    await settle();
+    expect(calls("library_get").length).toBe(after);
     view.destroy();
   });
 });

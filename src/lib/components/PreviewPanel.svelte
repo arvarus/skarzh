@@ -50,7 +50,7 @@
 
 <aside class="panel" data-side-panel aria-label={t("panel.label")}>
   <header>
-    <h2 title={name || undefined}>
+    <h2 tabindex="-1" title={name || undefined}>
       {record ? name : t("panel.loadingDetails")}
     </h2>
     <button

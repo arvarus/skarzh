@@ -233,6 +233,15 @@ export const en = {
   "cluster.name.save": "Save",
   "cluster.name.cancel": "Cancel",
   "cluster.busy": "Working…",
+  "cluster.tooMany":
+    "A cluster holds at most {max} images: select fewer images to create one.",
+  "cluster.announce.created": {
+    one: "Cluster created from {count} image.",
+    other: "Cluster created from {count} images.",
+  },
+  "cluster.announce.renamed": "Cluster renamed.",
+  "cluster.announce.dissolved":
+    "Cluster dissolved. The images stay in the library.",
   "cluster.error.title": "The cluster could not be changed",
   "cluster.selected": "This cluster is selected.",
 

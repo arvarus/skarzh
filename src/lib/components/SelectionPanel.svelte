@@ -21,7 +21,7 @@
 
 <aside class="panel" data-side-panel aria-label={t("selection.panelLabel")}>
   <header>
-    <h2>{tn("selection.count", count)}</h2>
+    <h2 tabindex="-1">{tn("selection.count", count)}</h2>
     <button
       type="button"
       class="close"

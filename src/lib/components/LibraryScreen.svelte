@@ -105,15 +105,19 @@
   <ClusterActions
     {cluster}
     count={view.selection.count}
-    {showSelect}
-    canCreate={view.selection.count > 0 && (showSelect || cluster === null)}
+    showSelect={showSelect && view.selectionCluster === null}
+    canCreate={view.selection.count > 0 && view.selectionCluster === null}
+    tooLarge={view.selectionTooLargeForCluster}
     busy={view.clusterBusy}
     error={view.clusterError}
-    onCreate={() => void view.createCluster()}
-    onSelect={() => cluster && void view.selectCluster(cluster.id)}
+    onCreate={() => view.createCluster()}
+    onSelect={() =>
+      cluster ? view.selectCluster(cluster.id) : Promise.resolve(false)}
     onRename={(name) =>
       cluster ? view.renameCluster(cluster.id, name) : Promise.resolve(false)}
-    onDissolve={() => cluster && void view.dissolveCluster(cluster.id)}
+    onDissolve={() =>
+      cluster ? view.dissolveCluster(cluster.id) : Promise.resolve(false)}
+    onFocusLost={() => grid?.focus()}
   />
 {/snippet}
 
