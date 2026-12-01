@@ -5,6 +5,7 @@ import {
   DEFAULT_SIMILARITY_LEVEL,
   getLibraryStats,
   SIMILARITY_DISTANCES,
+  SIMILARITY_LEVELS,
   type ImageRecord,
   type ImageSort,
   type LibraryStats,
@@ -190,6 +191,8 @@ export class LibraryView {
    * change when that sort is active. Under another sort it is only remembered for later.
    */
   setSimilarityLevel(level: SimilarityLevel): void {
+    // Whatever the caller types say, the backend only ever gets one of the three distances.
+    if (!SIMILARITY_LEVELS.includes(level)) return;
     if (level === this.similarityLevel) return;
     this.similarityLevel = level;
     const active = this.pages.sort === "similarity";

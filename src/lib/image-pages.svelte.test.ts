@@ -88,6 +88,7 @@ describe("loading on demand", () => {
       sort: "path",
       offset: 200,
       limit: 100,
+      similarityDistance: 5,
     });
 
     requests.forEach((r) => r.resolve());
@@ -239,20 +240,16 @@ describe("sort change", () => {
 });
 
 describe("similarity distance", () => {
-  it("is sent with the similarity sort only", () => {
+  it("is given to every request (listImages only sends it for the similarity sort)", () => {
     const { pages, requests } = setup(1000);
     pages.setWindow(0, 50);
-    expect(requests[0].request.similarityDistance).toBeUndefined();
+    expect(requests[0].request.similarityDistance).toBe(5);
 
+    pages.setSimilarityDistance(2);
     pages.setSort("similarity");
     const request = requests[requests.length - 1].request;
     expect(request.sort).toBe("similarity");
-    expect(request.similarityDistance).toBe(5);
-
-    pages.setSort("dateTaken");
-    expect(
-      requests[requests.length - 1].request.similarityDistance,
-    ).toBeUndefined();
+    expect(request.similarityDistance).toBe(2);
   });
 
   it("drops the pages and loads the window again when it changes", async () => {

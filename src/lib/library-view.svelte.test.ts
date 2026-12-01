@@ -244,8 +244,9 @@ describe("sort", () => {
 });
 
 describe("similarity level", () => {
-  const lastList = () =>
-    invokeMock.mock.calls.filter(([c]) => c === "library_list").at(-1)?.[1];
+  const lists = () =>
+    invokeMock.mock.calls.filter(([c]) => c === "library_list");
+  const lastList = () => lists().at(-1)?.[1];
 
   it("starts at standard, and loads the similarity order with its distance", async () => {
     total = 60;
@@ -333,14 +334,37 @@ describe("similarity level", () => {
     view.pages.setWindow(0, 10);
     await settle();
 
+    const before = lists().length;
     total = 60;
     bus.emit("scan://progress", { phase: "indexing", done: 5, total: 60 });
     await vi.advanceTimersByTimeAsync(1100);
 
     expect(view.total).toBe(60);
+    // The pages were reloaded because of the progress, with the same order.
+    expect(lists().length).toBeGreaterThan(before);
     expect(lastList()).toEqual(
       expect.objectContaining({ sort: "similarity", similarityDistance: 2 }),
     );
+    view.destroy();
+  });
+
+  it("ignores a level that is not one of the three", async () => {
+    total = 60;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.setSort("similarity");
+    view.pages.setWindow(0, 10);
+    await settle();
+    const generation = view.generation;
+    const calls = lists().length;
+
+    view.setSimilarityLevel("huge" as never);
+
+    expect(view.similarityLevel).toBe("standard");
+    expect(view.pages.similarityDistance).toBe(5);
+    expect(view.generation).toBe(generation);
+    await settle();
+    expect(lists().length).toBe(calls);
     view.destroy();
   });
 

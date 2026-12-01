@@ -246,14 +246,13 @@ export class ImagePages {
     const epoch = this.#epoch;
     const token: Token = { epoch };
     this.#inflight.set(page, token);
+    // `listImages` only sends the distance for the `similarity` sort.
     const request: PageRequest = {
       sort: this.sort,
       offset: page * this.pageSize,
       limit: this.pageSize,
+      similarityDistance: this.similarityDistance,
     };
-    if (this.sort === "similarity") {
-      request.similarityDistance = this.similarityDistance;
-    }
     // A fetcher that throws synchronously is a failed request like any other.
     let result: Promise<ImageRecord[]>;
     try {
