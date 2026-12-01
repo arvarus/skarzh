@@ -88,6 +88,7 @@ describe("loading on demand", () => {
       sort: "path",
       offset: 200,
       limit: 100,
+      similarityDistance: 5,
     });
 
     requests.forEach((r) => r.resolve());
@@ -235,6 +236,151 @@ describe("sort change", () => {
     const calls = fetchPage.mock.calls.length;
     pages.setSort("path");
     expect(fetchPage.mock.calls.length).toBe(calls);
+  });
+});
+
+describe("similarity distance", () => {
+  it("is given to every request (listImages only sends it for the similarity sort)", () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    expect(requests[0].request.similarityDistance).toBe(5);
+
+    pages.setSimilarityDistance(2);
+    pages.setSort("similarity");
+    const request = requests[requests.length - 1].request;
+    expect(request.sort).toBe("similarity");
+    expect(request.similarityDistance).toBe(2);
+  });
+
+  it("drops the pages and loads the window again when it changes", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setSort("similarity");
+    pages.setWindow(0, 50);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(0)).toBeDefined();
+    const count = requests.length;
+    const version = pages.version;
+
+    pages.setSimilarityDistance(10);
+
+    expect(pages.similarityDistance).toBe(10);
+    expect(pages.get(0)).toBeUndefined();
+    expect(pages.version).toBeGreaterThan(version);
+    expect(
+      requests.slice(count).map((r) => r.request.similarityDistance),
+    ).toEqual([10, 10]);
+  });
+
+  it("ignores the answer of a request made for the previous distance", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setSort("similarity");
+    pages.setWindow(0, 50);
+    const stale = requests.slice(0, 2);
+
+    pages.setSimilarityDistance(2);
+    stale[0].resolve([record(900), record(901)]);
+    stale[1].reject(backendError("io"));
+    await flush();
+    expect(pages.get(0)).toBeUndefined();
+    expect(pages.loadError).toBeNull();
+
+    requests.slice(2).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(0)?.id).toBe(0);
+  });
+
+  it("is only remembered under another sort", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    const count = requests.length;
+
+    pages.setSimilarityDistance(10);
+
+    expect(pages.get(0)).toBeDefined();
+    expect(requests).toHaveLength(count);
+    pages.setSort("similarity");
+    expect(requests[requests.length - 1].request.similarityDistance).toBe(10);
+  });
+
+  it("does nothing when the distance does not change", () => {
+    const { pages, requests } = setup(1000);
+    pages.setSort("similarity");
+    pages.setWindow(0, 50);
+    const count = requests.length;
+    pages.setSimilarityDistance(5);
+    expect(requests).toHaveLength(count);
+  });
+
+  it("is kept by an invalidation", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setSort("similarity");
+    pages.setSimilarityDistance(2);
+    pages.setWindow(0, 50);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+
+    pages.invalidate();
+
+    expect(requests.map((r) => r.request.similarityDistance)).toEqual([2, 2]);
+  });
+});
+
+describe("short pages", () => {
+  it("keeps what it got, leaves the rest empty and does not ask again by itself", async () => {
+    const { pages, requests, fetchPage } = setup(300);
+    pages.setSort("similarity");
+    pages.setWindow(0, 50);
+    // 5 images vanished since the order was made: the page has 95 records instead of 100.
+    requests[0].resolve(Array.from({ length: 95 }, (_, i) => record(i)));
+    requests[1].resolve();
+    await flush();
+
+    expect(pages.get(94)?.id).toBe(94);
+    expect(pages.get(95)).toBeUndefined();
+    expect(pages.get(99)).toBeUndefined();
+    expect(pages.loadError).toBeNull();
+    await flush();
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    expect(pages.pendingRequests).toBe(0);
+  });
+
+  it("fills the page at the next invalidation", async () => {
+    const { pages, requests } = setup(300);
+    pages.setSort("similarity");
+    pages.setWindow(0, 50);
+    requests[0].resolve(Array.from({ length: 95 }, (_, i) => record(i)));
+    requests[1].resolve();
+    await flush();
+    const before = pages.get(10)!;
+
+    pages.invalidate();
+    requests.slice(2).forEach((r) => r.resolve());
+    await flush();
+
+    expect(pages.get(99)?.id).toBe(99);
+    expect(pages.get(10)).toBe(before);
+  });
+
+  it("copes with a page that shrinks, and with an empty one", async () => {
+    const { pages, requests } = setup(300);
+    pages.setSort("similarity");
+    pages.setWindow(0, 50);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(99)).toBeDefined();
+
+    pages.invalidate();
+    requests[0].resolve([record(0), record(1)]);
+    requests[1].resolve([]);
+    await flush();
+
+    expect(pages.get(1)?.id).toBe(1);
+    expect(pages.get(2)).toBeUndefined();
+    expect(pages.get(100)).toBeUndefined();
+    expect(pages.pendingRequests).toBe(0);
   });
 });
 
@@ -467,5 +613,22 @@ describe("default fetcher", () => {
     });
     expect(pages.get(4)?.id).toBe(4);
     expect(pages.get(5)).toBeUndefined();
+  });
+
+  it("sends the distance with the similarity sort only", async () => {
+    routeInvoke(invokeMock, { library_list: () => [record(0)] });
+    const pages = new ImagePages({ pageSize: 300 });
+    pages.setTotal(1);
+    pages.setSort("similarity");
+    pages.setSimilarityDistance(10);
+    pages.setWindow(0, 1);
+    await flush();
+
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: "similarity",
+      offset: 0,
+      limit: 300,
+      similarityDistance: 10,
+    });
   });
 });

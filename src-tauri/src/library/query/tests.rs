@@ -48,7 +48,7 @@ fn data(path: &str, date: Option<&str>, hash: Option<u64>, thumb: Option<&str>) 
 fn without_an_index_everything_is_empty_and_nothing_is_created() {
     let fixture = Fixture::new();
     assert_eq!(stats(&fixture.cache).unwrap(), Counts::default());
-    let page = list(&fixture.cache, &fixture.thumbnails, Sort::Path, 0, 10).unwrap();
+    let page = list(&fixture.cache, &fixture.thumbnails, SortKey::Path, 0, 10).unwrap();
     assert!(page.is_empty());
     assert_eq!(get(&fixture.cache, &fixture.thumbnails, 1).unwrap(), None);
     assert!(duplicate_groups(&fixture.cache, None).unwrap().is_empty());
@@ -98,17 +98,17 @@ fn lists_pages_in_the_requested_order() {
             .collect()
     };
     assert_eq!(
-        paths(Sort::Path, 0, 10),
+        paths(SortKey::Path, 0, 10),
         [r"C:\a.jpg", r"C:\b.jpg", r"C:\c.jpg"]
     );
     assert_eq!(
-        paths(Sort::DateTaken, 0, 10),
+        paths(SortKey::DateTaken, 0, 10),
         [r"C:\b.jpg", r"C:\a.jpg", r"C:\c.jpg"]
     );
-    assert_eq!(paths(Sort::Path, 1, 1), [r"C:\b.jpg"]);
-    assert_eq!(paths(Sort::Path, 2, 10), [r"C:\c.jpg"]);
-    assert!(paths(Sort::Path, 3, 10).is_empty());
-    assert!(paths(Sort::Path, 0, 0).is_empty());
+    assert_eq!(paths(SortKey::Path, 1, 1), [r"C:\b.jpg"]);
+    assert_eq!(paths(SortKey::Path, 2, 10), [r"C:\c.jpg"]);
+    assert!(paths(SortKey::Path, 3, 10).is_empty());
+    assert!(paths(SortKey::Path, 0, 0).is_empty());
 }
 
 #[test]
@@ -123,12 +123,19 @@ fn the_page_size_is_capped() {
             Ok(())
         })
         .unwrap();
-    let page = list(&fixture.cache, &fixture.thumbnails, Sort::Path, 0, 50_000).unwrap();
+    let page = list(
+        &fixture.cache,
+        &fixture.thumbnails,
+        SortKey::Path,
+        0,
+        50_000,
+    )
+    .unwrap();
     assert_eq!(page.len() as u64, MAX_PAGE_SIZE);
     let rest = list(
         &fixture.cache,
         &fixture.thumbnails,
-        Sort::Path,
+        SortKey::Path,
         MAX_PAGE_SIZE,
         u64::MAX,
     )
@@ -172,7 +179,7 @@ fn an_image_gets_the_absolute_path_of_its_thumbnail() {
     );
     assert!(PathBuf::from(view.thumbnail_path.unwrap()).is_absolute());
 
-    let page = list(&fixture.cache, &fixture.thumbnails, Sort::Path, 0, 10).unwrap();
+    let page = list(&fixture.cache, &fixture.thumbnails, SortKey::Path, 0, 10).unwrap();
     assert!(page[0].thumbnail_path.is_some());
     assert_eq!(page[1].thumbnail_path, None);
     assert_eq!(

@@ -26,6 +26,7 @@ use crate::library::job::{
 };
 use crate::library::preview::{self, PreviewError};
 use crate::library::query::{self, ImageView, QueryError, Sort};
+use crate::library::similarity;
 use crate::library::{Counts, LibraryError, Options};
 use crate::session::{ErrorContext, Session, SessionConfig, SessionError, serialize_error};
 
@@ -161,18 +162,33 @@ pub fn stats_in(job: &LibraryJob, dirs: &Dirs) -> Result<Counts, CommandError> {
     Ok(query::stats(&dirs.cache)?)
 }
 
+/// A page of images. `similarity_distance` (0 to 64, default 5, `invalid_argument` otherwise) is
+/// only read for [`Sort::Similarity`], which takes the gate itself (see
+/// [`similarity::list_page`]); the other sorts hold it for the whole read.
 pub fn list_in(
     job: &LibraryJob,
     dirs: &Dirs,
     sort: Sort,
     offset: u64,
     limit: u64,
+    similarity_distance: Option<i64>,
 ) -> Result<Vec<ImageView>, CommandError> {
+    let Some(key) = sort.sql_key() else {
+        let distance = query::parse_distance("similarityDistance", similarity_distance)?;
+        return Ok(similarity::list_page(
+            job,
+            &dirs.cache,
+            &dirs.thumbnails,
+            distance,
+            offset,
+            limit,
+        )?);
+    };
     let _access = job.read_access();
     Ok(query::list(
         &dirs.cache,
         &dirs.thumbnails,
-        sort,
+        key,
         offset,
         limit,
     )?)
@@ -268,7 +284,10 @@ pub async fn library_stats(
     blocking(move || stats_in(&job, &dirs)).await
 }
 
-/// A page of images, `sort` being `path` (default) or `dateTaken`; at most 1000 per call.
+/// A page of images, `sort` being `path` (default), `dateTaken` or `similarity`; at most 1000 per
+/// call. `similarityDistance` (0 to 64, default 5) is the Hamming distance under which two images
+/// count as similar, only used by the `similarity` sort (near-duplicates grouped first, see
+/// [`similarity`]); a page of that sort can be shorter than `limit` while a scan runs.
 #[tauri::command]
 pub async fn library_list(
     session: State<'_, SessionState>,
@@ -276,6 +295,7 @@ pub async fn library_list(
     sort: Option<Sort>,
     offset: Option<u64>,
     limit: Option<u64>,
+    similarity_distance: Option<i64>,
 ) -> Result<Vec<ImageView>, CommandError> {
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
@@ -286,6 +306,7 @@ pub async fn library_list(
             sort.unwrap_or(Sort::Path),
             offset.unwrap_or(0),
             limit.unwrap_or(query::MAX_PAGE_SIZE),
+            similarity_distance,
         )
     })
     .await

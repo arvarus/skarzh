@@ -2,10 +2,14 @@ import { ImagePages, type ImagePagesOptions } from "./image-pages.svelte";
 import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
 import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
 import {
+  DEFAULT_SIMILARITY_LEVEL,
   getLibraryStats,
+  SIMILARITY_DISTANCES,
+  SIMILARITY_LEVELS,
   type ImageRecord,
   type ImageSort,
   type LibraryStats,
+  type SimilarityLevel,
 } from "./library";
 import { ScanState } from "./scan-state.svelte";
 import { toAppError, type AppError } from "./session";
@@ -36,6 +40,10 @@ export interface LibraryViewOptions {
  * The full screen view (`viewer`) shows the selected image: opening it selects the image, moving
  * in it moves the selection, closing it keeps the selection (the panel stays); dropping the
  * selection closes it.
+ *
+ * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
+ * level is kept for the life of the screen. Changing the sort, or the level while the sort is
+ * `similarity`, drops the pages, the selection and the scroll position.
  */
 export class LibraryView {
   readonly scan: ScanState;
@@ -48,6 +56,9 @@ export class LibraryView {
   statsError = $state.raw<AppError | null>(null);
   /** Changes with the sort: the grid goes back to its top when it does. */
   generation = $state(0);
+
+  /** Level of the `similarity` sort; only used while that sort is active. */
+  similarityLevel = $state<SimilarityLevel>(DEFAULT_SIMILARITY_LEVEL);
 
   /** Position (in the sorted list) of the image the side panel shows, `null` without panel. */
   #selected = $state<number | null>(null);
@@ -173,5 +184,22 @@ export class LibraryView {
     this.pages.setSort(sort);
     this.clearSelection();
     this.generation++;
+  }
+
+  /**
+   * Changes how close two images must be to be grouped by the `similarity` sort, like a sort
+   * change when that sort is active. Under another sort it is only remembered for later.
+   */
+  setSimilarityLevel(level: SimilarityLevel): void {
+    // Whatever the caller types say, the backend only ever gets one of the three distances.
+    if (!SIMILARITY_LEVELS.includes(level)) return;
+    if (level === this.similarityLevel) return;
+    this.similarityLevel = level;
+    const active = this.pages.sort === "similarity";
+    this.pages.setSimilarityDistance(SIMILARITY_DISTANCES[level]);
+    if (active) {
+      this.clearSelection();
+      this.generation++;
+    }
   }
 }

@@ -41,6 +41,7 @@ use serde::Serialize;
 use super::error::LibraryError;
 use super::memory::{self, MemoryLimiter};
 use super::pipeline::{self, Options, Summary};
+use super::similarity::SimilarityCache;
 use super::{CancelToken, Phase, Progress};
 
 /// At most one progress event per this interval (about ten per second).
@@ -191,6 +192,30 @@ impl Throttle {
     }
 }
 
+/// Tells which progress reports follow a batch commit (the only ones after which the rows
+/// differ): the indexing reports whose `done` is above the one of the first indexing report, which
+/// only counts the unchanged files. The scanning reports and that first report change nothing, so
+/// a rescan of an unchanged library does not invalidate anything.
+#[derive(Debug, Default)]
+struct CommitDetector {
+    first_indexing_done: Option<u64>,
+}
+
+impl CommitDetector {
+    fn is_commit(&mut self, progress: &Progress) -> bool {
+        if progress.phase != Phase::Indexing {
+            return false;
+        }
+        match self.first_indexing_done {
+            None => {
+                self.first_indexing_done = Some(progress.done);
+                false
+            }
+            Some(first) => progress.done > first,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct State {
     status: ScanStatus,
@@ -211,6 +236,9 @@ struct Shared {
     /// Cancelled by a reset (before it waits for the queries) so that a preview being generated
     /// gives up at once instead of making the reset wait; replaced once the reset is over.
     preview_cancel: Mutex<CancelToken>,
+    /// The orders of the similarity sort and their generation, bumped when the rows may have
+    /// changed (see the module doc of [`similarity`](super::similarity)).
+    similarity: SimilarityCache,
 }
 
 impl Shared {
@@ -256,6 +284,7 @@ impl LibraryJob {
                 gate: RwLock::new(()),
                 limiter: Arc::new(MemoryLimiter::new(memory::default_budget())),
                 preview_cancel: Mutex::new(CancelToken::new()),
+                similarity: SimilarityCache::new(),
             }),
         }
     }
@@ -321,6 +350,7 @@ impl LibraryJob {
         let mut state = self.shared.lock();
         if !state.blocked && !matches!(state.status, ScanStatus::Running { .. }) {
             state.status = ScanStatus::Idle;
+            self.shared.similarity.bump_epoch();
         }
     }
 
@@ -331,6 +361,13 @@ impl LibraryJob {
             .gate
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The cache of the similarity orders. Its epoch and generation are bumped when a job ends,
+    /// when a session is reset or marked idle, and its generation (lazily throttled) from the
+    /// progress reports that follow a batch commit while a job runs.
+    pub fn similarity(&self) -> &SimilarityCache {
+        &self.shared.similarity
     }
 
     /// The memory limiter of the full-size decodes: the scans started by [`start`](Self::start)
@@ -363,6 +400,8 @@ impl LibraryJob {
             .gate
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        // No query reads the index any more: what was computed from it is out of date.
+        self.shared.similarity.bump_epoch();
         let mut state = self.shared.lock();
         state.blocked = true;
         if let Some(cancel) = &state.cancel {
@@ -408,6 +447,8 @@ impl Drop for ResetGuard<'_> {
         state.blocked = false;
         state.cancel = None;
         state.status = ScanStatus::Idle;
+        // The session directory is gone (or kept, after a failed deletion): start over.
+        self.shared.similarity.bump_epoch();
         self.shared.renew_preview_token();
         self.shared.changed.notify_all();
     }
@@ -416,6 +457,7 @@ impl Drop for ResetGuard<'_> {
 /// The body of the job thread.
 fn run_job(shared: &Shared, request: &ScanRequest, cancel: &CancelToken, sink: &EventSink) {
     let mut throttle = Throttle::new(PROGRESS_INTERVAL);
+    let mut commits = CommitDetector::default();
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         pipeline::run_in_dirs(
             &request.inputs,
@@ -429,6 +471,9 @@ fn run_job(shared: &Shared, request: &ScanRequest, cancel: &CancelToken, sink: &
                 } = &mut shared.lock().status
                 {
                     *latest = Some(progress);
+                }
+                if commits.is_commit(&progress) {
+                    shared.similarity.note_progress(Instant::now());
                 }
                 for report in throttle.push(progress, Instant::now()) {
                     sink(ScanEvent::Progress(report));
@@ -475,6 +520,10 @@ fn run_job(shared: &Shared, request: &ScanRequest, cancel: &CancelToken, sink: &
             )
         }
     };
+
+    // The rows changed (also when the job stopped early, and the pruning has no report): the
+    // orders computed so far are out of date. Before the status, so whoever reacts to it sees it.
+    shared.similarity.bump_epoch();
 
     // Publish the final status first, so that a listener that reacts to the event sees it, then
     // emit. A reset waits for this thread to return, so the event is never sent after it.

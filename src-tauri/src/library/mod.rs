@@ -22,6 +22,7 @@
 //!   progress reporting.
 //! - [`job`]: runs the pipeline in the background, one job at a time, with a status, throttled
 //!   progress events and a safe way to cancel it before a session reset.
+//! - [`similarity`]: the order that puts near-duplicates next to each other, and the cache of it.
 //! - [`query`]: the reads behind the commands (statistics, pages of images with their thumbnail
 //!   path, duplicate groups) on short-lived read-only connections.
 //!
@@ -54,6 +55,7 @@ pub mod preview;
 pub mod query;
 pub mod ram;
 pub mod scan;
+pub mod similarity;
 pub mod thumbnail;
 
 #[cfg(test)]

@@ -144,7 +144,7 @@ fn scans_the_inputs_of_the_session_and_the_queries_see_the_result() {
     let counts = stats_in(&fixture.job, &dirs).unwrap();
     assert_eq!((counts.total, counts.failed, counts.hashed), (6, 0, 6));
 
-    let page = list_in(&fixture.job, &dirs, Sort::Path, 0, 4).unwrap();
+    let page = list_in(&fixture.job, &dirs, Sort::Path, 0, 4, None).unwrap();
     assert_eq!(page.len(), 4);
     assert!(page[0].record.data.path.ends_with("img000.jpg"));
     for view in &page {
@@ -191,7 +191,7 @@ fn a_scan_cannot_start_twice_at_once() {
     // The queries work while the job is running.
     let dirs = fixture.dirs();
     stats_in(&fixture.job, &dirs).unwrap();
-    list_in(&fixture.job, &dirs, Sort::DateTaken, 0, 10).unwrap();
+    list_in(&fixture.job, &dirs, Sort::DateTaken, 0, 10, None).unwrap();
     hold.release.send(()).unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
 }
@@ -205,7 +205,7 @@ fn the_queries_of_a_session_without_an_index_are_empty() {
     let dirs = fixture.dirs();
     assert_eq!(stats_in(&fixture.job, &dirs).unwrap(), Counts::default());
     assert!(
-        list_in(&fixture.job, &dirs, Sort::Path, 0, 10)
+        list_in(&fixture.job, &dirs, Sort::Path, 0, 10, None)
             .unwrap()
             .is_empty()
     );
@@ -223,7 +223,7 @@ fn the_queries_after_a_reset_are_empty_and_recreate_nothing() {
     reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
     assert_eq!(stats_in(&fixture.job, &dirs).unwrap(), Counts::default());
     assert!(
-        list_in(&fixture.job, &dirs, Sort::Path, 0, 10)
+        list_in(&fixture.job, &dirs, Sort::Path, 0, 10, None)
             .unwrap()
             .is_empty()
     );
@@ -238,7 +238,7 @@ fn scanned(images: u64) -> (Fixture, Vec<i64>) {
     fixture.create();
     fixture.start().unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
-    let ids = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 100)
+    let ids = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 100, None)
         .unwrap()
         .iter()
         .map(|view| view.record.id)
@@ -333,7 +333,7 @@ fn a_reset_cancels_a_preview_that_waits_for_memory() {
     fixture.create();
     fixture.start().unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
-    let id = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1).unwrap()[0]
+    let id = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1, None).unwrap()[0]
         .record
         .id;
     preview_in(&fixture.job, &fixture.dirs(), id).unwrap();
@@ -564,4 +564,151 @@ fn payloads_are_the_documented_ones() {
         failed,
         serde_json::json!({ "code": "io", "message": "disk" })
     );
+}
+
+// --- Similarity sort ------------------------------------------------------------------------
+
+/// Names of the images of a similarity page, in order.
+fn similar_names(fixture: &Fixture, offset: u64, limit: u64, distance: Option<i64>) -> Vec<String> {
+    list_in(
+        &fixture.job,
+        &fixture.dirs(),
+        Sort::Similarity,
+        offset,
+        limit,
+        distance,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|view| {
+        Path::new(&view.record.data.path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    })
+    .collect()
+}
+
+/// Three different pictures, a copy of the first one, a copy of the second one that sorts last,
+/// and a file that is not an image (no hash).
+fn similarity_fixture() -> Fixture {
+    let fixture = Fixture::new(3);
+    let photos = fixture.tmp.path().join("photos");
+    write_jpeg(&photos.join("copy-of-img000.jpg"), &blob_image(64, 48, 1));
+    write_jpeg(
+        &photos.join("zz-copy-of-img001.jpg"),
+        &blob_image(64, 48, 2),
+    );
+    fs::write(photos.join("aa-broken.jpg"), b"not a jpeg").unwrap();
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    fixture
+}
+
+const SIMILAR_ORDER: [&str; 6] = [
+    "copy-of-img000.jpg",
+    "img000.jpg",
+    "img001.jpg",
+    "zz-copy-of-img001.jpg",
+    "img002.jpg",
+    "aa-broken.jpg",
+];
+
+#[test]
+fn the_similarity_sort_groups_the_copies_and_puts_unhashed_images_last() {
+    let fixture = similarity_fixture();
+    assert_eq!(similar_names(&fixture, 0, 100, None), SIMILAR_ORDER);
+    assert_eq!(similar_names(&fixture, 0, 100, Some(0)), SIMILAR_ORDER);
+    // Pages cut the groups anywhere without losing or repeating an image.
+    let mut paged = similar_names(&fixture, 0, 2, Some(5));
+    paged.extend(similar_names(&fixture, 2, 3, Some(5)));
+    paged.extend(similar_names(&fixture, 5, 3, Some(5)));
+    assert_eq!(paged, SIMILAR_ORDER);
+    // The other sorts are untouched: by path, the broken file comes first.
+    let by_path = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1, None).unwrap();
+    assert!(by_path[0].record.data.path.ends_with("aa-broken.jpg"));
+}
+
+#[test]
+fn the_similarity_distance_is_checked_only_for_the_similarity_sort() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    for distance in [-1, 65, i64::MAX] {
+        assert_eq!(
+            error_code(list_in(
+                &fixture.job,
+                &dirs,
+                Sort::Similarity,
+                0,
+                10,
+                Some(distance)
+            )),
+            "invalid_argument"
+        );
+        // Ignored by the other sorts.
+        assert_eq!(
+            list_in(&fixture.job, &dirs, Sort::Path, 0, 10, Some(distance))
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+    assert_eq!(similar_names(&fixture, 0, 10, Some(64)).len(), 6);
+}
+
+#[test]
+fn the_similarity_order_follows_a_new_scan_and_a_reset() {
+    let fixture = similarity_fixture();
+    assert_eq!(similar_names(&fixture, 0, 100, None), SIMILAR_ORDER);
+    let generation = fixture.job.similarity().generation();
+
+    // A new copy of the third picture, found by the next scan: it joins the order at the end of
+    // the job, without anybody having to ask for it.
+    write_jpeg(
+        &fixture
+            .tmp
+            .path()
+            .join("photos")
+            .join("a-copy-of-img002.jpg"),
+        &blob_image(64, 48, 3),
+    );
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert!(fixture.job.similarity().generation() > generation);
+    assert_eq!(
+        similar_names(&fixture, 0, 100, None),
+        [
+            "a-copy-of-img002.jpg",
+            "img002.jpg",
+            "copy-of-img000.jpg",
+            "img000.jpg",
+            "img001.jpg",
+            "zz-copy-of-img001.jpg",
+            "aa-broken.jpg"
+        ]
+    );
+
+    // A reset forgets everything: nothing is served from the cache, nothing is recreated.
+    let generation = fixture.job.similarity().generation();
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+    assert!(fixture.job.similarity().generation() > generation);
+    assert!(similar_names(&fixture, 0, 100, None).is_empty());
+    assert!(!fixture.session_dir().exists());
+}
+
+#[test]
+fn a_reset_does_not_wait_for_an_order_being_computed() {
+    let fixture = similarity_fixture();
+    // The computation of an order runs outside the gate: a reset in the middle is not blocked.
+    let result = thread::scope(|scope| {
+        let query = scope.spawn(|| similar_names(&fixture, 0, 100, Some(3)));
+        let reset = reset_session(&fixture.session, &fixture.job, Duration::from_secs(10));
+        query.join().unwrap();
+        reset
+    });
+    result.unwrap();
+    assert!(!fixture.session_dir().exists());
+    assert!(similar_names(&fixture, 0, 100, Some(3)).is_empty());
 }

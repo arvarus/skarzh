@@ -12,6 +12,8 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
 import { backendError, routeInvoke } from "../test/backend";
 import {
   cancelScan,
+  DEFAULT_MAX_DISTANCE,
+  DEFAULT_SIMILARITY_LEVEL,
   getDuplicateGroups,
   getImage,
   getLibraryStats,
@@ -22,6 +24,8 @@ import {
   onScanFinished,
   onScanProgress,
   previewUrl,
+  SIMILARITY_DISTANCES,
+  SIMILARITY_LEVELS,
   startScan,
   thumbnailUrl,
   type ImageRecord,
@@ -131,6 +135,38 @@ describe("command wrappers", () => {
       offset: 100,
       limit: 50,
     });
+  });
+
+  it("listImages sends similarityDistance only for the similarity sort", async () => {
+    invokeMock.mockResolvedValue([image]);
+    await listImages({
+      sort: "similarity",
+      offset: 0,
+      limit: 10,
+      similarityDistance: 2,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: "similarity",
+      offset: 0,
+      limit: 10,
+      similarityDistance: 2,
+    });
+    for (const sort of ["path", "dateTaken", undefined] as const) {
+      await listImages({ sort, similarityDistance: 2 });
+      const [, args] = invokeMock.mock.lastCall as [
+        string,
+        { similarityDistance?: number },
+      ];
+      expect(args.similarityDistance).toBeUndefined();
+    }
+  });
+
+  it("the similarity levels are the documented Hamming distances", () => {
+    expect(SIMILARITY_DISTANCES).toEqual({ strict: 2, standard: 5, wide: 10 });
+    expect(SIMILARITY_LEVELS).toEqual(["strict", "standard", "wide"]);
+    expect(SIMILARITY_DISTANCES[DEFAULT_SIMILARITY_LEVEL]).toBe(
+      DEFAULT_MAX_DISTANCE,
+    );
   });
 
   it("never sends a path to the backend", async () => {

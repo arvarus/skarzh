@@ -288,6 +288,135 @@ fn a_scan_with_its_own_budget_does_not_use_the_shared_limiter() {
 }
 
 #[test]
+fn the_similarity_generation_moves_when_a_job_ends_and_when_a_session_is_reset() {
+    let fixture = Fixture::new(3);
+    let job = LibraryJob::new();
+    let initial = job.similarity().generation();
+
+    job.start(fixture.request(), Recorder::default().sink())
+        .unwrap();
+    wait_for(&job, is_over);
+    let after_scan = job.similarity().generation();
+    assert!(after_scan > initial);
+
+    // A cancelled job and a failed one end the same way.
+    let (sink, hold) = holding_sink(&Recorder::default());
+    job.start(fixture.request(), sink).unwrap();
+    hold.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    job.cancel();
+    hold.release();
+    wait_for(&job, is_over);
+    let after_cancel = job.similarity().generation();
+    assert!(after_cancel > after_scan);
+
+    let request = fixture.request();
+    fs::remove_dir_all(&request.cache_dir).unwrap();
+    fs::write(&request.cache_dir, b"in the way").unwrap();
+    job.start(request, Recorder::default().sink()).unwrap();
+    assert!(matches!(wait_for(&job, is_over), ScanStatus::Failed { .. }));
+    let after_failure = job.similarity().generation();
+    assert!(after_failure > after_cancel);
+
+    drop(job.begin_reset(Duration::from_secs(5)).unwrap());
+    assert!(job.similarity().generation() > after_failure);
+}
+
+/// A sink that notes, for every progress report, the similarity generation seen when it arrives
+/// (the cache is told before the sink).
+fn generation_sink(job: &LibraryJob, seen: &Arc<Mutex<Vec<(Progress, u64)>>>) -> EventSink {
+    let (job, seen) = (job.clone(), seen.clone());
+    Arc::new(move |event| {
+        if let ScanEvent::Progress(progress) = event {
+            let generation = job.similarity().generation();
+            seen.lock().unwrap().push((progress, generation));
+        }
+    })
+}
+
+#[test]
+fn the_similarity_generation_moves_after_a_batch_commit_and_not_before() {
+    let fixture = Fixture::new(5);
+    let job = LibraryJob::new();
+    let before = job.similarity().generation();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    job.start(fixture.request(), generation_sink(&job, &seen))
+        .unwrap();
+    wait_for(&job, is_over);
+
+    let seen = seen.lock().unwrap().clone();
+    let scanning: Vec<_> = seen
+        .iter()
+        .filter(|(progress, _)| progress.phase == Phase::Scanning)
+        .collect();
+    assert!(!scanning.is_empty());
+    // Looking for files, and the first indexing report (nothing done yet), change no row.
+    assert!(scanning.iter().all(|(_, generation)| *generation == before));
+    let indexing: Vec<_> = seen
+        .iter()
+        .filter(|(progress, _)| progress.phase == Phase::Indexing)
+        .collect();
+    assert_eq!(indexing[0].0.done, 0);
+    assert_eq!(indexing[0].1, before);
+    // The report of the committed images moved it, while the job was still running.
+    let last = indexing.last().unwrap();
+    assert_eq!(last.0.done, 5);
+    assert!(last.1 > before);
+}
+
+#[test]
+fn a_rescan_of_an_unchanged_library_keeps_the_similarity_generation_while_it_runs() {
+    let fixture = Fixture::new(5);
+    let job = LibraryJob::new();
+    job.start(fixture.request(), Recorder::default().sink())
+        .unwrap();
+    wait_for(&job, is_over);
+    let before = job.similarity().generation();
+    let epoch = job.similarity().epoch();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    job.start(fixture.request(), generation_sink(&job, &seen))
+        .unwrap();
+    wait_for(&job, is_over);
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(progress, _)| progress.phase == Phase::Indexing)
+    );
+    assert!(seen.iter().all(|(_, generation)| *generation == before));
+    // Only the end of the job moves it (and the epoch with it).
+    assert!(job.similarity().generation() > before);
+    assert!(job.similarity().epoch() > epoch);
+}
+
+#[test]
+fn only_the_reports_that_follow_a_commit_count() {
+    let report = |phase, done| Progress {
+        phase,
+        done,
+        total: Some(10),
+    };
+    let mut detector = CommitDetector::default();
+    assert!(!detector.is_commit(&report(Phase::Scanning, 3)));
+    assert!(!detector.is_commit(&report(Phase::Scanning, 10)));
+    // The first indexing report only counts the unchanged files (here 4).
+    assert!(!detector.is_commit(&report(Phase::Indexing, 4)));
+    assert!(detector.is_commit(&report(Phase::Indexing, 6)));
+    assert!(detector.is_commit(&report(Phase::Indexing, 10)));
+    // A new run starts from scratch.
+    let mut detector = CommitDetector::default();
+    assert!(!detector.is_commit(&report(Phase::Indexing, 0)));
+    assert!(detector.is_commit(&report(Phase::Indexing, 1)));
+}
+
+#[test]
+fn marking_the_job_idle_moves_the_similarity_generation() {
+    let job = LibraryJob::new();
+    let before = job.similarity().generation();
+    job.mark_idle();
+    assert!(job.similarity().generation() > before);
+}
+
+#[test]
 fn a_second_run_does_nothing_new() {
     let fixture = Fixture::new(4);
     let job = LibraryJob::new();

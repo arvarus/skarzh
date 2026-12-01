@@ -101,14 +101,42 @@ export interface ImageRecord {
   modifiedMs: number;
 }
 
-/** Order of {@link listImages}: by path, or by date taken (oldest first, undated last). */
-export type ImageSort = "path" | "dateTaken";
+/**
+ * Order of {@link listImages}: by path, by date taken (oldest first, undated last), or by
+ * similarity (near-duplicate images next to each other, see {@link SimilarityLevel}).
+ */
+export type ImageSort = "path" | "dateTaken" | "similarity";
 
 /** Largest page the backend returns; a bigger `limit` is lowered to it. */
 export const MAX_PAGE_SIZE = 1000;
 
 /** Default Hamming distance under which two images are duplicates. */
 export const DEFAULT_MAX_DISTANCE = 5;
+
+/**
+ * How close two images must be to sit in the same group of the `similarity` sort, as a Hamming
+ * distance between their perceptual hashes (0 to 64): `strict` keeps only the almost identical
+ * copies, `standard` also groups a resized or recompressed one, `wide` also lightly edited or
+ * cropped ones, at the price of some false groups. These are the only values the front end sends.
+ */
+export const SIMILARITY_DISTANCES = {
+  strict: 2,
+  standard: DEFAULT_MAX_DISTANCE,
+  wide: 10,
+} as const;
+
+/** A level of the similarity sort. */
+export type SimilarityLevel = keyof typeof SIMILARITY_DISTANCES;
+
+/** The levels, from the tightest to the loosest (the order of the selector). */
+export const SIMILARITY_LEVELS: readonly SimilarityLevel[] = [
+  "strict",
+  "standard",
+  "wide",
+];
+
+/** The level selected when the similarity sort is first chosen. */
+export const DEFAULT_SIMILARITY_LEVEL: SimilarityLevel = "standard";
 
 /** Names of the events a scan emits. */
 export const SCAN_EVENTS = {
@@ -143,12 +171,26 @@ export function getLibraryStats(): Promise<LibraryStats> {
 /**
  * A page of images: `limit` of them (at most {@link MAX_PAGE_SIZE}) after the first `offset`.
  * Empty before the first scan. Defaults: sorted by path, from the start, one full page.
+ * `similarityDistance` (0 to 64, see {@link SIMILARITY_DISTANCES}) is only sent for the
+ * `similarity` sort, which uses the backend default (5) without it; a value out of range fails
+ * with `invalid_argument`. While a scan runs a `similarity` page can hold fewer than `limit`
+ * images.
  */
 export function listImages(
-  options: { sort?: ImageSort; offset?: number; limit?: number } = {},
+  options: {
+    sort?: ImageSort;
+    offset?: number;
+    limit?: number;
+    similarityDistance?: number;
+  } = {},
 ): Promise<ImageRecord[]> {
-  const { sort, offset, limit } = options;
-  return invokeCommand<ImageRecord[]>("library_list", { sort, offset, limit });
+  const { sort, offset, limit, similarityDistance } = options;
+  return invokeCommand<ImageRecord[]>("library_list", {
+    sort,
+    offset,
+    limit,
+    similarityDistance: sort === "similarity" ? similarityDistance : undefined,
+  });
 }
 
 /** One image by id, or `null` when there is none. */
