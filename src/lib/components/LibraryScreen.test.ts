@@ -159,7 +159,7 @@ describe("following the keyboard", () => {
       await screen.findByRole("heading", { level: 2, name: "img-1.jpg" }),
     ).toBeInTheDocument();
     expect(cell(1)).toHaveAttribute("aria-selected", "true");
-    expect(cell(0)).not.toHaveAttribute("aria-selected");
+    expect(cell(0)).toHaveAttribute("aria-selected", "false");
     await large("img-1.jpg");
 
     await fireEvent.keyDown(grid(), { key: "ArrowDown" });
@@ -239,7 +239,7 @@ describe("closing the panel", () => {
 
     expect(panel()).toBeNull();
     expect(grid()).toHaveFocus();
-    expect(cell(0)).not.toHaveAttribute("aria-selected");
+    expect(cell(0)).toHaveAttribute("aria-selected", "false");
     // The keyboard moves again without opening anything.
     await fireEvent.keyDown(grid(), { key: "ArrowRight" });
     expect(panel()).toBeNull();
@@ -397,7 +397,7 @@ describe("full screen view", () => {
       await screen.findByRole("dialog", { name: "img-1.jpg" }),
     ).toHaveTextContent("2 / 50");
     expect(cell(1)).toHaveAttribute("aria-selected", "true");
-    expect(cell(0)).not.toHaveAttribute("aria-selected");
+    expect(cell(0)).toHaveAttribute("aria-selected", "false");
     expect(panel()).toHaveTextContent("img-1.jpg");
     await fullPreview("img-1.jpg");
 
@@ -961,7 +961,7 @@ describe("while the scan adds images", () => {
     await waitFor(() =>
       expect(cell(5)).toHaveAttribute("aria-selected", "true"),
     );
-    expect(cell(2)).not.toHaveAttribute("aria-selected");
+    expect(cell(2)).toHaveAttribute("aria-selected", "false");
     expect(cell(5)).toHaveAccessibleName("img-2.jpg");
     expect(panel()).toHaveTextContent("img-2.jpg");
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(

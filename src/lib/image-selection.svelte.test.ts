@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import { flushSync } from "svelte";
 import { describe, expect, it } from "vitest";
 
 import { ImageSelection } from "./image-selection.svelte";
@@ -77,20 +79,52 @@ describe("ImageSelection", () => {
     expect(selection.totalBytes).toBe(0);
   });
 
-  it("changes its revision when the set changes, and only then", () => {
+  it("signals a change only when the set changes", () => {
     const selection = new ImageSelection();
-    const start = selection.revision;
-    selection.clear(); // nothing to clear
-    selection.remove(1); // nothing to remove
-    selection.retain([]); // nothing to drop
-    expect(selection.revision).toBe(start);
-    selection.add(image(1));
-    const afterAdd = selection.revision;
-    expect(afterAdd).toBeGreaterThan(start);
-    selection.retain([image(1)]);
-    expect(selection.revision).toBe(afterAdd);
+    let runs = 0;
+    const stop = $effect.root(() => {
+      $effect(() => {
+        void selection.count;
+        void selection.totalBytes;
+        selection.has(1);
+        runs++;
+      });
+    });
+    flushSync();
+    const start = runs;
+    // Nothing changes: nothing is signalled.
+    selection.clear();
     selection.remove(1);
-    expect(selection.revision).toBeGreaterThan(afterAdd);
+    selection.retain([]);
+    selection.resize(image(1));
+    flushSync();
+    expect(runs).toBe(start);
+
+    selection.replace([image(1), image(2)]);
+    flushSync();
+    expect(runs).toBe(start + 1);
+    // The same images again, in any order, are no change.
+    selection.replace([image(2), image(1)]);
+    selection.retain([image(1), image(2), image(3)]);
+    flushSync();
+    expect(runs).toBe(start + 1);
+    // A different size is one.
+    selection.replace([image(1), image(2, 999)]);
+    flushSync();
+    expect(runs).toBe(start + 2);
+    selection.remove(1);
+    flushSync();
+    expect(runs).toBe(start + 3);
+    stop();
+  });
+
+  it("resizes an image that is selected, and only that", () => {
+    const selection = new ImageSelection();
+    selection.replace([image(1, 10), image(2, 20)]);
+    selection.resize({ id: 2, size: 25 });
+    selection.resize({ id: 9, size: 99 });
+    expect(selection.totalBytes).toBe(35);
+    expect(selection.ids()).toEqual([1, 2]);
   });
 
   it("holds a large library without trouble", () => {

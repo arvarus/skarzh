@@ -616,7 +616,7 @@ describe("several images", () => {
       .map(indexOf);
     expect(marked).toEqual([2, 3]);
     // The cursor sits on the first cell, which is not selected.
-    expect(cells()[0]).not.toHaveAttribute("aria-selected");
+    expect(cells()[0]).toHaveAttribute("aria-selected", "false");
     expect(activeIndex()).toBe(1);
   });
 

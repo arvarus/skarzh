@@ -12,8 +12,6 @@ export interface SelectedImages {
   readonly count: number;
   /** Sum of the sizes of the selected images, in bytes. */
   readonly totalBytes: number;
-  /** Changes whenever the set changes (for effects and for guarding asynchronous work). */
-  readonly revision: number;
   has(id: number): boolean;
   /** The ids, in the order they were added (a copy: call it when needed, not at every render). */
   ids(): number[];
@@ -39,10 +37,6 @@ export class ImageSelection implements SelectedImages {
     return this.#bytes;
   }
 
-  get revision(): number {
-    return this.#revision;
-  }
-
   has(id: number): boolean {
     void this.#revision;
     return this.#sizes.has(id);
@@ -60,11 +54,26 @@ export class ImageSelection implements SelectedImages {
     return this.#sizes.keys().next().value ?? null;
   }
 
-  /** Makes `images` the whole selection. */
+  /** Makes `images` the whole selection. Nothing is signalled when it already is. */
   replace(images: Iterable<ImageRef>): void {
+    const next = new Map<number, number>();
+    for (const image of images) next.set(image.id, image.size);
+    if (this.#sameAs(next)) return;
     this.#sizes.clear();
     this.#bytes = 0;
-    for (const image of images) this.#put(image);
+    for (const [id, size] of next) {
+      this.#sizes.set(id, size);
+      this.#bytes += size;
+    }
+    this.#revision++;
+  }
+
+  /** Updates the size of an image that is selected (the file changed); nothing for another. */
+  resize(image: ImageRef): void {
+    const previous = this.#sizes.get(image.id);
+    if (previous === undefined || previous === image.size) return;
+    this.#sizes.set(image.id, image.size);
+    this.#bytes += image.size - previous;
     this.#revision++;
   }
 
@@ -114,6 +123,14 @@ export class ImageSelection implements SelectedImages {
     this.#sizes.clear();
     this.#bytes = 0;
     this.#revision++;
+  }
+
+  #sameAs(next: Map<number, number>): boolean {
+    if (next.size !== this.#sizes.size) return false;
+    for (const [id, size] of next) {
+      if (this.#sizes.get(id) !== size) return false;
+    }
+    return true;
   }
 
   #put(image: ImageRef): void {

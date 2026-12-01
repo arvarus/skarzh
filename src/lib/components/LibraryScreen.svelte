@@ -47,9 +47,9 @@
     view.clearSelection();
   }
 
-  // Escape closes the panel (and clears the selection, whatever its size); the focus only moves when it was inside it (a select or a button
-  // elsewhere keeps it). The full screen view takes its own Escape: it closes alone and leaves
-  // the panel open.
+  // Escape closes the panel (and clears the selection, whatever its size); the focus only moves
+  // when it was inside it (a select or a button elsewhere keeps it). The full screen view takes
+  // its own Escape: it closes alone and leaves the panel open.
   function onwindowkeydown(event: KeyboardEvent): void {
     if (event.key !== "Escape" || event.defaultPrevented) return;
     if (viewer.open) return;

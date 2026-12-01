@@ -23,6 +23,7 @@ let idsAnswer: ((offset: number, limit: number) => unknown) | null = null;
 /** Answers of `library_ids` the test holds back. */
 let heldIds: { release: () => void }[] = [];
 let holdIds = false;
+let positionFails = false;
 
 const sizeOf = (id: number) => 1000 + id;
 const range = (from: number, count: number) =>
@@ -38,6 +39,7 @@ beforeEach(() => {
   idsAnswer = null;
   heldIds = [];
   holdIds = false;
+  positionFails = false;
   routeInvoke(invokeMock, {
     scan_status: () => ({ state: "idle" }),
     scan_start: () => undefined,
@@ -57,6 +59,7 @@ beforeEach(() => {
       return order.includes(id) ? imageRecord(id, { size: sizeOf(id) }) : null;
     },
     library_position: (args) => {
+      if (positionFails) throw { code: "internal_error", message: "boom" };
       const { id } = args as { id: number };
       const index = order.indexOf(id);
       return index < 0 ? null : index;
@@ -213,6 +216,50 @@ describe("toggling an image", () => {
     expect(view.selectedRecord?.id).toBe(2);
     expect(view.previewTarget).toBe(2);
     expect(calls("library_position").at(-1)?.[1]).toMatchObject({ id: 2 });
+    view.destroy();
+  });
+
+  it("marks no cell and shows the last record while the position of the image left is looked for", async () => {
+    const view = await opened({ maxPages: 2 });
+    view.select(2);
+    view.pages.setWindow(60, 80);
+    await settle();
+    view.toggle(65);
+    view.toggle(65); // 2 is left, in no loaded page: right now, before the backend answers
+    expect(ids(view)).toEqual([2]);
+    // Neither the cell just deselected nor the old position is marked or used.
+    expect(view.selectedIndex).toBeNull();
+    expect(view.isSelected(65)).toBe(false);
+    expect(range(60, 20).some((index) => view.isSelected(index))).toBe(false);
+    // The panel keeps the image it was showing for it.
+    expect(view.hasSelection).toBe(true);
+    expect(view.selectedRecord?.id).toBe(2);
+    expect(view.previewTarget).toBe(2);
+    await settle();
+    expect(view.selectedIndex).toBe(2);
+    expect(view.isSelected(2)).toBe(true);
+    view.destroy();
+  });
+
+  it("keeps the image left selected, without a position, when the lookup fails, and asks again at the next refresh", async () => {
+    const view = await opened({ maxPages: 2 });
+    view.select(2);
+    view.pages.setWindow(60, 80);
+    await settle();
+    view.toggle(65);
+    positionFails = true;
+    view.toggle(65);
+    await settle();
+    expect(ids(view)).toEqual([2]);
+    expect(view.selectedIndex).toBeNull();
+    expect(view.selectedRecord?.id).toBe(2);
+    expect(range(0, 100).some((index) => view.isSelected(index))).toBe(false);
+
+    positionFails = false;
+    await view.refreshStats(false);
+    await settle();
+    expect(view.selectedIndex).toBe(2);
+    expect(view.isSelected(2)).toBe(true);
     view.destroy();
   });
 
@@ -733,6 +780,172 @@ describe("the other ways to select leave one image", () => {
     expect(view.selectedIndex).toBeNull();
     expect(view.hasSelection).toBe(false);
     expect(view.previewTarget).toBeNull();
+    view.destroy();
+  });
+});
+
+describe("an answer that cannot be trusted never becomes the selection", () => {
+  const BIG = MAX_IDS_PAGE * 2 + 10;
+  const idsOf = (from: number, to: number) =>
+    order.slice(from, to).map((id) => ({ id, size: sizeOf(id) }));
+
+  it("leaves the selection as it was on an empty answer, after trying three times", async () => {
+    const view = await opened();
+    view.select(2);
+    idsAnswer = () => [];
+    view.selectRange(90);
+    await settle();
+    expect(calls("library_ids")).toHaveLength(3);
+    expect(ids(view)).toEqual([2]);
+    expect(view.hasSelection).toBe(true);
+
+    view.selectAll();
+    await settle();
+    expect(ids(view)).toEqual([2]);
+    view.destroy();
+  });
+
+  it("leaves it as it was on a short answer", async () => {
+    const view = await opened();
+    view.select(2);
+    idsAnswer = (offset, limit) => idsOf(offset, offset + limit - 1);
+    view.selectRange(90);
+    await settle();
+    expect(ids(view)).toEqual([2]);
+    view.selectAll();
+    await settle();
+    expect(ids(view)).toEqual([2]);
+    view.destroy();
+  });
+
+  it("applies the answer of a second attempt that is complete", async () => {
+    const view = await opened();
+    view.select(2);
+    let attempts = 0;
+    idsAnswer = (offset, limit) =>
+      ++attempts === 1 ? [] : idsOf(offset, offset + limit);
+    view.selectRange(90);
+    await settle();
+    expect(attempts).toBe(2);
+    expect(ids(view)).toEqual(range(2, 89));
+    view.destroy();
+  });
+
+  it("does not take a second block that is shifted, with a repetition and a missing image", async () => {
+    order = range(0, BIG);
+    const view = await opened();
+    view.select(5);
+    // The second block starts one image too early (the last of the first one comes twice) and
+    // so misses its own last image: the right number of images, the wrong ones.
+    idsAnswer = (offset, limit) =>
+      offset === MAX_IDS_PAGE
+        ? idsOf(offset - 1, offset - 1 + limit)
+        : idsOf(offset, offset + limit);
+    view.selectAll();
+    await settle();
+    expect(ids(view)).toEqual([5]);
+    expect(view.isMultiple).toBe(false);
+    // Three attempts of two blocks each.
+    expect(calls("library_ids")).toHaveLength(6);
+    view.destroy();
+  });
+
+  it("does not take blocks read while the library changed between them", async () => {
+    order = range(0, BIG);
+    const view = await opened();
+    view.select(0);
+    let changed = false;
+    // An image is deleted after the first block was read: the next blocks are shifted by one
+    // without any repetition nor short block, only the number of images tells.
+    idsAnswer = (offset, limit) => {
+      const answer = idsOf(offset, offset + limit);
+      if (offset === 0 && !changed) {
+        changed = true;
+        order = order.slice(1);
+      }
+      return answer;
+    };
+    view.selectRange(BIG - 5);
+    await settle();
+    expect(ids(view)).toEqual([0]);
+    expect(calls("library_stats").length).toBeGreaterThan(1);
+    view.destroy();
+  });
+
+  it("takes the blocks of a library that stayed the same", async () => {
+    order = range(0, BIG);
+    const view = await opened();
+    view.selectAll();
+    await settle();
+    expect(view.selection.count).toBe(BIG);
+    expect(calls("library_ids")).toHaveLength(3);
+    view.destroy();
+  });
+});
+
+describe("the check of the selected images", () => {
+  it("is not made for a single image: the lookup of its position is enough", async () => {
+    const view = await opened();
+    view.select(2);
+    await view.refreshStats(true);
+    await settle();
+    expect(calls("library_ids")).toHaveLength(0);
+    // Gone: the lookup closes the selection.
+    order = order.filter((id) => id !== 2);
+    await view.refreshStats(true);
+    await settle();
+    expect(calls("library_ids")).toHaveLength(0);
+    expect(view.hasSelection).toBe(false);
+    view.destroy();
+  });
+
+  it("gives up on an answer it cannot trust, drops nothing, and is made again when the library is quiet", async () => {
+    const view = await opened();
+    view.select(2);
+    view.toggle(5);
+    view.toggle(7);
+    order = order.filter((id) => id !== 5);
+    idsAnswer = () => [];
+    await view.refreshStats(true);
+    await settle();
+    expect(calls("library_ids")).toHaveLength(3);
+    expect(ids(view)).toEqual([2, 5, 7]); // not dropped on a doubtful answer
+
+    // The library changes (a scan running): not asked again meanwhile.
+    order = [...order, 1000];
+    await view.refreshStats(false);
+    await settle();
+    expect(calls("library_ids")).toHaveLength(3);
+
+    // Quiet again, and the backend answers: the stale id leaves.
+    idsAnswer = null;
+    await view.refreshStats(false);
+    await settle();
+    expect(ids(view)).toEqual([2, 7]);
+    expect(calls("library_ids")).toHaveLength(4);
+
+    // Done: nothing more is asked.
+    await view.refreshStats(false);
+    await settle();
+    expect(calls("library_ids")).toHaveLength(4);
+    view.destroy();
+  });
+
+  it("is made again after a failure", async () => {
+    const view = await opened();
+    view.select(5);
+    view.toggle(2); // the focus is image 2, the one that vanishes is 5
+    order = order.filter((id) => id !== 5);
+    idsAnswer = () => {
+      throw { code: "internal_error", message: "boom" };
+    };
+    await view.refreshStats(true);
+    await settle();
+    expect(ids(view)).toEqual([2, 5]);
+    idsAnswer = null;
+    await view.refreshStats(false);
+    await settle();
+    expect(ids(view)).toEqual([2]);
     view.destroy();
   });
 });
