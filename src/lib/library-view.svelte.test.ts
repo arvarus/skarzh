@@ -243,6 +243,130 @@ describe("sort", () => {
   });
 });
 
+describe("similarity level", () => {
+  const lastList = () =>
+    invokeMock.mock.calls.filter(([c]) => c === "library_list").at(-1)?.[1];
+
+  it("starts at standard, and loads the similarity order with its distance", async () => {
+    total = 60;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.pages.setWindow(0, 10);
+    await settle();
+
+    expect(view.similarityLevel).toBe("standard");
+    view.setSort("similarity");
+    await settle();
+
+    expect(view.sort).toBe("similarity");
+    expect(lastList()).toEqual(
+      expect.objectContaining({ sort: "similarity", similarityDistance: 5 }),
+    );
+    view.destroy();
+  });
+
+  it("acts like a sort change: pages dropped, grid back to its top, selection closed", async () => {
+    total = 60;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.setSort("similarity");
+    view.pages.setWindow(0, 10);
+    await settle();
+    view.select(4);
+    const generation = view.generation;
+
+    view.setSimilarityLevel("wide");
+
+    expect(view.similarityLevel).toBe("wide");
+    expect(view.generation).toBe(generation + 1);
+    expect(view.selectedIndex).toBeNull();
+    expect(view.pages.get(0)).toBeUndefined();
+    await settle();
+    expect(lastList()).toEqual(
+      expect.objectContaining({ sort: "similarity", similarityDistance: 10 }),
+    );
+    expect(view.pages.get(0)?.id).toBe(0);
+    view.destroy();
+  });
+
+  it("ignores the level that is already selected", async () => {
+    total = 60;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.setSort("similarity");
+    view.select(1);
+    const generation = view.generation;
+    view.setSimilarityLevel("standard");
+    expect(view.generation).toBe(generation);
+    expect(view.selectedIndex).toBe(1);
+    view.destroy();
+  });
+
+  it("is only remembered under another sort", async () => {
+    total = 60;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.pages.setWindow(0, 10);
+    await settle();
+    view.select(2);
+    const generation = view.generation;
+
+    view.setSimilarityLevel("strict");
+
+    expect(view.generation).toBe(generation);
+    expect(view.selectedIndex).toBe(2);
+    expect(view.pages.get(0)).toBeDefined();
+    view.setSort("similarity");
+    await settle();
+    expect(lastList()).toEqual(
+      expect.objectContaining({ sort: "similarity", similarityDistance: 2 }),
+    );
+    view.destroy();
+  });
+
+  it("keeps the level while the library grows during a scan", async () => {
+    total = 40;
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.setSort("similarity");
+    view.setSimilarityLevel("strict");
+    view.pages.setWindow(0, 10);
+    await settle();
+
+    total = 60;
+    bus.emit("scan://progress", { phase: "indexing", done: 5, total: 60 });
+    await vi.advanceTimersByTimeAsync(1100);
+
+    expect(view.total).toBe(60);
+    expect(lastList()).toEqual(
+      expect.objectContaining({ sort: "similarity", similarityDistance: 2 }),
+    );
+    view.destroy();
+  });
+
+  it("reports a refused distance through loadError", async () => {
+    total = 20;
+    routeInvoke(invokeMock, {
+      scan_status: () => ({ state: "idle" }),
+      scan_start: () => undefined,
+      library_stats: () => ({ total, failed: 0, hashed: total }),
+      library_list: (args) => {
+        if ((args as { sort: string }).sort === "similarity") {
+          throw backendError("invalid_argument", "similarityDistance");
+        }
+        return [];
+      },
+    });
+    const view = new LibraryView({ pages: { pageSize: 20 } });
+    await view.open();
+    view.setSort("similarity");
+    view.pages.setWindow(0, 10);
+    await settle();
+    expect(view.pages.loadError?.code).toBe("invalid_argument");
+    view.destroy();
+  });
+});
+
 describe("selection", () => {
   async function opened(count = 60) {
     total = count;

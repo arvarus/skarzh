@@ -1,12 +1,21 @@
 /* eslint-disable svelte/prefer-svelte-reactivity -- the maps and sets are internal bookkeeping: readers depend on `version`, not on them */
-import { listImages, type ImageRecord, type ImageSort } from "./library";
+import {
+  DEFAULT_MAX_DISTANCE,
+  listImages,
+  type ImageRecord,
+  type ImageSort,
+} from "./library";
 import { toAppError, type AppError } from "./session";
 
-/** One request of {@link ImagePages}: `limit` images after the first `offset`, in `sort` order. */
+/**
+ * One request of {@link ImagePages}: `limit` images after the first `offset`, in `sort` order.
+ * `similarityDistance` is only set for the `similarity` sort.
+ */
 export interface PageRequest {
   sort: ImageSort;
   offset: number;
   limit: number;
+  similarityDistance?: number;
 }
 
 export type PageFetcher = (request: PageRequest) => Promise<ImageRecord[]>;
@@ -40,8 +49,7 @@ interface Token {
   epoch: number;
 }
 
-const defaultFetchPage: PageFetcher = ({ sort, offset, limit }) =>
-  listImages({ sort, offset, limit });
+const defaultFetchPage: PageFetcher = (request) => listImages(request);
 
 /**
  * The records of the grid, loaded on demand in pages and kept in a bounded cache. The grid says
@@ -55,7 +63,13 @@ const defaultFetchPage: PageFetcher = ({ sort, offset, limit }) =>
  * - At most `maxPages` pages stay in memory (least recently wanted first out, never a page of the
  *   window).
  * - `invalidate()` (the library grew) keeps the pages it has and serves them until the fresh ones
- *   arrive, so the visible cells do not flash. `setSort` and `reset` drop everything.
+ *   arrive, so the visible cells do not flash. `setSort`, `setSimilarityDistance` (while the
+ *   sort is `similarity`) and `reset` drop everything; the answers still in flight are ignored.
+ * - A page can come back shorter than asked while the library changes (the `similarity` order is
+ *   up to a second old and skips the images that vanished since). It is stored as it is: the
+ *   missing cells stay empty, nothing is requested again by itself (no loop), and the next
+ *   `invalidate()` (the library screen does one at least once a second while a scan runs, and at
+ *   its end) fetches it again.
  * - A failed request is not retried by itself (`loadError` tells it); `retry()` or `invalidate()`
  *   tries again.
  */
@@ -66,6 +80,8 @@ export class ImagePages {
 
   /** Order of the images; changing it with `setSort` starts from scratch. */
   sort = $state<ImageSort>("path");
+  /** Largest Hamming distance of a group of the `similarity` sort (ignored by the other sorts). */
+  similarityDistance = $state(DEFAULT_MAX_DISTANCE);
   /** Number of images in the library: the size of the grid. */
   total = $state(0);
   /** Changes whenever the records changed: reading it makes `get` reactive. */
@@ -162,6 +178,16 @@ export class ImagePages {
     this.reset();
   }
 
+  /**
+   * Changes how close two images must be to be grouped by the `similarity` sort. While another
+   * sort is active it is only remembered: nothing is dropped (those pages do not depend on it).
+   */
+  setSimilarityDistance(distance: number): void {
+    if (distance === this.similarityDistance) return;
+    this.similarityDistance = distance;
+    if (this.sort === "similarity") this.reset();
+  }
+
   /** Drops the pages and ignores every request in flight. */
   reset(): void {
     this.#epoch++;
@@ -220,11 +246,14 @@ export class ImagePages {
     const epoch = this.#epoch;
     const token: Token = { epoch };
     this.#inflight.set(page, token);
-    const request = {
+    const request: PageRequest = {
       sort: this.sort,
       offset: page * this.pageSize,
       limit: this.pageSize,
     };
+    if (this.sort === "similarity") {
+      request.similarityDistance = this.similarityDistance;
+    }
     // A fetcher that throws synchronously is a failed request like any other.
     let result: Promise<ImageRecord[]>;
     try {

@@ -113,6 +113,17 @@ export const en = {
   "library.sort.label": "Sort by",
   "library.sort.path": "Path",
   "library.sort.dateTaken": "Date taken",
+  "library.sort.similarity": "Similarity",
+  "library.similarity.label": "Similarity level",
+  "library.similarity.strict": "Strict",
+  "library.similarity.standard": "Standard",
+  "library.similarity.wide": "Wide",
+  "library.similarity.strict.hint":
+    "Groups only images that are almost identical.",
+  "library.similarity.standard.hint":
+    "Also groups resized or recompressed copies of the same picture.",
+  "library.similarity.wide.hint":
+    "Also groups lightly edited or cropped copies; some groups may be unrelated images.",
   "library.session.details": "Session details",
   "library.session.restartHint":
     "The next time you open skarzh, you can continue this session or start a new one.",

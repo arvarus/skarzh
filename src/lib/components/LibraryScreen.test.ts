@@ -638,3 +638,94 @@ describe("full screen view: failures", () => {
     expect(within(dialog).queryByRole("alert")).toBeNull();
   });
 });
+
+describe("similarity sort", () => {
+  const listCalls = () =>
+    invokeMock.mock.calls
+      .filter(([command]) => command === "library_list")
+      .map(
+        ([, args]) =>
+          args as { sort: string; offset: number; similarityDistance?: number },
+      );
+  const sortSelect = () => screen.getByLabelText("Sort by");
+  const levelSelect = () => screen.queryByLabelText("Similarity level");
+
+  it("offers the similarity sort, and shows the level selector only with it", async () => {
+    await openLibrary();
+    expect(
+      within(sortSelect()).getByRole("option", { name: "Similarity" }),
+    ).toBeInTheDocument();
+    expect(levelSelect()).toBeNull();
+
+    await fireEvent.change(sortSelect(), { target: { value: "similarity" } });
+    const level = levelSelect()!;
+    expect(level).toBeInTheDocument();
+    expect(level).toHaveValue("standard");
+    expect(
+      within(level)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Strict", "Standard", "Wide"]);
+
+    await fireEvent.change(sortSelect(), { target: { value: "dateTaken" } });
+    expect(levelSelect()).toBeNull();
+  });
+
+  it("asks for the similarity order with the standard distance, then the chosen level", async () => {
+    await openLibrary();
+    await fireEvent.change(sortSelect(), { target: { value: "similarity" } });
+    await waitFor(() =>
+      expect(listCalls().at(-1)).toEqual(
+        expect.objectContaining({ sort: "similarity", similarityDistance: 5 }),
+      ),
+    );
+
+    await fireEvent.change(levelSelect()!, { target: { value: "wide" } });
+    await waitFor(() =>
+      expect(listCalls().at(-1)).toEqual(
+        expect.objectContaining({ sort: "similarity", similarityDistance: 10 }),
+      ),
+    );
+    expect(levelSelect()).toHaveValue("wide");
+
+    await fireEvent.change(levelSelect()!, { target: { value: "strict" } });
+    await waitFor(() =>
+      expect(listCalls().at(-1)).toEqual(
+        expect.objectContaining({ sort: "similarity", similarityDistance: 2 }),
+      ),
+    );
+  });
+
+  it("closes the panel when the level changes, like a sort change", async () => {
+    await openLibrary();
+    await fireEvent.change(sortSelect(), { target: { value: "similarity" } });
+    await fireEvent.click(cell(0));
+    await screen.findByRole("complementary");
+
+    await fireEvent.change(levelSelect()!, { target: { value: "strict" } });
+    expect(panel()).toBeNull();
+  });
+
+  it("describes the level, without moving the focus", async () => {
+    await openLibrary();
+    sortSelect().focus();
+    await fireEvent.change(sortSelect(), { target: { value: "similarity" } });
+    expect(sortSelect()).toHaveFocus();
+
+    const level = levelSelect()!;
+    expect(level).toHaveAccessibleDescription(
+      "Also groups resized or recompressed copies of the same picture.",
+    );
+    await fireEvent.change(level, { target: { value: "strict" } });
+    expect(level).toHaveAccessibleDescription(
+      "Groups only images that are almost identical.",
+    );
+  });
+
+  it("sends no distance to the other sorts", async () => {
+    await openLibrary();
+    await fireEvent.change(sortSelect(), { target: { value: "dateTaken" } });
+    await waitFor(() => expect(listCalls().at(-1)?.sort).toBe("dateTaken"));
+    expect(listCalls().at(-1)?.similarityDistance).toBeUndefined();
+  });
+});

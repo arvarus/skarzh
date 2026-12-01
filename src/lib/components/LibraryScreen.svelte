@@ -3,7 +3,11 @@
   import { focusOnMount } from "#lib/actions.ts";
   import { t, tn } from "#lib/i18n/index.ts";
   import { LibraryView } from "#lib/library-view.svelte.ts";
-  import type { ImageSort } from "#lib/library.ts";
+  import {
+    SIMILARITY_LEVELS,
+    type ImageSort,
+    type SimilarityLevel,
+  } from "#lib/library.ts";
   import type { Session } from "#lib/session.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
   import PreviewPanel from "./PreviewPanel.svelte";
@@ -62,10 +66,21 @@
     return () => view.destroy();
   });
 
-  const sorts: ImageSort[] = ["path", "dateTaken"];
+  const sorts: ImageSort[] = ["path", "dateTaken", "similarity"];
   const sortLabels = {
     path: "library.sort.path",
     dateTaken: "library.sort.dateTaken",
+    similarity: "library.sort.similarity",
+  } as const;
+  const levelLabels = {
+    strict: "library.similarity.strict",
+    standard: "library.similarity.standard",
+    wide: "library.similarity.wide",
+  } as const;
+  const levelHints = {
+    strict: "library.similarity.strict.hint",
+    standard: "library.similarity.standard.hint",
+    wide: "library.similarity.wide.hint",
   } as const;
 
   const total = $derived(view.total);
@@ -83,18 +98,41 @@
     <div class="bar">
       <h1 tabindex="-1" use:focusOnMount>{t("library.title")}</h1>
       <span class="count muted">{tn("library.count", total)}</span>
-      <label class="sort">
-        <span class="muted">{t("library.sort.label")}</span>
-        <select
-          value={view.sort}
-          onchange={(event) =>
-            view.setSort(event.currentTarget.value as ImageSort)}
-        >
-          {#each sorts as sort (sort)}
-            <option value={sort}>{t(sortLabels[sort])}</option>
-          {/each}
-        </select>
-      </label>
+      <div class="sorting">
+        <label class="sort">
+          <span class="muted">{t("library.sort.label")}</span>
+          <select
+            value={view.sort}
+            onchange={(event) =>
+              view.setSort(event.currentTarget.value as ImageSort)}
+          >
+            {#each sorts as sort (sort)}
+              <option value={sort}>{t(sortLabels[sort])}</option>
+            {/each}
+          </select>
+        </label>
+        {#if view.sort === "similarity"}
+          <label class="sort">
+            <span class="muted">{t("library.similarity.label")}</span>
+            <select
+              value={view.similarityLevel}
+              aria-describedby="similarity-hint"
+              title={t(levelHints[view.similarityLevel])}
+              onchange={(event) =>
+                view.setSimilarityLevel(
+                  event.currentTarget.value as SimilarityLevel,
+                )}
+            >
+              {#each SIMILARITY_LEVELS as level (level)}
+                <option value={level}>{t(levelLabels[level])}</option>
+              {/each}
+            </select>
+          </label>
+          <span id="similarity-hint" class="visually-hidden">
+            {t(levelHints[view.similarityLevel])}
+          </span>
+        {/if}
+      </div>
     </div>
 
     <ScanHeader
@@ -205,11 +243,28 @@
     font-size: 1.25rem;
   }
 
+  .sorting {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px 16px;
+    margin-left: auto;
+  }
+
   .sort {
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-left: auto;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   select {
