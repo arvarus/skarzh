@@ -38,10 +38,17 @@ impl IndexStore {
     /// count once). Images that were in another cluster are moved, and a cluster left without any
     /// image disappears (the caller runs it in one transaction). `None` when none of the ids is in
     /// the index (nothing is created).
+    ///
+    /// When the images are exactly all the images of one existing cluster, that cluster is
+    /// returned as it is (same id, same name): grouping a whole cluster again must not replace it
+    /// with an unnamed one.
     pub fn create_cluster(&self, ids: &[i64]) -> Result<Option<ClusterInfo>, LibraryError> {
         let paths = self.paths_of(ids)?;
         if paths.is_empty() {
             return Ok(None);
+        }
+        if let Some(existing) = self.whole_cluster_of(&paths)? {
+            return Ok(Some(existing));
         }
         self.conn
             .execute("INSERT INTO clusters (name) VALUES (NULL)", [])?;
@@ -146,6 +153,33 @@ impl IndexStore {
         };
         snapshot.commit()?;
         Ok(found)
+    }
+
+    /// The cluster whose indexed images are exactly `paths` (distinct), if there is one.
+    fn whole_cluster_of(&self, paths: &[String]) -> Result<Option<ClusterInfo>, LibraryError> {
+        let mut clusters = std::collections::HashSet::new();
+        let mut members = 0;
+        for chunk in paths.chunks(IDS_PER_QUERY) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT cluster_id FROM cluster_members WHERE path IN ({placeholders})"
+            ))?;
+            let rows = statement.query_map(rusqlite::params_from_iter(chunk), |row| {
+                row.get::<_, i64>(0)
+            })?;
+            for cluster in rows {
+                clusters.insert(cluster?);
+                members += 1;
+            }
+        }
+        let mut found = clusters.into_iter();
+        let (Some(only), None) = (found.next(), found.next()) else {
+            return Ok(None);
+        };
+        // Every image is in that cluster, and the cluster has no other indexed image.
+        Ok(self
+            .cluster(only)?
+            .filter(|info| members == paths.len() && info.size == paths.len() as u64))
     }
 
     /// The paths of the images with these ids, each once (ids that are not in the index are

@@ -193,9 +193,11 @@ fn creating_moves_images_out_of_their_cluster_and_an_empty_cluster_disappears() 
         [ImageRef::from((ids[1], 11))]
     );
 
-    // `b` moves too: the first cluster has no member left and goes, in the same transaction.
-    let fourth = create(&fixture.cache(), &[ids[1]]).unwrap();
-    assert_eq!(fourth.size, 1);
+    // `b` moves too, with `c`: the first cluster has no member left and goes, in the same
+    // transaction; the second one keeps `d`.
+    let fourth = create(&fixture.cache(), &[ids[1], ids[2]]).unwrap();
+    assert_eq!(fourth.size, 2);
+    assert_eq!(fixture.store().cluster(second.id).unwrap().unwrap().size, 1);
     assert_eq!(fixture.store().cluster(first.id).unwrap(), None);
     assert_eq!(
         code(member_refs(&fixture.cache(), first.id)),
@@ -212,11 +214,57 @@ fn creating_moves_images_out_of_their_cluster_and_an_empty_cluster_disappears() 
         [
             ("a".into(), Some(third.id)),
             ("b".into(), Some(fourth.id)),
-            ("c".into(), Some(second.id)),
+            ("c".into(), Some(fourth.id)),
             ("d".into(), Some(second.id)),
             ("e".into(), Some(third.id)),
         ]
     );
+}
+
+#[test]
+fn creating_from_exactly_the_images_of_a_cluster_returns_that_cluster_unchanged() {
+    let fixture = Fixture::new();
+    let ids = fixture.rows(&["a", "b", "c", "d"]);
+    let pair = create(&fixture.cache(), &[ids[0], ids[1]]).unwrap();
+    let alone = create(&fixture.cache(), &[ids[3]]).unwrap();
+    rename(&fixture.cache(), pair.id, Some("Pair")).unwrap();
+    rename(&fixture.cache(), alone.id, Some("Alone")).unwrap();
+
+    // The same images (in any order, repeated or with an unknown id): nothing changes.
+    let again = create(&fixture.cache(), &[ids[1], 9999, ids[0], ids[1]]).unwrap();
+    assert_eq!(
+        (again.id, again.name.as_deref(), again.size),
+        (pair.id, Some("Pair"), 2)
+    );
+    // A cluster of one image too.
+    let again = create(&fixture.cache(), &[ids[3]]).unwrap();
+    assert_eq!((again.id, again.name.as_deref()), (alone.id, Some("Alone")));
+    let layout = fixture.layout(SortKey::Cluster);
+    assert_eq!(layout[0].1, Some(pair.id));
+    assert_eq!(layout[2].1, Some(alone.id));
+    // No cluster was made: the next one has the next number.
+    let next = create(&fixture.cache(), &[ids[2]]).unwrap();
+    assert_eq!(next.id, alone.id + 1);
+}
+
+#[test]
+fn a_part_of_a_cluster_or_more_than_a_cluster_is_a_new_cluster() {
+    let fixture = Fixture::new();
+    let ids = fixture.rows(&["a", "b", "c"]);
+    let pair = create(&fixture.cache(), &[ids[0], ids[1]]).unwrap();
+    // Part of it: `a` moves out and the pair keeps `b`.
+    let part = create(&fixture.cache(), &[ids[0]]).unwrap();
+    assert_ne!(part.id, pair.id);
+    assert_eq!(fixture.store().cluster(pair.id).unwrap().unwrap().size, 1);
+    // More than it: the cluster of `b` and an image of none.
+    let more = create(&fixture.cache(), &[ids[1], ids[2]]).unwrap();
+    assert_ne!(more.id, pair.id);
+    assert_eq!(fixture.store().cluster(pair.id).unwrap(), None);
+    // Images of two clusters, each whole: a new cluster, both are gone.
+    let both = create(&fixture.cache(), &[ids[0], ids[1], ids[2]]).unwrap();
+    assert_eq!(both.size, 3);
+    assert_eq!(fixture.store().cluster(part.id).unwrap(), None);
+    assert_eq!(fixture.store().cluster(more.id).unwrap(), None);
 }
 
 #[test]

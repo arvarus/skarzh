@@ -88,7 +88,9 @@ pub fn normalise_name(name: Option<&str>) -> Result<Option<String>, ClusterError
 
 /// Makes one new cluster of the images with these ids, in one transaction. Repeated ids count
 /// once, ids that are not in the index (an image a scan removed meanwhile) are skipped, images that
-/// were in another cluster are moved, and a cluster left without any image disappears.
+/// were in another cluster are moved, and a cluster left without any image disappears. When the
+/// images are exactly all the images of one existing cluster, nothing changes and that cluster is
+/// returned with its name.
 ///
 /// `invalid_argument` for no id or more than [`MAX_CLUSTER_IMAGES`]; `image_not_found` when none
 /// of the ids is in the index.
