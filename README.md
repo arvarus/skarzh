@@ -192,7 +192,7 @@ What it does, for the images found below the input folders:
 - **EXIF**: date taken (`DateTimeOriginal`, else `DateTimeDigitized`, else `DateTime`), camera make and model, orientation. Missing or damaged EXIF just leaves the fields empty. GPS is not read or stored. The date is stored as written by the camera, `YYYY-MM-DDTHH:MM:SS`, followed by the UTC offset (`+02:00`) when the file has one.
 - **Thumbnails**: at most 256 px on the longest side (aspect ratio kept, never upscaled), EXIF orientation applied, transparency flattened on white, JPEG quality 80, stored flat as `session/thumbnails/<key>.jpg`. The key is the first 128 bits of the SHA-256 of the lower-cased path, the modification time and the size, in hexadecimal, so a changed file gets a new thumbnail and an unchanged one finds its own.
 - **Previews**: the larger image of the side panel, made on demand (see Previews).
-- **Perceptual hash**: 64-bit dHash (`image_hasher`, gradient 8x8) of the orientation-corrected thumbnail, so a resized, recompressed or rotated copy stays close. Two images are duplicates when the Hamming distance of their hashes is at most 5 (a parameter); duplicates are grouped transitively (connected components), by comparing every pair, which is fine up to about 20 000 images.
+- **Perceptual hash**: 64-bit dHash (`image_hasher`, gradient 8x8) of the orientation-corrected thumbnail, so a resized, recompressed or rotated copy stays close. Two images are duplicates when the Hamming distance of their hashes is at most 5 (a parameter); duplicates are grouped transitively (connected components), by comparing every pair, which is fine up to about 20 000 images (the same cost applies to the similarity sort below).
 - **Index**: SQLite (`rusqlite`, bundled) in `session/cache/index.db`, WAL mode, schema version in `PRAGMA user_version` (migrations are applied in order, a newer schema is refused). One row per image: path (unique), size, modification time (ns), pixel size after orientation, format, date taken, camera make and model, orientation, thumbnail file name, hash, `error` (`<code>: <message>` when the file could not be processed) and scan time.
 
 Incremental rules (`library::pipeline::run`): a row whose path, size and modification time are unchanged, and whose thumbnail file still exists, is reused without reading the file (an unchanged file with an error is not retried). A changed file is recomputed in place (same id) and its previous thumbnail removed. A row whose file is gone is deleted with its thumbnail, except below a folder that could not be read in that run. Thumbnail files that no row refers to are removed. A file that cannot be decoded gets its `error` recorded and never stops the run; images over 100 megapixels (still enough for large panoramas) are refused the same way. The work is done by a `rayon` pool of cores - 1 threads (at least 1), one image decoded at a time per worker, within a memory budget (see Memory); a cancel token is checked between files and a progress callback (`scanning` then `indexing`, `done` of `total`) is called from the calling thread. A cancelled run keeps a consistent index and prunes nothing.
@@ -235,18 +235,30 @@ One scan runs at a time, on its own OS thread (`std::thread`: neither the main t
 
 Errors are `{ code, message }` (see the error codes below); the arguments are named like the properties below.
 
-| Command                                 | Result                                                                                        |
-| --------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `scan_start()`                          | nothing; starts the job and returns at once                                                   |
-| `scan_cancel()`                         | nothing; stops the running job (nothing happens when there is none)                           |
-| `scan_status()`                         | `ScanStatus`: `idle`, `running` (+ latest progress), `finished`, `failed`, `cancelled`        |
-| `library_stats()`                       | `{ total, failed, hashed }`                                                                   |
-| `library_list({ sort, offset, limit })` | `ImageRecord[]`: `sort` is `"path"` (default) or `"dateTaken"`; `limit` is capped at 1000     |
-| `library_get({ id })`                   | the `ImageRecord`, or `null`                                                                  |
-| `library_preview({ id })`               | the absolute path of the JPEG preview (1600 px at most), made now unless it exists            |
-| `duplicate_groups({ maxDistance })`     | `number[][]`: groups of image ids; `maxDistance` 0 to 64 (default 5), else `invalid_argument` |
+| Command                                                     | Result                                                                                                                                                                                                                                  |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scan_start()`                                              | nothing; starts the job and returns at once                                                                                                                                                                                             |
+| `scan_cancel()`                                             | nothing; stops the running job (nothing happens when there is none)                                                                                                                                                                     |
+| `scan_status()`                                             | `ScanStatus`: `idle`, `running` (+ latest progress), `finished`, `failed`, `cancelled`                                                                                                                                                  |
+| `library_stats()`                                           | `{ total, failed, hashed }`                                                                                                                                                                                                             |
+| `library_list({ sort, offset, limit, similarityDistance })` | `ImageRecord[]`: `sort` is `"path"` (default), `"dateTaken"` or `"similarity"` (see Similarity order); `limit` is capped at 1000; `similarityDistance` 0 to 64 (default 5, `invalid_argument` otherwise) is only read by `"similarity"` |
+| `library_get({ id })`                                       | the `ImageRecord`, or `null`                                                                                                                                                                                                            |
+| `library_preview({ id })`                                   | the absolute path of the JPEG preview (1600 px at most), made now unless it exists                                                                                                                                                      |
+| `duplicate_groups({ maxDistance })`                         | `number[][]`: groups of image ids; `maxDistance` 0 to 64 (default 5), else `invalid_argument`                                                                                                                                           |
 
 The queries open their own short-lived read-only connection on `cache/index.db`, so they work while a job writes. Before the first scan (no index yet) they return an empty result, not an error; they never create anything.
+
+#### Similarity order
+
+`library_list` with `sort: "similarity"` puts the near-duplicates next to each other, for a Hamming distance of at most `similarityDistance` between hashes (the front end offers strict / standard / wide as 2 / 5 / 10). The order is:
+
+1. the groups of near-duplicates (connected components, as `duplicate_groups`), the largest group first; groups of the same size are ordered by the path of their first image; inside a group the images are ordered by path;
+2. then the images that have a hash and no similar image, by path;
+3. then the images without a hash (scan error), by path.
+
+"By path" is the order of `sort: "path"` (case-insensitive, then id). The dHash finds near-duplicates (a resized, recompressed or slightly edited copy), not pictures that look alike for a human.
+
+The order of the whole library cannot be made by SQLite, so it is computed from all the hashes (every pair is compared: O(n²), a fraction of a second up to about 20 000 images, which is the limit; beyond it the first page of a new order takes noticeably longer) and kept in memory for the last 3 distances (8 bytes per image); a page is a slice of it. It is computed again after every scan end (finished, cancelled or failed), after a reset, and about once per second while a scan runs. A page can be shorter than `limit` while a scan runs, because an image that vanished since the order was made is skipped. `ImageRecord` is the same for every sort.
 
 An `ImageRecord` has the fields of the index row (`id`, `path`, `size`, `width`, `height`, `format`, `dateTaken`, `cameraMake`, `cameraModel`, `orientation`, `thumbnail`, `dhash` as 16 hexadecimal digits, `error`, `scannedAt`) plus `thumbnailPath`: the absolute Windows path of the thumbnail file, or `null`. It is built from the session thumbnails folder and the stored name only when that name is exactly `<32 lower-case hex>.jpg`, so nothing outside the folder can be produced. It also has `modifiedMs`, the modification time of the file when it was indexed, in milliseconds since the Unix epoch (the index keeps nanoseconds, which do not fit a JavaScript number).
 
@@ -272,7 +284,7 @@ Emitted to the window with `app.emit`, payloads in camelCase:
 | `scan_cancel_timeout`  | `session_reset` could not stop the running scan within 10 seconds: nothing was deleted           |
 | `index_database`       | the index database could not be read or written                                                  |
 | `index_schema_too_new` | the index was written by a newer version                                                         |
-| `invalid_argument`     | a parameter is out of range (`maxDistance`)                                                      |
+| `invalid_argument`     | a parameter is out of range (`maxDistance`, `similarityDistance`)                                |
 | `image_not_found`      | `library_preview` for an id that is not in the index (or a session that was reset meanwhile)     |
 | `preview_cancelled`    | `library_preview` interrupted by a session reset                                                 |
 | `unsupported_format`   | `library_preview`: the content is not a supported image format (also an image error code)        |

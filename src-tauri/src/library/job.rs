@@ -41,6 +41,7 @@ use serde::Serialize;
 use super::error::LibraryError;
 use super::memory::{self, MemoryLimiter};
 use super::pipeline::{self, Options, Summary};
+use super::similarity::SimilarityCache;
 use super::{CancelToken, Phase, Progress};
 
 /// At most one progress event per this interval (about ten per second).
@@ -211,6 +212,9 @@ struct Shared {
     /// Cancelled by a reset (before it waits for the queries) so that a preview being generated
     /// gives up at once instead of making the reset wait; replaced once the reset is over.
     preview_cancel: Mutex<CancelToken>,
+    /// The orders of the similarity sort and their generation, bumped when the rows may have
+    /// changed (see the module doc of [`similarity`](super::similarity)).
+    similarity: SimilarityCache,
 }
 
 impl Shared {
@@ -256,6 +260,7 @@ impl LibraryJob {
                 gate: RwLock::new(()),
                 limiter: Arc::new(MemoryLimiter::new(memory::default_budget())),
                 preview_cancel: Mutex::new(CancelToken::new()),
+                similarity: SimilarityCache::new(),
             }),
         }
     }
@@ -321,6 +326,7 @@ impl LibraryJob {
         let mut state = self.shared.lock();
         if !state.blocked && !matches!(state.status, ScanStatus::Running { .. }) {
             state.status = ScanStatus::Idle;
+            self.shared.similarity.bump();
         }
     }
 
@@ -331,6 +337,12 @@ impl LibraryJob {
             .gate
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The cache of the similarity orders. Its generation is bumped when a job ends, when a
+    /// session is reset or marked idle, and (throttled) while a job runs.
+    pub fn similarity(&self) -> &SimilarityCache {
+        &self.shared.similarity
     }
 
     /// The memory limiter of the full-size decodes: the scans started by [`start`](Self::start)
@@ -363,6 +375,8 @@ impl LibraryJob {
             .gate
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        // No query reads the index any more: what was computed from it is out of date.
+        self.shared.similarity.bump();
         let mut state = self.shared.lock();
         state.blocked = true;
         if let Some(cancel) = &state.cancel {
@@ -408,6 +422,8 @@ impl Drop for ResetGuard<'_> {
         state.blocked = false;
         state.cancel = None;
         state.status = ScanStatus::Idle;
+        // The session directory is gone (or kept, after a failed deletion): start over.
+        self.shared.similarity.bump();
         self.shared.renew_preview_token();
         self.shared.changed.notify_all();
     }
@@ -430,6 +446,8 @@ fn run_job(shared: &Shared, request: &ScanRequest, cancel: &CancelToken, sink: &
                 {
                     *latest = Some(progress);
                 }
+                // Reports of the indexing phase come after a batch was committed.
+                shared.similarity.note_progress(Instant::now());
                 for report in throttle.push(progress, Instant::now()) {
                     sink(ScanEvent::Progress(report));
                 }
@@ -475,6 +493,10 @@ fn run_job(shared: &Shared, request: &ScanRequest, cancel: &CancelToken, sink: &
             )
         }
     };
+
+    // The rows changed (also when the job stopped early, and the pruning has no report): the
+    // orders computed so far are out of date. Before the status, so whoever reacts to it sees it.
+    shared.similarity.bump();
 
     // Publish the final status first, so that a listener that reacts to the event sees it, then
     // emit. A reset waits for this thread to return, so the event is never sent after it.

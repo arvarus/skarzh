@@ -288,6 +288,63 @@ fn a_scan_with_its_own_budget_does_not_use_the_shared_limiter() {
 }
 
 #[test]
+fn the_similarity_generation_moves_when_a_job_ends_and_when_a_session_is_reset() {
+    let fixture = Fixture::new(3);
+    let job = LibraryJob::new();
+    let initial = job.similarity().generation();
+
+    job.start(fixture.request(), Recorder::default().sink())
+        .unwrap();
+    wait_for(&job, is_over);
+    let after_scan = job.similarity().generation();
+    assert!(after_scan > initial);
+
+    // A cancelled job and a failed one end the same way.
+    let (sink, hold) = holding_sink(&Recorder::default());
+    job.start(fixture.request(), sink).unwrap();
+    hold.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    job.cancel();
+    hold.release();
+    wait_for(&job, is_over);
+    let after_cancel = job.similarity().generation();
+    assert!(after_cancel > after_scan);
+
+    let request = fixture.request();
+    fs::remove_dir_all(&request.cache_dir).unwrap();
+    fs::write(&request.cache_dir, b"in the way").unwrap();
+    job.start(request, Recorder::default().sink()).unwrap();
+    assert!(matches!(wait_for(&job, is_over), ScanStatus::Failed { .. }));
+    let after_failure = job.similarity().generation();
+    assert!(after_failure > after_cancel);
+
+    drop(job.begin_reset(Duration::from_secs(5)).unwrap());
+    assert!(job.similarity().generation() > after_failure);
+}
+
+#[test]
+fn the_similarity_generation_moves_while_a_job_runs() {
+    let fixture = Fixture::new(5);
+    let job = LibraryJob::new();
+    let before = job.similarity().generation();
+    let (sink, hold) = holding_sink(&Recorder::default());
+    job.start(fixture.request(), sink).unwrap();
+    hold.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    // The first progress report already moved it: the rows of a running job are not cached for
+    // long.
+    assert!(job.similarity().generation() > before);
+    hold.release();
+    wait_for(&job, is_over);
+}
+
+#[test]
+fn marking_the_job_idle_moves_the_similarity_generation() {
+    let job = LibraryJob::new();
+    let before = job.similarity().generation();
+    job.mark_idle();
+    assert!(job.similarity().generation() > before);
+}
+
+#[test]
 fn a_second_run_does_nothing_new() {
     let fixture = Fixture::new(4);
     let job = LibraryJob::new();

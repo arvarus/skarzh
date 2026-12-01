@@ -49,6 +49,10 @@ const MIGRATIONS: [&str; 1] = ["
     CREATE INDEX images_date_taken ON images (date_taken);
 "];
 
+/// How many ids [`IndexStore::get_many`] puts in one `IN (...)` (far under the SQLite limit of
+/// bound parameters).
+const IDS_PER_QUERY: usize = 500;
+
 const COLUMNS: &str = "id, path, size, mtime_ns, width, height, format, date_taken, camera_make, \
                        camera_model, orientation, thumbnail, dhash, error, scanned_at";
 
@@ -327,6 +331,40 @@ impl IndexStore {
             ],
             read_record,
         )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The rows with these ids, in the order of `ids` (an id given twice gives its row twice);
+    /// ids that have no row any more are skipped. Reads by chunks of [`IDS_PER_QUERY`].
+    pub fn get_many(&self, ids: &[i64]) -> Result<Vec<ImageRecord>, LibraryError> {
+        let mut found: HashMap<i64, ImageRecord> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(IDS_PER_QUERY) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM images WHERE id IN ({placeholders})"
+            ))?;
+            let rows = statement.query_map(rusqlite::params_from_iter(chunk), read_record)?;
+            for record in rows {
+                let record = record?;
+                found.insert(record.id, record);
+            }
+        }
+        Ok(ids.iter().filter_map(|id| found.get(id).cloned()).collect())
+    }
+
+    /// The `(id, hash)` of every row, in the order of [`SortKey::Path`] (`hash` is `None` for a
+    /// row without one): the input of [`similarity::order`](super::similarity::order), which only
+    /// needs the ids and the hashes, the position giving the order of the paths.
+    pub fn similarity_rows(&self) -> Result<Vec<(i64, Option<u64>)>, LibraryError> {
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT id, dhash FROM images ORDER BY path COLLATE NOCASE, id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?.map(|hash| hash as u64),
+            ))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -661,6 +699,60 @@ mod tests {
         assert_eq!(
             store.thumbnail_names().unwrap(),
             HashSet::from(["a.jpg".to_string()])
+        );
+    }
+
+    #[test]
+    fn get_many_keeps_the_order_of_the_ids_and_skips_the_missing_ones() {
+        let (_tmp, store) = open_temp();
+        let ids: Vec<i64> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| store.upsert(&image(name)).unwrap())
+            .collect();
+        let paths = |ids: &[i64]| -> Vec<String> {
+            store
+                .get_many(ids)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.data.path)
+                .collect()
+        };
+        assert_eq!(paths(&[ids[2], ids[0], 999, ids[3]]), ["c", "a", "d"]);
+        assert!(paths(&[]).is_empty());
+        assert!(paths(&[999]).is_empty());
+    }
+
+    #[test]
+    fn get_many_reads_more_ids_than_one_query_holds() {
+        let (_tmp, mut store) = open_temp();
+        let ids: Vec<i64> = store
+            .transaction(|store| {
+                (0..(IDS_PER_QUERY * 2 + 7))
+                    .map(|n| store.upsert(&image(&format!("img{n:05}"))))
+                    .collect::<Result<_, _>>()
+            })
+            .unwrap();
+        let reversed: Vec<i64> = ids.iter().rev().copied().collect();
+        let records = store.get_many(&reversed).unwrap();
+        let got: Vec<i64> = records.iter().map(|record| record.id).collect();
+        assert_eq!(got, reversed);
+    }
+
+    #[test]
+    fn similarity_rows_are_in_path_order_with_or_without_a_hash() {
+        let (_tmp, store) = open_temp();
+        let mut unhashed = image("B.jpg");
+        unhashed.dhash = None;
+        let b = store.upsert(&unhashed).unwrap();
+        let c = store.upsert(&image("c.jpg")).unwrap();
+        let a = store.upsert(&image("a.jpg")).unwrap();
+        assert_eq!(
+            store.similarity_rows().unwrap(),
+            vec![
+                (a, Some(0xDEAD_BEEF_0000_0001)),
+                (b, None),
+                (c, Some(0xDEAD_BEEF_0000_0001))
+            ]
         );
     }
 

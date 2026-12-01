@@ -42,19 +42,25 @@ impl QueryError {
     }
 }
 
-/// How `list` orders the images, as the front end writes it.
+/// How the images are ordered, as the front end writes it (`path`, `dateTaken`, `similarity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Sort {
     Path,
     DateTaken,
+    /// Near-duplicates next to each other, see [`similarity`](super::similarity). It cannot be
+    /// done by the database: [`list`] does not know it, see [`Sort::sql_key`].
+    Similarity,
 }
 
-impl From<Sort> for SortKey {
-    fn from(sort: Sort) -> Self {
-        match sort {
-            Sort::Path => SortKey::Path,
-            Sort::DateTaken => SortKey::DateTaken,
+impl Sort {
+    /// The order the index sorts by itself ([`list`]); `None` for [`Sort::Similarity`], served by
+    /// [`similarity::list_page`](super::similarity::list_page).
+    pub fn sql_key(self) -> Option<SortKey> {
+        match self {
+            Sort::Path => Some(SortKey::Path),
+            Sort::DateTaken => Some(SortKey::DateTaken),
+            Sort::Similarity => None,
         }
     }
 }
@@ -81,7 +87,7 @@ pub fn thumbnail_path(thumbnails_dir: &Path, name: Option<&str>) -> Option<Strin
     thumbnails_dir.join(name).to_str().map(str::to_owned)
 }
 
-fn view(record: ImageRecord, thumbnails_dir: &Path) -> ImageView {
+pub(super) fn view(record: ImageRecord, thumbnails_dir: &Path) -> ImageView {
     let thumbnail_path = thumbnail_path(thumbnails_dir, record.thumbnail.as_deref());
     let modified_ms = record.mtime_ns.div_euclid(1_000_000);
     ImageView {
@@ -104,14 +110,14 @@ pub fn stats(cache_dir: &Path) -> Result<Counts, LibraryError> {
 pub fn list(
     cache_dir: &Path,
     thumbnails_dir: &Path,
-    sort: Sort,
+    sort: SortKey,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<ImageView>, LibraryError> {
     let Some(index) = IndexStore::open_read_only(cache_dir)? else {
         return Ok(Vec::new());
     };
-    let records = index.list(sort.into(), offset, limit.min(MAX_PAGE_SIZE))?;
+    let records = index.list(sort, offset, limit.min(MAX_PAGE_SIZE))?;
     Ok(records
         .into_iter()
         .map(|record| view(record, thumbnails_dir))
@@ -130,6 +136,22 @@ pub fn get(
     Ok(index.get(id)?.map(|record| view(record, thumbnails_dir)))
 }
 
+/// A Hamming distance given by the front end: [`DEFAULT_MAX_DISTANCE`] when absent, 0 to
+/// [`MAX_DISTANCE_LIMIT`] allowed, anything else is an `invalid_argument` error naming `name`.
+pub fn parse_distance(name: &str, value: Option<i64>) -> Result<u32, QueryError> {
+    match value {
+        None => Ok(DEFAULT_MAX_DISTANCE),
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|value| *value <= MAX_DISTANCE_LIMIT)
+            .ok_or_else(|| {
+                QueryError::InvalidArgument(format!(
+                    "{name} must be between 0 and {MAX_DISTANCE_LIMIT}, got {value}"
+                ))
+            }),
+    }
+}
+
 /// The groups of duplicate images (ids, see [`hash::group_duplicates`]), comparing the hashes
 /// with a Hamming distance of at most `max_distance` ([`DEFAULT_MAX_DISTANCE`] by default, 0 to
 /// [`MAX_DISTANCE_LIMIT`] allowed, anything else is an `invalid_argument` error). Empty when
@@ -138,17 +160,7 @@ pub fn duplicate_groups(
     cache_dir: &Path,
     max_distance: Option<i64>,
 ) -> Result<Vec<Vec<i64>>, QueryError> {
-    let max_distance = match max_distance {
-        None => DEFAULT_MAX_DISTANCE,
-        Some(value) => u32::try_from(value)
-            .ok()
-            .filter(|value| *value <= MAX_DISTANCE_LIMIT)
-            .ok_or_else(|| {
-                QueryError::InvalidArgument(format!(
-                    "maxDistance must be between 0 and {MAX_DISTANCE_LIMIT}, got {value}"
-                ))
-            })?,
-    };
+    let max_distance = parse_distance("maxDistance", max_distance)?;
     let Some(index) = IndexStore::open_read_only(cache_dir)? else {
         return Ok(Vec::new());
     };
