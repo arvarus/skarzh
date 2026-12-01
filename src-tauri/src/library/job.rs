@@ -356,6 +356,11 @@ impl LibraryJob {
 
     /// Takes the read side of the gate: held by a query while it has the index open, so that a
     /// reset never deletes the directory under it. Cheap, and shared between queries.
+    ///
+    /// Never hold it across something that can hang (the read of an original file, a network
+    /// share): [`begin_reset`](Self::begin_reset) waits for it without a timeout, and a reader
+    /// that arrives while it waits is queued behind it on Windows (see the test
+    /// `pending_writer_and_a_late_reader...`), so every query would wait too.
     pub fn read_access(&self) -> RwLockReadGuard<'_, ()> {
         self.shared
             .gate
@@ -379,7 +384,9 @@ impl LibraryJob {
 
     /// The token a preview must check while it works: a reset cancels it before waiting for the
     /// queries. Take it after [`read_access`](Self::read_access), so that a token cancelled by a
-    /// reset in progress is never one from before it.
+    /// reset in progress is never one from before it, and check it again under the read side
+    /// before writing anything (a reset that began meanwhile has cancelled it, and a token of
+    /// before a reset stays cancelled for good): see [`preview`](super::preview).
     pub fn preview_cancel_token(&self) -> CancelToken {
         self.shared.preview_token().clone()
     }
@@ -392,14 +399,30 @@ impl LibraryJob {
     /// cancelled: the caller must not delete anything. Dropping the guard sets the status back to
     /// `idle` and lets jobs and queries in again.
     pub fn begin_reset(&self, timeout: Duration) -> Result<ResetGuard<'_>, JobError> {
+        self.begin_reset_using(timeout, &|| {})
+    }
+
+    /// [`begin_reset`](Self::begin_reset) with a hook called between the first cancellation of
+    /// the previews and the wait for the gate (tests hold a reset there to order it with another).
+    pub(crate) fn begin_reset_using(
+        &self,
+        timeout: Duration,
+        before_gate: &dyn Fn(),
+    ) -> Result<ResetGuard<'_>, JobError> {
         let deadline = Instant::now() + timeout;
-        // The previews in flight hold the read side: tell them to stop before waiting for them.
+        // Cancelled before the wait for the gate, so that the previews in flight stop early, and
+        // again once the write side is held (below): a preview checks the token under the read
+        // side before it writes (see `preview`), so it never writes into a deleted session.
         self.shared.preview_token().cancel();
+        before_gate();
         let gate = self
             .shared
             .gate
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        // A reset that ran before ours may have stored a fresh token (its guard drop, under the
+        // gate) that a preview took before we got the write side: cancel it too, under the gate.
+        self.shared.preview_token().cancel();
         // No query reads the index any more: what was computed from it is out of date.
         self.shared.similarity.bump_epoch();
         let mut state = self.shared.lock();

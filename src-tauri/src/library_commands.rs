@@ -200,18 +200,28 @@ pub fn get_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<Option<ImageView
 }
 
 /// The preview of an image (see [`preview`]): the absolute path of a JPEG of at most 1600 px under
-/// the session `previews/` folder, made now unless it already exists. Holds the read side of the
-/// query gate for the whole work, so that a reset waits for it, and uses the memory limiter and
-/// the cancel token of the job: a reset cancels a preview in progress.
+/// the session `previews/` folder, made now unless it already exists. It takes the read side of
+/// the query gate itself, only for the index lookup and for the write (**not** while the original
+/// is read and decoded, which may hang on a slow disk: a reset never waits for that), so the caller
+/// must not hold it. It uses the memory limiter and the cancel token of the job: a reset cancels a
+/// preview in progress, and a preview that ends after a reset writes nothing.
 pub fn preview_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<String, CommandError> {
-    let _access = job.read_access();
-    let cancel = job.preview_cancel_token();
-    Ok(preview::for_image(
+    preview_in_using(job, dirs, id, &|| {})
+}
+
+/// [`preview_in`] with the hook of [`preview::for_image_using`] (tests simulate a slow read).
+fn preview_in_using(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    id: i64,
+    before_read: &dyn Fn(),
+) -> Result<String, CommandError> {
+    Ok(preview::for_image_using(
+        job,
         &dirs.cache,
         &dirs.previews,
         id,
-        &job.memory_limiter(),
-        &cancel,
+        before_read,
     )?)
 }
 
