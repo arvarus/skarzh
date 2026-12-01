@@ -386,6 +386,8 @@ function sameRecord(a: ImageRecord, b: ImageRecord): boolean {
     a.path === b.path &&
     a.thumbnailPath === b.thumbnailPath &&
     a.error === b.error &&
-    a.scannedAt === b.scannedAt
+    a.scannedAt === b.scannedAt &&
+    a.clusterId === b.clusterId &&
+    a.clusterName === b.clusterName
   );
 }

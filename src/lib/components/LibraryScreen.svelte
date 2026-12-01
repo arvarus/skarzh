@@ -8,7 +8,9 @@
     type ImageSort,
     type SimilarityLevel,
   } from "#lib/library.ts";
+  import { clusterOf } from "#lib/library-messages.ts";
   import type { Session } from "#lib/session.ts";
+  import ClusterActions from "./ClusterActions.svelte";
   import ErrorAlert from "./ErrorAlert.svelte";
   import PreviewPanel from "./PreviewPanel.svelte";
   import SelectionPanel from "./SelectionPanel.svelte";
@@ -67,11 +69,12 @@
     return () => view.destroy();
   });
 
-  const sorts: ImageSort[] = ["path", "dateTaken", "similarity"];
+  const sorts: ImageSort[] = ["path", "dateTaken", "similarity", "cluster"];
   const sortLabels = {
     path: "library.sort.path",
     dateTaken: "library.sort.dateTaken",
     similarity: "library.sort.similarity",
+    cluster: "library.sort.cluster",
   } as const;
   const levelLabels = {
     strict: "library.similarity.strict",
@@ -93,6 +96,26 @@
 </script>
 
 <svelte:window onkeydown={onwindowkeydown} />
+
+<!-- What the side panels offer about clusters: the one the images are in, and making a new one. -->
+{#snippet clusterActions(
+  cluster: { id: number; name: string | null } | null,
+  showSelect: boolean,
+)}
+  <ClusterActions
+    {cluster}
+    count={view.selection.count}
+    {showSelect}
+    canCreate={view.selection.count > 0 && (showSelect || cluster === null)}
+    busy={view.clusterBusy}
+    error={view.clusterError}
+    onCreate={() => void view.createCluster()}
+    onSelect={() => cluster && void view.selectCluster(cluster.id)}
+    onRename={(name) =>
+      cluster ? view.renameCluster(cluster.id, name) : Promise.resolve(false)}
+    onDissolve={() => cluster && void view.dissolveCluster(cluster.id)}
+  />
+{/snippet}
 
 <div class="library">
   <header>
@@ -190,14 +213,20 @@
           count={view.selection.count}
           totalBytes={view.selection.totalBytes}
           onClose={closePanel}
-        />
+        >
+          {@render clusterActions(view.selectionCluster, false)}
+        </SelectionPanel>
       {:else if view.hasSelection}
         <PreviewPanel
           record={view.selectedRecord}
           preview={view.preview.state}
           onClose={closePanel}
           onRetry={() => view.preview.retry()}
-        />
+        >
+          {#if view.selectedRecord}
+            {@render clusterActions(clusterOf(view.selectedRecord), true)}
+          {/if}
+        </PreviewPanel>
       {/if}
     </div>
   {:else if ended && scan.kind !== "failed"}

@@ -114,6 +114,7 @@ export const en = {
   "library.sort.path": "Path",
   "library.sort.dateTaken": "Date taken",
   "library.sort.similarity": "Similarity",
+  "library.sort.cluster": "Cluster",
   "library.similarity.label": "Similarity level",
   "library.similarity.strict": "Strict",
   "library.similarity.standard": "Standard",
@@ -213,6 +214,28 @@ export const en = {
   "selection.hint":
     "Ctrl+click adds or removes an image, Shift+click selects a range, Ctrl+A selects them all and Escape clears the selection.",
 
+  // Clusters: groups of images made by hand
+  "cluster.auto": "Cluster {n}",
+  "cluster.badge.label": "In {name}",
+  "cluster.section": "Cluster",
+  "cluster.in": "In {name}",
+  "cluster.create": {
+    one: "Create a cluster from this image",
+    other: "Create a cluster from these {count} images",
+  },
+  "cluster.select": "Select the cluster",
+  "cluster.rename": "Rename",
+  "cluster.dissolve": "Dissolve",
+  "cluster.dissolve.hint":
+    "The images stay in the library; only the grouping goes.",
+  "cluster.name.label": "Cluster name",
+  "cluster.name.hint": "Leave it empty to use the automatic name ({name}).",
+  "cluster.name.save": "Save",
+  "cluster.name.cancel": "Cancel",
+  "cluster.busy": "Working…",
+  "cluster.error.title": "The cluster could not be changed",
+  "cluster.selected": "This cluster is selected.",
+
   // Full screen view
   "viewer.close": "Close the full screen view",
   "viewer.previous": "Previous image",
@@ -305,6 +328,7 @@ export const en = {
     "The photo index was created by a newer version of skarzh.",
   "error.invalid_argument": "A value sent to the application is out of range.",
   "error.image_not_found": "This image is not in the library any more.",
+  "error.cluster_not_found": "This cluster does not exist any more.",
   "error.preview_cancelled": "The preview was interrupted. Try again.",
   "error.unsupported_format": "This file format is not supported.",
   "error.too_large": "The image is too large to be previewed.",

@@ -3,14 +3,21 @@ import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
 import { ImageSelection, type SelectedImages } from "./image-selection.svelte";
 import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
 import {
+  createCluster,
   DEFAULT_SIMILARITY_LEVEL,
+  dissolveCluster,
+  getClusterMembers,
   getImage,
   getImagePosition,
   getLibraryStats,
   listImageIds,
+  MAX_CLUSTER_IMAGES,
   MAX_IDS_PAGE,
+  renameCluster,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
+  type Cluster,
+  type ClusterMembers,
   type ImageRecord,
   type ImageRef,
   type ImageSort,
@@ -47,6 +54,23 @@ export interface LibraryViewOptions {
   viewer?: ImageViewerOptions;
   /** Minimum time between two readings of the number of images while a scan runs. */
   statsRefreshMs?: number;
+}
+
+/**
+ * Whether the answer of `cluster_members` can be made the selection: it is the cluster asked for,
+ * it has images, as many as it says, and none comes twice.
+ */
+function isCompleteCluster(id: number, found: ClusterMembers): boolean {
+  const { cluster, images } = found;
+  if (cluster.id !== id || images.length === 0) return false;
+  if (images.length !== cluster.size) return false;
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, not state
+  const seen = new Set<number>();
+  for (const image of images) {
+    if (!Number.isSafeInteger(image.id) || seen.has(image.id)) return false;
+    seen.add(image.id);
+  }
+  return true;
 }
 
 /** What a selection keeps of an image. */
@@ -99,6 +123,20 @@ function refOf(record: ImageRecord): ImageRef {
  * in it moves the selection (to the previous or next image of the current order), closing it
  * keeps the selection (the panel stays); dropping the selection closes it.
  *
+ * **Clusters** (groups of images made by hand, stored by the backend): `createCluster()` makes
+ * one of the selected images, `selectCluster(id)` replaces the selection by the images of a
+ * cluster, `renameCluster(id, name)` and `dissolveCluster(id)` change it. A cluster action always
+ * ends as a plain selection of ids (what the later actions on `selection` work with): the set
+ * is replaced only by a complete answer of the backend (`cluster_members`: the cluster asked for,
+ * as many images as it says, none twice) and only when the selection did not change meanwhile.
+ * After every command the loaded pages are refreshed (the records carry `clusterId` and
+ * `clusterName`, and the `cluster` sort moves images), and the position of the focused image is
+ * looked up like after a scan; the selection stays on the same images. One command at a time
+ * (`clusterBusy`); a failure keeps everything as it was and is kept in `clusterError` (an
+ * `AppError`: show it through its code, never its text) until the next action on the selection.
+ * `selectionCluster` is the cluster whose images are exactly the selection (just made, or just
+ * selected), `null` as soon as the selection changes.
+ *
  * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
  * level is kept for the life of the screen. Changing the sort, or the level while the sort is
  * `similarity`, drops the pages, the selection and the scroll position.
@@ -120,6 +158,13 @@ export class LibraryView {
 
   /** Changes at every move of the focus made by an action: the grid scrolls to it then. */
   revealKey = $state(0);
+
+  /** A cluster command is running (the buttons wait). */
+  clusterBusy = $state(false);
+  /** The failure of the last cluster command, until the next action on the selection. */
+  clusterError = $state.raw<AppError | null>(null);
+  /** The cluster whose images are exactly the selection, `null` when the selection is another. */
+  #wholeCluster = $state.raw<Cluster | null>(null);
 
   /** Whether there is a focused image (the anchor; with one image selected, that image). */
   #hasFocus = $state(false);
@@ -207,6 +252,11 @@ export class LibraryView {
     return this.#selection;
   }
 
+  /** The cluster whose images are exactly the selection, `null` when the selection is another. */
+  get selectionCluster(): Cluster | null {
+    return this.#wholeCluster;
+  }
+
   /** Whether something is selected (the side panel is open). */
   get hasSelection(): boolean {
     return this.#hasFocus || this.#selection.count > 0;
@@ -247,7 +297,10 @@ export class LibraryView {
   get selectedRecord(): ImageRecord | undefined {
     if (!this.#hasFocus) return undefined;
     if (this.#selectedId === null) return this.pages.get(this.#knownPosition);
-    return this.#locate()?.record ?? this.#knownRecord;
+    // A page that is not up to date may hold an older record than the one last read: the record
+    // that was read again after a change (`#afterClusterChange`) must not lose to it.
+    const found = this.#locate();
+    return found?.fresh ? found.record : (this.#knownRecord ?? found?.record);
   }
 
   /**
@@ -271,7 +324,7 @@ export class LibraryView {
       this.clearSelection();
       return;
     }
-    this.#op++;
+    this.#touch();
     const record = this.pages.getFresh(index);
     this.#setFocus(index, record);
     this.#seen.clear();
@@ -292,7 +345,7 @@ export class LibraryView {
     const record = this.pages.getFresh(index);
     if (!record) return;
     this.#syncFocus();
-    this.#op++;
+    this.#touch();
     if (this.#selection.remove(record.id)) {
       this.#seen.delete(record.id);
     } else {
@@ -319,7 +372,7 @@ export class LibraryView {
     }
     const first = Math.min(anchor, index);
     const last = Math.max(anchor, index);
-    const op = ++this.#op;
+    const op = this.#touch();
     const loaded = this.#loadedRange(first, last);
     if (loaded) {
       this.#selection.replace(loaded);
@@ -335,12 +388,86 @@ export class LibraryView {
    */
   selectAll(): void {
     if (this.total === 0) return;
-    void this.#applyRange(++this.#op, 0, this.total - 1);
+    void this.#applyRange(this.#touch(), 0, this.total - 1);
+  }
+
+  /**
+   * Makes one new cluster of the selected images (they leave the cluster they were in; a
+   * cluster left empty disappears). `true` when it was made. The selection is unchanged and, when
+   * it did not change meanwhile, is now exactly that cluster (`selectionCluster`).
+   */
+  async createCluster(): Promise<boolean> {
+    if (this.clusterBusy) return false;
+    const ids = this.#selection.ids();
+    if (ids.length === 0) return false;
+    this.clusterError = null;
+    if (ids.length > MAX_CLUSTER_IMAGES) {
+      // Not worth sending: the backend would refuse it.
+      this.clusterError = { code: "invalid_argument", message: "" };
+      return false;
+    }
+    const op = this.#op;
+    return this.#clusterCommand(async () => {
+      const cluster = await createCluster(ids);
+      if (this.#destroyed) return false;
+      this.#afterClusterChange();
+      if (op === this.#op && cluster.size === ids.length) {
+        this.#wholeCluster = cluster;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Replaces the selection by the images of a cluster (a complete answer only, see above); the
+   * focused image stays where it was when it is one of them. `true` when it was done.
+   */
+  async selectCluster(id: number): Promise<boolean> {
+    if (this.clusterBusy) return false;
+    const op = this.#touch();
+    return this.#clusterCommand(async () => {
+      const found = await getClusterMembers(id);
+      if (this.#destroyed || op !== this.#op) return false;
+      if (!isCompleteCluster(id, found)) {
+        this.clusterError = { code: "internal_error", message: "" };
+        return false;
+      }
+      this.#selection.replace(found.images);
+      this.#reconcile();
+      this.#wholeCluster = found.cluster;
+      return true;
+    });
+  }
+
+  /** Gives a cluster a name, or its automatic name back when `name` is blank. */
+  async renameCluster(id: number, name: string): Promise<boolean> {
+    if (this.clusterBusy) return false;
+    this.clusterError = null;
+    return this.#clusterCommand(async () => {
+      const cluster = await renameCluster(id, name.trim() === "" ? null : name);
+      if (this.#destroyed) return false;
+      this.#afterClusterChange();
+      if (this.#wholeCluster?.id === id) this.#wholeCluster = cluster;
+      return true;
+    });
+  }
+
+  /** Dissolves a cluster: its images stay in the library and stay selected. */
+  async dissolveCluster(id: number): Promise<boolean> {
+    if (this.clusterBusy) return false;
+    this.clusterError = null;
+    return this.#clusterCommand(async () => {
+      await dissolveCluster(id);
+      if (this.#destroyed) return false;
+      this.#afterClusterChange();
+      if (this.#wholeCluster?.id === id) this.#wholeCluster = null;
+      return true;
+    });
   }
 
   /** Empties the selection: closes the side panel (and the full screen view, which needs one). */
   clearSelection(): void {
-    this.#op++;
+    this.#touch();
     this.#lookup++;
     this.#hasFocus = false;
     this.#selectedId = null;
@@ -433,6 +560,63 @@ export class LibraryView {
       this.clearSelection();
       this.generation++;
     }
+  }
+
+  /**
+   * Notes a change of the selection by an action: a read of ids asked before it is dropped, the
+   * selection is no longer a cluster as such and the failure of a cluster command is forgotten.
+   */
+  #touch(): number {
+    this.#wholeCluster = null;
+    this.clusterError = null;
+    return ++this.#op;
+  }
+
+  /**
+   * Runs a cluster command, one at a time. A failure keeps the selection as it is and is kept in
+   * `clusterError`; one that says the cluster or an image is gone also refreshes the pages, which
+   * show stale clusters.
+   */
+  async #clusterCommand(work: () => Promise<boolean>): Promise<boolean> {
+    this.clusterBusy = true;
+    try {
+      return await work();
+    } catch (error) {
+      if (this.#destroyed) return false;
+      const failure = toAppError(error);
+      this.clusterError = failure;
+      if (
+        failure.code === "cluster_not_found" ||
+        failure.code === "image_not_found"
+      ) {
+        this.#afterClusterChange();
+      }
+      return false;
+    } finally {
+      this.clusterBusy = false;
+    }
+  }
+
+  /**
+   * The clusters changed: the records of the loaded pages are outdated (and, under the `cluster`
+   * sort, so is the order). The pages are fetched again, the position of the focused image is
+   * looked up like after a scan, and its record is read again (its page may not be loaded).
+   */
+  #afterClusterChange(): void {
+    this.#syncFocus();
+    this.pages.invalidate();
+    this.#wantLookup();
+    const id = this.#selectedId;
+    if (id === null) return;
+    void getImage(id)
+      .then((image) => {
+        if (this.#destroyed || image === null || id !== this.#selectedId)
+          return;
+        this.#knownRecord = image;
+      })
+      .catch(() => {
+        // The record of the page that comes back shows the change.
+      });
   }
 
   /** Where the loaded pages hold the focused image, `undefined` when they do not (or none). */

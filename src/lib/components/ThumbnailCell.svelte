@@ -1,7 +1,12 @@
 <script lang="ts">
   import { t } from "#lib/i18n/index.ts";
   import { thumbnailUrl, type ImageRecord } from "#lib/library.ts";
-  import { fileName, imageErrorKey } from "#lib/library-messages.ts";
+  import {
+    clusterDisplayName,
+    clusterOf,
+    fileName,
+    imageErrorKey,
+  } from "#lib/library-messages.ts";
 
   let {
     id,
@@ -44,6 +49,11 @@
   const label = $derived(
     reason === null ? name : t("image.label", { name, reason }),
   );
+  // The cluster of the image, named as the user sees it ("Cluster 3" while it has no name).
+  const cluster = $derived.by(() => {
+    const found = clusterOf(record);
+    return found ? clusterDisplayName(found) : null;
+  });
 </script>
 
 <div
@@ -92,6 +102,11 @@
         onerror={() => (brokenUrl = url)}
       />
     {/if}
+    {#if cluster !== null}
+      <span class="badge" title={t("cluster.badge.label", { name: cluster })}>
+        {cluster}
+      </span>
+    {/if}
     <span class="caption" aria-hidden="true">{name}</span>
   {/if}
 </div>
@@ -128,6 +143,21 @@
     color: var(--text-muted);
     text-align: center;
     font-size: 0.8rem;
+  }
+
+  .badge {
+    position: absolute;
+    inset: 6px auto auto 6px;
+    max-width: calc(100% - 12px);
+    padding: 1px 6px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    line-height: 1.4;
+    color: #fff;
+    background: rgb(0 0 0 / 0.65);
   }
 
   .caption {

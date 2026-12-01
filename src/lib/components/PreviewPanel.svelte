@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import { t } from "#lib/i18n/index.ts";
   import { imageDetails } from "#lib/image-details.ts";
   import type { PreviewState } from "#lib/image-preview.svelte.ts";
@@ -15,6 +16,7 @@
     preview,
     onClose,
     onRetry,
+    children,
   }: {
     /** The selected image; `undefined` while its page of the grid is not loaded yet. */
     record: ImageRecord | undefined;
@@ -22,6 +24,8 @@
     preview: PreviewState;
     onClose: () => void;
     onRetry: () => void;
+    /** What goes under the details (the cluster actions). */
+    children?: Snippet;
   } = $props();
 
   const name = $derived(record ? fileName(record.path) : "");
@@ -133,6 +137,8 @@
       {/each}
     </dl>
   {/if}
+
+  {@render children?.()}
 </aside>
 
 <style>

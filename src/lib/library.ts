@@ -99,13 +99,38 @@ export interface ImageRecord {
   scannedAt: string;
   /** Modification time of the file when it was indexed, in milliseconds since the Unix epoch. */
   modifiedMs: number;
+  /**
+   * The cluster the image is in (an image is in at most one), `null` when in none. The id is also
+   * the number of the cluster: it is never reused within a session.
+   */
+  clusterId: number | null;
+  /** The name the user gave to that cluster, `null` while it has none (and without a cluster). */
+  clusterName: string | null;
 }
 
+/** A cluster, as the cluster commands return it. */
+export interface Cluster {
+  /** Creation order, never reused within a session; shown as the number of an unnamed cluster. */
+  id: number;
+  /** The name the user gave, `null` while the cluster has none. */
+  name: string | null;
+  /** Number of images of the cluster. */
+  size: number;
+}
+
+/** The most images a cluster can be made of at once (`cluster_create`). */
+export const MAX_CLUSTER_IMAGES = 100_000;
+
+/** The longest name of a cluster, in characters (after trimming). */
+export const MAX_CLUSTER_NAME_LENGTH = 80;
+
 /**
- * Order of {@link listImages}: by path, by date taken (oldest first, undated last), or by
- * similarity (near-duplicate images next to each other, see {@link SimilarityLevel}).
+ * Order of {@link listImages}: by path, by date taken (oldest first, undated last), by
+ * similarity (near-duplicate images next to each other, see {@link SimilarityLevel}), or by
+ * cluster (the clusters in the order they were made, their images by path, then the images that
+ * are in none, by path).
  */
-export type ImageSort = "path" | "dateTaken" | "similarity";
+export type ImageSort = "path" | "dateTaken" | "similarity" | "cluster";
 
 /** Largest page the backend returns; a bigger `limit` is lowered to it. */
 export const MAX_PAGE_SIZE = 1000;
@@ -249,6 +274,48 @@ export function getImagePosition(
     sort,
     similarityDistance: sort === "similarity" ? similarityDistance : undefined,
   });
+}
+
+/**
+ * Makes one new cluster of the images with these ids (`MAX_CLUSTER_IMAGES` at most): images that
+ * were in another cluster move, and a cluster left without images disappears. Ids the library no
+ * longer has are skipped. Fails with `invalid_argument` (none, or too many) and `image_not_found`
+ * (none of them is in the library).
+ */
+export function createCluster(ids: number[]): Promise<Cluster> {
+  return invokeCommand<Cluster>("cluster_create", { ids });
+}
+
+/**
+ * Gives a cluster a name (trimmed, 1 to {@link MAX_CLUSTER_NAME_LENGTH} characters, `invalid_argument`
+ * otherwise), or back its automatic name when `name` is `null` or empty. Fails with
+ * `cluster_not_found`.
+ */
+export function renameCluster(
+  id: number,
+  name: string | null,
+): Promise<Cluster> {
+  return invokeCommand<Cluster>("cluster_rename", { id, name });
+}
+
+/** Dissolves a cluster: its images stay in the library. Fails with `cluster_not_found`. */
+export function dissolveCluster(id: number): Promise<void> {
+  return invokeCommand<void>("cluster_dissolve", { id });
+}
+
+/** A cluster with its images (`cluster_members`). */
+export interface ClusterMembers {
+  cluster: Cluster;
+  /** The images by path, with their sizes: `cluster.size` of them (read in one snapshot). */
+  images: ImageRef[];
+}
+
+/**
+ * A cluster and the ids and sizes of its images, by path (what a selection needs). Fails with
+ * `cluster_not_found`.
+ */
+export function getClusterMembers(id: number): Promise<ClusterMembers> {
+  return invokeCommand<ClusterMembers>("cluster_members", { id });
 }
 
 /**

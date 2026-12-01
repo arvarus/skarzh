@@ -1,6 +1,6 @@
-import type { SimpleKey } from "#lib/i18n/index.ts";
+import { t, type SimpleKey } from "#lib/i18n/index.ts";
 import { errorMessageKey } from "./errors";
-import type { ScanWarning } from "./library";
+import type { ImageRecord, ScanWarning } from "./library";
 import type { AppError } from "./session";
 
 /**
@@ -78,4 +78,24 @@ export function folderOf(path: string): string {
   return /^[A-Za-z]:$/.test(path.slice(0, cut))
     ? path.slice(0, cut + 1)
     : path.slice(0, cut);
+}
+
+/**
+ * What to call a cluster: the name the user gave it, or "Cluster {number}" while it has none (the
+ * id is the number: it is never reused within a session).
+ */
+export function clusterDisplayName(cluster: {
+  id: number;
+  name: string | null;
+}): string {
+  return cluster.name ?? t("cluster.auto", { n: cluster.id });
+}
+
+/** The cluster an image is in, `null` when it is in none. */
+export function clusterOf(
+  record: Pick<ImageRecord, "clusterId" | "clusterName"> | undefined,
+): { id: number; name: string | null } | null {
+  return record && record.clusterId !== null
+    ? { id: record.clusterId, name: record.clusterName }
+    : null;
 }
