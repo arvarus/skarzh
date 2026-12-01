@@ -9,9 +9,12 @@ import {
 export interface ViewerHost {
   /** Number of images. */
   total(): number;
-  /** Position of the selected image in the sorted list, `null` without selection. */
+  /**
+   * Position of the selected image in the sorted list, `null` without selection. It follows the
+   * image when the order changes under it.
+   */
   selectedIndex(): number | null;
-  /** Selects the image at a position (the side panel and the grid follow). */
+  /** Selects the image at a position (the side panel and the grid follow, the grid scrolls to it). */
   select(index: number): void;
   /** The record at a position, `undefined` while its page is not loaded. */
   record(index: number): ImageRecord | undefined;
@@ -24,8 +27,9 @@ export type ImageViewerOptions = PreviewPreloaderOptions;
 /**
  * The full screen view of an image. It adds an "open" flag to the selection of the library
  * screen: the viewer shows the selected image, and going to the previous or next image selects
- * it, so the side panel behind and the grid are up to date when it closes. Positions follow the
- * order of the grid (the sorted list), with no wrap-around.
+ * it, so the side panel behind and the grid are up to date when it closes. Previous and next are
+ * the neighbours, in the current order of the grid (the sorted list), of the image shown, wherever
+ * it is now (the selection is the image, see `LibraryView`), with no wrap-around.
  *
  * It also preloads the neighbours (see {@link PreviewPreloader}): `syncPreload()` is called from
  * an effect and tells the preloader which of the two neighbours it may ask the backend for.

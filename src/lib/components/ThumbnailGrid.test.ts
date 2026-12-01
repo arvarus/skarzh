@@ -55,6 +55,7 @@ function renderGrid(
     onRange?: (start: number, end: number) => void;
     resetKey?: number;
     selected?: number | null;
+    revealKey?: number;
   } = {},
 ) {
   const onRange = vi.fn(props.onRange ?? (() => {}));
@@ -66,6 +67,7 @@ function renderGrid(
     onRange,
     resetKey: props.resetKey ?? 0,
     selected: props.selected ?? null,
+    revealKey: props.revealKey ?? 0,
     onSelect,
     onOpen,
   });
@@ -393,11 +395,54 @@ describe("selection", () => {
   });
 
   it("selects the cell it moves to while an image is selected", async () => {
-    const { onSelect } = renderGrid({ selected: 0 });
+    const { onSelect, rerender } = renderGrid({ selected: 0 });
+    // The owner of the selection follows what the grid reports.
     await press("ArrowRight");
+    await rerender({ selected: 1 });
     await press("ArrowDown");
+    await rerender({ selected: 5 });
     await press("End");
     expect(onSelect.mock.calls).toEqual([[1], [5], [COUNT - 1]]);
+  });
+
+  it("moves from the selected image, wherever it is now, not from where the cursor was", async () => {
+    const { onSelect, rerender } = renderGrid({ selected: 2 });
+    // Images were inserted before the selected one: it is the cell 7 now.
+    await rerender({ selected: 7 });
+    await press("ArrowRight");
+    expect(onSelect).toHaveBeenLastCalledWith(8);
+    await rerender({ selected: 7 });
+    await press("ArrowLeft");
+    expect(onSelect).toHaveBeenLastCalledWith(6);
+    await press("ArrowDown");
+    expect(onSelect).toHaveBeenLastCalledWith(11);
+  });
+
+  it("does not scroll when the selected image only moves in the list", async () => {
+    const { rerender } = renderGrid({ selected: 2 });
+    await viewport.scrollTo(grid(), 400);
+    const top = grid().scrollTop;
+    // Far from the screen, or on it: a refresh that shifts the image never scrolls.
+    await rerender({ selected: 1200 });
+    expect(grid().scrollTop).toBe(top);
+    await rerender({ selected: 20 });
+    expect(grid().scrollTop).toBe(top);
+    expect(cells().map(indexOf)).not.toContain(1200);
+  });
+
+  it("keeps the keyboard cursor on the selected image when it moves", async () => {
+    const { rerender } = renderGrid({ selected: 2 });
+    await rerender({ selected: 9 });
+    const cell = cells().find((candidate) => indexOf(candidate) === 9)!;
+    expect(grid().getAttribute("aria-activedescendant")).toBe(cell.id);
+    expect(cell).toHaveClass("selected");
+    expect(
+      cells()
+        .filter(
+          (candidate) => candidate.getAttribute("aria-selected") === "true",
+        )
+        .map(indexOf),
+    ).toEqual([9]);
   });
 
   it("marks the selected cell, and only it, for assistive technology", () => {
@@ -423,7 +468,7 @@ describe("selection", () => {
 
   it("follows a selection made elsewhere: the keyboard cursor goes to it and it is brought into view", async () => {
     const { rerender } = renderGrid({ selected: 0 });
-    await rerender({ selected: 400 });
+    await rerender({ selected: 400, revealKey: 1 });
     expect(grid().scrollTop).toBeGreaterThan(0);
     expect(cells().map(indexOf)).toContain(400);
     expect(grid().getAttribute("aria-activedescendant")).toBe(

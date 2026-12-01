@@ -147,6 +147,46 @@ describe("loading on demand", () => {
   });
 });
 
+describe("locating an image", () => {
+  it("finds a loaded image by id, with its record, and nothing for the others", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(250, 290);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.locate(250)).toEqual({ index: 250, record: record(250) });
+    expect(pages.locate(310)?.index).toBe(310);
+    expect(pages.locate(500)).toBeUndefined(); // not loaded
+    expect(pages.locate(-1)).toBeUndefined();
+  });
+
+  it("prefers the fresher page when an image is in an outdated one and in a fresh one", async () => {
+    const { pages, requests } = setup(300);
+    pages.setWindow(0, 150);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    expect(pages.locate(150)?.index).toBe(150);
+
+    // Image 150 moved to the page before, which is refreshed first.
+    pages.invalidate();
+    const fresh = requests.find((r) => r.request.offset === 100);
+    fresh?.resolve(Array.from({ length: 100 }, (_, i) => record(51 + i)));
+    await flush();
+    expect(pages.locate(150)?.index).toBe(199);
+  });
+
+  it("is reactive: it reads the version like get", async () => {
+    const { pages, requests } = setup(100);
+    const before = pages.version;
+    pages.setWindow(0, 10);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.version).toBeGreaterThan(before);
+    expect(pages.locate(3)?.index).toBe(3);
+    pages.reset();
+    expect(pages.locate(3)).toBeUndefined();
+  });
+});
+
 describe("de-duplication and stale requests", () => {
   it("does not request a page that is already in flight", () => {
     const { pages, fetchPage } = setup(1000);

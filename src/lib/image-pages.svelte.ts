@@ -115,6 +115,30 @@ export class ImagePages {
     return page?.records[index % this.pageSize];
   }
 
+  /**
+   * Where a loaded image is: its index and its record, `undefined` when no page in memory holds
+   * it (it may be in a page that is not loaded, or gone). Reactive like `get`. While the pages
+   * are being refreshed an image can be in an outdated page and in a fresher one: the fresher
+   * wins.
+   */
+  locate(id: number): { index: number; record: ImageRecord } | undefined {
+    void this.version;
+    let found:
+      { index: number; record: ImageRecord; epoch: number } | undefined;
+    for (const [page, cached] of this.#pages) {
+      if (found && found.epoch >= cached.epoch) continue;
+      const offset = cached.records.findIndex((record) => record.id === id);
+      if (offset >= 0) {
+        found = {
+          index: page * this.pageSize + offset,
+          record: cached.records[offset],
+          epoch: cached.epoch,
+        };
+      }
+    }
+    return found && { index: found.index, record: found.record };
+  }
+
   /** Pages in memory (for tests and diagnostics). */
   get cachedPageCount(): number {
     return this.#pages.size;

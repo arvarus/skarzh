@@ -52,7 +52,7 @@
   function onwindowkeydown(event: KeyboardEvent): void {
     if (event.key !== "Escape" || event.defaultPrevented) return;
     if (viewer.open) return;
-    if (view.selectedIndex === null) return;
+    if (!view.hasSelection) return;
     if (panelHasFocus()) closePanel();
     else view.clearSelection();
   }
@@ -175,10 +175,11 @@
         onRange={(start, end) => pages.setWindow(start, end)}
         resetKey={view.generation}
         selected={view.selectedIndex}
+        revealKey={view.revealKey}
         onSelect={(index) => view.select(index)}
         onOpen={(index) => viewer.openAt(index)}
       />
-      {#if view.selectedIndex !== null}
+      {#if view.hasSelection}
         <PreviewPanel
           record={view.selectedRecord}
           preview={view.preview.state}

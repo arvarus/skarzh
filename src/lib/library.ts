@@ -199,6 +199,24 @@ export function getImage(id: number): Promise<ImageRecord | null> {
 }
 
 /**
+ * Where an image is in the order of {@link listImages} for the same `sort` and
+ * `similarityDistance`: the `offset` at which a page returns it, or `null` when it is not in the
+ * library. For the `similarity` sort `null` is also what a library that changes under the request
+ * gives, so ask {@link getImage} before concluding that the image is gone.
+ */
+export function getImagePosition(
+  id: number,
+  options: { sort?: ImageSort; similarityDistance?: number } = {},
+): Promise<number | null> {
+  const { sort, similarityDistance } = options;
+  return invokeCommand<number | null>("library_position", {
+    id,
+    sort,
+    similarityDistance: sort === "similarity" ? similarityDistance : undefined,
+  });
+}
+
+/**
  * Groups of duplicate images, as lists of ids (largest group first). Two images are duplicates
  * when their hashes differ by at most `maxDistance` bits (0 to 64, default
  * {@link DEFAULT_MAX_DISTANCE}); a value out of range fails with `invalid_argument`.

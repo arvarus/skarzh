@@ -752,3 +752,130 @@ describe("similarity sort", () => {
     expect(listCalls().at(-1)?.similarityDistance).toBeUndefined();
   });
 });
+
+describe("while the scan adds images", () => {
+  /** The library as a list of ids in the current order; the scan changes it. */
+  let order: number[];
+  let bus: ReturnType<typeof routeEvents>;
+
+  beforeEach(() => {
+    order = Array.from({ length: TOTAL }, (_, i) => i);
+    bus = routeEvents(listenMock);
+    routeInvoke(invokeMock, {
+      scan_status: () => ({ state: "idle" }),
+      scan_start: () => undefined,
+      library_stats: () => ({
+        total: order.length,
+        failed: 0,
+        hashed: order.length,
+      }),
+      library_list: (args) => {
+        const { offset, limit } = args as { offset: number; limit: number };
+        return order.slice(offset, offset + limit).map((id) => imageRecord(id));
+      },
+      library_get: (args) => {
+        const id = (args as { id: number }).id;
+        return order.includes(id) ? imageRecord(id) : null;
+      },
+      library_position: (args) => {
+        const index = order.indexOf((args as { id: number }).id);
+        return index < 0 ? null : index;
+      },
+      library_preview: (args) =>
+        `C:\\session\\previews\\${(args as { id: number }).id}.jpg`,
+    });
+  });
+
+  const scanEnds = () =>
+    bus.emit("scan://finished", {
+      found: order.length,
+      new: 0,
+      updated: 0,
+      unchanged: order.length,
+      removed: 0,
+      failed: 0,
+      cancelled: false,
+      thumbnailsWritten: 0,
+      warnings: [],
+    });
+
+  it("keeps the panel on the same image and moves the selection to where it went", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await large("img-2.jpg");
+
+    order = [100, 101, 102, ...order];
+    scanEnds();
+
+    await waitFor(() =>
+      expect(cell(5)).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(cell(2)).not.toHaveAttribute("aria-selected");
+    expect(cell(5)).toHaveAccessibleName("img-2.jpg");
+    expect(panel()).toHaveTextContent("img-2.jpg");
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(
+      "img-2.jpg",
+    );
+    // No other preview was asked for on the way.
+    expect(previewCalls()).toEqual([2]);
+  });
+
+  it("neither scrolls the grid nor jumps the keyboard cursor, and the arrows go on from the image", async () => {
+    await openLibrary();
+    await viewport.scrollTo(grid(), 100);
+    await fireEvent.click(cell(10));
+    await screen.findByRole("complementary");
+    const top = grid().scrollTop;
+
+    order = [100, 101, 102, 103, 104, 105, 106, ...order];
+    scanEnds();
+    await waitFor(() =>
+      expect(cell(17)).toHaveAttribute("aria-selected", "true"),
+    );
+
+    expect(grid().scrollTop).toBe(top);
+    expect(grid().getAttribute("aria-activedescendant")).toBe(cell(17).id);
+    // The next image of the new order, not the one at the place of the old cursor.
+    await fireEvent.keyDown(grid(), { key: "ArrowRight" });
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(
+        "img-11.jpg",
+      ),
+    );
+    expect(cell(18)).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("keeps the full screen view on the same image and moves on from it", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "ArrowRight" });
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog", { name: "img-1.jpg" });
+
+    order = [100, 101, ...order];
+    scanEnds();
+    await waitFor(() =>
+      expect(cell(3)).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(viewer()).toBe(dialog);
+    expect(dialog).toHaveAccessibleName("img-1.jpg");
+
+    await fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    await screen.findByRole("dialog", { name: "img-2.jpg" });
+    await fireEvent.keyDown(dialog, { key: "ArrowLeft" });
+    await fireEvent.keyDown(dialog, { key: "ArrowLeft" });
+    await screen.findByRole("dialog", { name: "img-0.jpg" });
+  });
+
+  it("closes the panel and the full screen view when the image is gone", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    await screen.findByRole("dialog");
+
+    order = order.filter((id) => id !== 2);
+    scanEnds();
+
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(viewer()).toBeNull();
+  });
+});

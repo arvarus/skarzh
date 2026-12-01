@@ -16,6 +16,7 @@ import {
   DEFAULT_SIMILARITY_LEVEL,
   getDuplicateGroups,
   getImage,
+  getImagePosition,
   getLibraryStats,
   getPreview,
   getScanStatus,
@@ -159,6 +160,30 @@ describe("command wrappers", () => {
       ];
       expect(args.similarityDistance).toBeUndefined();
     }
+  });
+
+  it("getImagePosition asks where an image is in the order of the list", async () => {
+    invokeMock.mockResolvedValue(12);
+    expect(await getImagePosition(7)).toBe(12);
+    expect(invokeMock).toHaveBeenLastCalledWith("library_position", {
+      id: 7,
+      sort: undefined,
+      similarityDistance: undefined,
+    });
+    await getImagePosition(7, { sort: "dateTaken", similarityDistance: 2 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_position", {
+      id: 7,
+      sort: "dateTaken",
+      similarityDistance: undefined,
+    });
+    await getImagePosition(7, { sort: "similarity", similarityDistance: 2 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_position", {
+      id: 7,
+      sort: "similarity",
+      similarityDistance: 2,
+    });
+    invokeMock.mockResolvedValue(null);
+    expect(await getImagePosition(8)).toBeNull();
   });
 
   it("the similarity levels are the documented Hamming distances", () => {
