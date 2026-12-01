@@ -21,7 +21,7 @@ use serde::ser::Serializer;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::SessionState;
-use crate::library::cluster::{self, ClusterError};
+use crate::library::cluster::{self, ClusterError, ClusterMembers};
 use crate::library::index::ClusterInfo;
 use crate::library::job::{
     EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
@@ -315,13 +315,13 @@ pub fn cluster_dissolve_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<(),
     Ok(cluster::dissolve(&dirs.cache, id)?)
 }
 
-/// The ids and sizes of the images of a cluster, by path: one read, so a consistent answer. Holds
+/// A cluster and the ids and sizes of its images, by path: one read, so a consistent answer. Holds
 /// the read side of the gate for the whole read, like [`list_in`].
 pub fn cluster_members_in(
     job: &LibraryJob,
     dirs: &Dirs,
     id: i64,
-) -> Result<Vec<ImageRef>, CommandError> {
+) -> Result<ClusterMembers, CommandError> {
     let _access = job.read_access();
     Ok(cluster::members(&dirs.cache, id)?)
 }
@@ -545,14 +545,15 @@ pub async fn cluster_dissolve(
     blocking(move || cluster_dissolve_in(&job, &dirs, id)).await
 }
 
-/// The ids and sizes (`[{ id, size }]`) of the images of a cluster, by path: what the front end
-/// selects to "select the cluster". Fails with `cluster_not_found`.
+/// A cluster and its images: `{ cluster: { id, name, size }, images: [{ id, size }] }`, the images
+/// by path, read in one snapshot (`images.length == cluster.size`): what the front end selects to
+/// "select the cluster". Fails with `cluster_not_found`.
 #[tauri::command]
 pub async fn cluster_members(
     session: State<'_, SessionState>,
     job: State<'_, LibraryJob>,
     id: i64,
-) -> Result<Vec<ImageRef>, CommandError> {
+) -> Result<ClusterMembers, CommandError> {
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
     blocking(move || cluster_members_in(&job, &dirs, id)).await

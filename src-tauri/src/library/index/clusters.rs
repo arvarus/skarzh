@@ -30,6 +30,9 @@ pub struct ClusterInfo {
     pub size: u64,
 }
 
+/// A cluster and the `(id, size)` of its images.
+pub type ClusterWithImages = (ClusterInfo, Vec<(i64, u64)>);
+
 impl IndexStore {
     /// Makes one new cluster of the images with these ids (unknown ids are skipped; repeated ids
     /// count once). Images that were in another cluster are moved, and a cluster left without any
@@ -130,6 +133,19 @@ impl IndexStore {
             }
         }
         Ok(found.then_some(images))
+    }
+
+    /// A cluster and its images, read in one snapshot (a read transaction), so that `size` is the
+    /// number of images given whatever a scan writes meanwhile; `None` when there is no such
+    /// cluster.
+    pub fn cluster_with_images(&self, id: i64) -> Result<Option<ClusterWithImages>, LibraryError> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let found = match (self.cluster(id)?, self.cluster_images(id)?) {
+            (Some(info), Some(images)) => Some((info, images)),
+            _ => None,
+        };
+        snapshot.commit()?;
+        Ok(found)
     }
 
     /// The paths of the images with these ids, each once (ids that are not in the index are

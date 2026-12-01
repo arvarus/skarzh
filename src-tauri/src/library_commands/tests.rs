@@ -1213,8 +1213,14 @@ fn the_cluster_commands_make_dissolve_and_rename_and_every_sort_sees_them() {
         );
     }
     let members = cluster_members_in(&fixture.job, &dirs, cluster.id).unwrap();
+    assert_eq!(members.cluster.id, cluster.id);
+    assert_eq!(members.cluster.size, 3);
     assert_eq!(
-        members.iter().map(|image| image.id).collect::<Vec<_>>(),
+        members
+            .images
+            .iter()
+            .map(|image| image.id)
+            .collect::<Vec<_>>(),
         listed[..3]
     );
 

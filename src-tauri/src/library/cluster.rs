@@ -17,6 +17,8 @@
 
 use std::path::Path;
 
+use serde::Serialize;
+
 use super::error::LibraryError;
 use super::index::{ClusterInfo, IndexStore};
 use super::query::ImageRef;
@@ -26,6 +28,16 @@ pub const MAX_CLUSTER_IMAGES: usize = 100_000;
 
 /// The longest name of a cluster, in characters (after trimming).
 pub const MAX_NAME_CHARS: usize = 80;
+
+/// A cluster and its images, as `cluster_members` answers: read in one snapshot, so
+/// `images.len() == cluster.size`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterMembers {
+    pub cluster: ClusterInfo,
+    /// The images of the cluster by path, the order of the `cluster` sort.
+    pub images: Vec<ImageRef>,
+}
 
 /// Why a cluster command failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -136,17 +148,20 @@ pub fn dissolve(cache_dir: &Path, id: i64) -> Result<(), ClusterError> {
     }
 }
 
-/// The ids and sizes of the images of a cluster, in the order the `cluster` sort lists them (by
-/// path): what the front end turns into a selection. `cluster_not_found` when there is none.
-pub fn members(cache_dir: &Path, id: i64) -> Result<Vec<ImageRef>, ClusterError> {
+/// A cluster with the ids and sizes of its images, in the order the `cluster` sort lists them (by
+/// path): what the front end turns into a selection. One snapshot of the index (see
+/// [`ClusterMembers`]). `cluster_not_found` when there is no such cluster.
+pub fn members(cache_dir: &Path, id: i64) -> Result<ClusterMembers, ClusterError> {
     let Some(index) = IndexStore::open_read_only(cache_dir)? else {
         return Err(ClusterError::ClusterNotFound);
     };
-    let images = index.cluster_images(id)?;
+    let found = index.cluster_with_images(id)?;
     index.close()?;
-    images
-        .map(|images| images.into_iter().map(ImageRef::from).collect())
-        .ok_or(ClusterError::ClusterNotFound)
+    let (cluster, images) = found.ok_or(ClusterError::ClusterNotFound)?;
+    Ok(ClusterMembers {
+        cluster,
+        images: images.into_iter().map(ImageRef::from).collect(),
+    })
 }
 
 #[cfg(test)]

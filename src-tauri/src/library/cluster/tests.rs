@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -117,6 +117,11 @@ fn names(images: &[ImageRef]) -> Vec<i64> {
     images.iter().map(|image| image.id).collect()
 }
 
+/// The images of a cluster, without the cluster.
+fn member_refs(cache_dir: &Path, id: i64) -> Result<Vec<ImageRef>, ClusterError> {
+    members(cache_dir, id).map(|found| found.images)
+}
+
 fn code<T: std::fmt::Debug>(result: Result<T, ClusterError>) -> &'static str {
     result.unwrap_err().code()
 }
@@ -184,7 +189,7 @@ fn creating_moves_images_out_of_their_cluster_and_an_empty_cluster_disappears() 
     assert_eq!(third.size, 2);
     assert_eq!(fixture.store().cluster(first.id).unwrap().unwrap().size, 1);
     assert_eq!(
-        members(&fixture.cache(), first.id).unwrap(),
+        member_refs(&fixture.cache(), first.id).unwrap(),
         [ImageRef::from((ids[1], 11))]
     );
 
@@ -193,7 +198,7 @@ fn creating_moves_images_out_of_their_cluster_and_an_empty_cluster_disappears() 
     assert_eq!(fourth.size, 1);
     assert_eq!(fixture.store().cluster(first.id).unwrap(), None);
     assert_eq!(
-        code(members(&fixture.cache(), first.id)),
+        code(member_refs(&fixture.cache(), first.id)),
         "cluster_not_found"
     );
     // Its membership went with it: nothing is left dormant.
@@ -242,7 +247,7 @@ fn unknown_ids_are_skipped_and_repeated_ids_count_once() {
     let cluster = create(&fixture.cache(), &[ids[2], 9999, ids[0], ids[2], ids[0]]).unwrap();
     assert_eq!(cluster.size, 2);
     assert_eq!(
-        names(&members(&fixture.cache(), cluster.id).unwrap()),
+        names(&member_refs(&fixture.cache(), cluster.id).unwrap()),
         [ids[0], ids[2]]
     );
 }
@@ -273,7 +278,10 @@ fn many_images_are_clustered_in_one_call() {
     };
     let cluster = create(&fixture.cache(), &ids).unwrap();
     assert_eq!(cluster.size, 1203);
-    assert_eq!(members(&fixture.cache(), cluster.id).unwrap().len(), 1203);
+    assert_eq!(
+        member_refs(&fixture.cache(), cluster.id).unwrap().len(),
+        1203
+    );
 }
 
 #[test]
@@ -285,7 +293,7 @@ fn without_an_index_a_cluster_command_creates_nothing() {
         "cluster_not_found"
     );
     assert_eq!(code(dissolve(&fixture.cache(), 1)), "cluster_not_found");
-    assert_eq!(code(members(&fixture.cache(), 1)), "cluster_not_found");
+    assert_eq!(code(member_refs(&fixture.cache(), 1)), "cluster_not_found");
     assert!(!fixture.cache().exists());
 }
 
@@ -387,7 +395,7 @@ fn dissolving_a_cluster_keeps_the_images_and_frees_them() {
         "cluster_not_found"
     );
     assert_eq!(
-        code(members(&fixture.cache(), first.id)),
+        code(member_refs(&fixture.cache(), first.id)),
         "cluster_not_found"
     );
     assert_eq!(
@@ -402,17 +410,33 @@ fn dissolving_a_cluster_keeps_the_images_and_frees_them() {
 // --- members and the order ------------------------------------------------------------------
 
 #[test]
+fn the_members_come_with_their_cluster_in_one_snapshot() {
+    let fixture = Fixture::new();
+    let ids = fixture.rows(&["a", "b", "c"]);
+    let cluster = create(&fixture.cache(), &[ids[2], ids[0]]).unwrap();
+    rename(&fixture.cache(), cluster.id, Some("Pair")).unwrap();
+    let found = members(&fixture.cache(), cluster.id).unwrap();
+    assert_eq!(found.cluster.id, cluster.id);
+    assert_eq!(found.cluster.name.as_deref(), Some("Pair"));
+    assert_eq!(found.cluster.size as usize, found.images.len());
+    let json = serde_json::to_value(&found).unwrap();
+    assert_eq!(json["cluster"]["name"], "Pair");
+    assert_eq!(json["cluster"]["size"], 2);
+    assert_eq!(json["images"][0]["id"], ids[0]);
+}
+
+#[test]
 fn the_members_of_a_cluster_come_by_path_with_their_sizes() {
     let fixture = Fixture::new();
     let ids = fixture.rows(&["d", "B", "a", "c"]);
     let cluster = create(&fixture.cache(), &[ids[0], ids[1], ids[2]]).unwrap();
-    let found = members(&fixture.cache(), cluster.id).unwrap();
+    let found = member_refs(&fixture.cache(), cluster.id).unwrap();
     // By path, ignoring case.
     assert_eq!(names(&found), [ids[2], ids[1], ids[0]]);
     assert_eq!(found[0], ImageRef::from((ids[2], 11)));
     assert_eq!(found[2].size, 11);
     assert_eq!(
-        code(members(&fixture.cache(), cluster.id + 1)),
+        code(member_refs(&fixture.cache(), cluster.id + 1)),
         "cluster_not_found"
     );
 }
@@ -478,7 +502,7 @@ fn the_cluster_sort_lists_clusters_first_then_the_others_and_list_position_and_i
     );
     // The members of a cluster are the run of the order that starts at its first image.
     assert_eq!(
-        names(&members(&fixture.cache(), second.id).unwrap()),
+        names(&member_refs(&fixture.cache(), second.id).unwrap()),
         listed[2..5]
     );
 }
@@ -581,7 +605,7 @@ fn clusters_survive_a_rescan_a_changed_file_and_a_file_that_goes_and_comes_back(
         1
     );
     assert_eq!(
-        names(&members(&fixture.cache(), cluster.id).unwrap()),
+        names(&member_refs(&fixture.cache(), cluster.id).unwrap()),
         [ids[0]]
     );
     write_jpeg(&fixture.photos().join("b.jpg"), &blob_image(48, 32, 2));
@@ -683,7 +707,10 @@ fn the_cluster_commands_refuse_a_newer_schema() {
     conn.pragma_update(None, "user_version", 99).unwrap();
     drop(conn);
     assert_eq!(code(create(&fixture.cache(), &[1])), "index_schema_too_new");
-    assert_eq!(code(members(&fixture.cache(), 1)), "index_schema_too_new");
+    assert_eq!(
+        code(member_refs(&fixture.cache(), 1)),
+        "index_schema_too_new"
+    );
 }
 
 #[test]
@@ -692,7 +719,7 @@ fn the_index_can_be_deleted_after_the_cluster_commands() {
     let ids = fixture.rows(&["a", "b"]);
     let cluster = create(&fixture.cache(), &ids).unwrap();
     rename(&fixture.cache(), cluster.id, Some("x")).unwrap();
-    members(&fixture.cache(), cluster.id).unwrap();
+    member_refs(&fixture.cache(), cluster.id).unwrap();
     dissolve(&fixture.cache(), cluster.id).unwrap();
     let leftovers: Vec<String> = fs::read_dir(fixture.cache())
         .unwrap()
@@ -752,7 +779,7 @@ fn a_cluster_read_works_while_a_scan_writes() {
             ..ImageData::default()
         })?;
         // The write is not committed: the reader sees the cluster as it was.
-        assert_eq!(members(&fixture.cache(), cluster.id).unwrap().len(), 2);
+        assert_eq!(member_refs(&fixture.cache(), cluster.id).unwrap().len(), 2);
         Ok(())
     })
     .unwrap();
