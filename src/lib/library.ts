@@ -110,6 +110,9 @@ export type ImageSort = "path" | "dateTaken" | "similarity";
 /** Largest page the backend returns; a bigger `limit` is lowered to it. */
 export const MAX_PAGE_SIZE = 1000;
 
+/** Largest range of {@link listImageIds} the backend returns in one call. */
+export const MAX_IDS_PAGE = 50_000;
+
 /** Default Hamming distance under which two images are duplicates. */
 export const DEFAULT_MAX_DISTANCE = 5;
 
@@ -186,6 +189,38 @@ export function listImages(
 ): Promise<ImageRecord[]> {
   const { sort, offset, limit, similarityDistance } = options;
   return invokeCommand<ImageRecord[]>("library_list", {
+    sort,
+    offset,
+    limit,
+    similarityDistance: sort === "similarity" ? similarityDistance : undefined,
+  });
+}
+
+/** An image reduced to what a selection needs (`library_ids`). */
+export interface ImageRef {
+  id: number;
+  /** Size of the file in bytes. */
+  size: number;
+}
+
+/**
+ * The ids and sizes of the images at the positions `offset` to `offset + limit` of the order of
+ * {@link listImages} (same `sort` and `similarityDistance` rules), without their records: the
+ * way to select a range of images, or all of them, whether their pages are loaded or not. `limit`
+ * is capped at {@link MAX_IDS_PAGE} per call (ask again from `offset + limit` for the rest). Empty
+ * past the end of the order; for the `similarity` sort the answer can be shorter than `limit`
+ * while a scan runs.
+ */
+export function listImageIds(
+  options: {
+    sort?: ImageSort;
+    offset?: number;
+    limit?: number;
+    similarityDistance?: number;
+  } = {},
+): Promise<ImageRef[]> {
+  const { sort, offset, limit, similarityDistance } = options;
+  return invokeCommand<ImageRef[]>("library_ids", {
     sort,
     offset,
     limit,
