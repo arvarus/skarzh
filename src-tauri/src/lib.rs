@@ -114,6 +114,10 @@ pub fn run() {
             library_commands::library_position,
             library_commands::library_ids,
             library_commands::library_preview,
+            library_commands::cluster_create,
+            library_commands::cluster_rename,
+            library_commands::cluster_dissolve,
+            library_commands::cluster_members,
             library_commands::duplicate_groups
         ])
         .run(tauri::generate_context!())

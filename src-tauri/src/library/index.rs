@@ -9,6 +9,11 @@
 //! Types stored as SQLite integers (signed 64 bits): `size` and `mtime_ns` as is, `dhash` as the
 //! `u64` bit pattern reinterpreted as `i64`. `date_taken` is text as produced by
 //! [`exif`](super::exif), so it sorts chronologically.
+//!
+//! Since schema version 2 the index also holds the clusters the user made (see [`clusters`]): the
+//! tables `clusters` and `cluster_members` (keyed by the image **path**, so a cluster survives a
+//! rescan and the re-indexing of a changed file). Every read joins them to the images, so a row
+//! carries its cluster and the `cluster` sort is a plain `ORDER BY`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -22,13 +27,18 @@ use time::format_description::well_known::Rfc3339;
 
 use super::error::LibraryError;
 
+mod clusters;
+
+pub use clusters::ClusterInfo;
+
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 /// Name of the database file inside the session cache directory.
 pub const INDEX_FILE_NAME: &str = "index.db";
 
 /// Migration `n` upgrades a database from version `n` to version `n + 1`.
-const MIGRATIONS: [&str; 1] = ["
+const MIGRATIONS: [&str; 2] = [
+    "
     CREATE TABLE images (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
         path         TEXT    NOT NULL UNIQUE,
@@ -47,18 +57,38 @@ const MIGRATIONS: [&str; 1] = ["
         scanned_at   TEXT    NOT NULL
     );
     CREATE INDEX images_date_taken ON images (date_taken);
-"];
+",
+    "
+    CREATE TABLE clusters (
+        id   INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT
+    );
+    CREATE TABLE cluster_members (
+        path       TEXT    NOT NULL PRIMARY KEY,
+        cluster_id INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX cluster_members_cluster ON cluster_members (cluster_id);
+",
+];
 
 /// How many ids [`IndexStore::get_many`] puts in one `IN (...)` (far under the SQLite limit of
 /// bound parameters).
 const IDS_PER_QUERY: usize = 500;
 
 /// The `ORDER BY` of [`SortKey::Path`]: case-insensitive path, then id. The similarity order
-/// ([`IndexStore::similarity_rows`]) ranks the images with the same clause.
-const PATH_ORDER: &str = "path COLLATE NOCASE, id";
+/// ([`IndexStore::similarity_rows`]) ranks the images with the same clause. Names the columns of
+/// `images` (alias `i`) because the reads join the cluster tables.
+const PATH_ORDER: &str = "i.path COLLATE NOCASE, i.id";
 
-const COLUMNS: &str = "id, path, size, mtime_ns, width, height, format, date_taken, camera_make, \
-                       camera_model, orientation, thumbnail, dhash, error, scanned_at";
+/// What every read selects from: an image with its cluster, if any. An image is in at most one
+/// cluster (`cluster_members.path` is the primary key), so the joins never repeat a row.
+const FROM_IMAGES: &str = "images AS i \
+     LEFT JOIN cluster_members AS m ON m.path = i.path \
+     LEFT JOIN clusters AS c ON c.id = m.cluster_id";
+
+const COLUMNS: &str = "i.id, i.path, i.size, i.mtime_ns, i.width, i.height, i.format, \
+                       i.date_taken, i.camera_make, i.camera_model, i.orientation, i.thumbnail, \
+                       i.dhash, i.error, i.scanned_at, c.id, c.name";
 
 /// The path of the index file for a session cache directory.
 pub fn index_path(cache_dir: &Path) -> PathBuf {
@@ -115,6 +145,11 @@ pub struct ImageRecord {
     pub data: ImageData,
     /// When the row was last computed, RFC 3339 UTC.
     pub scanned_at: String,
+    /// The cluster the image is in (its id doubles as the number shown for an unnamed cluster),
+    /// `None` for an image that is in none.
+    pub cluster_id: Option<i64>,
+    /// The name the user gave to that cluster, `None` while it has none (and without a cluster).
+    pub cluster_name: Option<String>,
 }
 
 impl Deref for ImageRecord {
@@ -132,6 +167,9 @@ pub enum SortKey {
     Path,
     /// By date taken, oldest first, images without a date last; ties by path.
     DateTaken,
+    /// The clusters first, in the order they were created, their images by path; then the images
+    /// that are in none, by path.
+    Cluster,
 }
 
 impl SortKey {
@@ -141,7 +179,8 @@ impl SortKey {
     fn order_by(self) -> String {
         match self {
             SortKey::Path => PATH_ORDER.to_string(),
-            SortKey::DateTaken => format!("date_taken IS NULL, date_taken, {PATH_ORDER}"),
+            SortKey::DateTaken => format!("i.date_taken IS NULL, i.date_taken, {PATH_ORDER}"),
+            SortKey::Cluster => format!("c.id IS NULL, c.id, {PATH_ORDER}"),
         }
     }
 }
@@ -211,6 +250,39 @@ impl IndexStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let store = Self { conn };
+        let found = store.schema_version()?;
+        if found > SCHEMA_VERSION {
+            return Err(LibraryError::SchemaTooNew {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        Ok((found == SCHEMA_VERSION).then_some(store))
+    }
+
+    /// Opens the index of a session cache directory for writing the clusters (see
+    /// [`create_cluster`](Self::create_cluster)), next to a scan that may be writing: the busy
+    /// timeout makes a write wait for the batch in progress.
+    ///
+    /// Never creates or migrates anything: returns `None` when there is no index file yet, and when
+    /// the file is not at the current schema version yet (a scan that is starting migrates it; until
+    /// then it reads as empty, as for [`open_read_only`](Self::open_read_only)). A newer schema is
+    /// an error. The caller holds the read side of the query gate while the store is open, like a
+    /// query.
+    pub fn open_for_write(cache_dir: &Path) -> Result<Option<Self>, LibraryError> {
+        let path = index_path(cache_dir);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         let store = Self { conn };
         let found = store.schema_version()?;
         if found > SCHEMA_VERSION {
@@ -312,17 +384,17 @@ impl IndexStore {
 
     /// The row with this id.
     pub fn get(&self, id: i64) -> Result<Option<ImageRecord>, LibraryError> {
-        let mut statement = self
-            .conn
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM images WHERE id = ?1"))?;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM {FROM_IMAGES} WHERE i.id = ?1"
+        ))?;
         Ok(statement.query_row([id], read_record).optional()?)
     }
 
     /// The row with this path.
     pub fn get_by_path(&self, path: &str) -> Result<Option<ImageRecord>, LibraryError> {
-        let mut statement = self
-            .conn
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM images WHERE path = ?1"))?;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM {FROM_IMAGES} WHERE i.path = ?1"
+        ))?;
         Ok(statement.query_row([path], read_record).optional()?)
     }
 
@@ -335,7 +407,7 @@ impl IndexStore {
     ) -> Result<Vec<ImageRecord>, LibraryError> {
         let order = sort.order_by();
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM images ORDER BY {order} LIMIT ?1 OFFSET ?2"
+            "SELECT {COLUMNS} FROM {FROM_IMAGES} ORDER BY {order} LIMIT ?1 OFFSET ?2"
         ))?;
         let rows = statement.query_map(
             params![
@@ -357,7 +429,7 @@ impl IndexStore {
     ) -> Result<Vec<(i64, u64)>, LibraryError> {
         let order = sort.order_by();
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT id, size FROM images ORDER BY {order} LIMIT ?1 OFFSET ?2"
+            "SELECT i.id, i.size FROM {FROM_IMAGES} ORDER BY {order} LIMIT ?1 OFFSET ?2"
         ))?;
         let rows = statement.query_map(
             params![
@@ -403,7 +475,8 @@ impl IndexStore {
         let order = sort.order_by();
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT position FROM ( \
-                 SELECT id, ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS position FROM images \
+                 SELECT i.id AS id, ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS position \
+                 FROM {FROM_IMAGES} \
              ) WHERE id = ?1"
         ))?;
         let position: Option<i64> = statement.query_row([id], |row| row.get(0)).optional()?;
@@ -417,7 +490,7 @@ impl IndexStore {
         for chunk in ids.chunks(IDS_PER_QUERY) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut statement = self.conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM images WHERE id IN ({placeholders})"
+                "SELECT {COLUMNS} FROM {FROM_IMAGES} WHERE i.id IN ({placeholders})"
             ))?;
             let rows = statement.query_map(rusqlite::params_from_iter(chunk), read_record)?;
             for record in rows {
@@ -433,7 +506,7 @@ impl IndexStore {
     /// needs the ids and the hashes, the position giving the order of the paths.
     pub fn similarity_rows(&self) -> Result<Vec<(i64, Option<u64>)>, LibraryError> {
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT id, dhash FROM images ORDER BY {PATH_ORDER}"
+            "SELECT i.id, i.dhash FROM images AS i ORDER BY {PATH_ORDER}"
         ))?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -537,6 +610,8 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<ImageRecord> {
             error: row.get(13)?,
         },
         scanned_at: row.get(14)?,
+        cluster_id: row.get(15)?,
+        cluster_name: row.get(16)?,
     })
 }
 
@@ -618,7 +693,7 @@ mod tests {
         let id = store.upsert(&image(r"C:\a.jpg")).unwrap();
         store.close().unwrap();
         let store = IndexStore::open_in(&tmp.path().join("cache")).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.get(id).unwrap().unwrap().path, r"C:\a.jpg");
     }
 
@@ -648,7 +723,7 @@ mod tests {
         // An empty file created by someone else: version 0, no table.
         Connection::open(&path).unwrap().close().unwrap();
         let store = IndexStore::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         store.upsert(&image("a")).unwrap();
     }
 
