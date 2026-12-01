@@ -2,12 +2,13 @@
   import { t } from "#lib/i18n/index.ts";
   import { imageDetails } from "#lib/image-details.ts";
   import type { PreviewState } from "#lib/image-preview.svelte.ts";
-  import { thumbnailUrl, type ImageRecord } from "#lib/library.ts";
+  import type { ImageRecord } from "#lib/library.ts";
   import {
     fileName,
     imageErrorKey,
     previewErrorKey,
   } from "#lib/library-messages.ts";
+  import { previewDisplay } from "#lib/preview-display.ts";
 
   let {
     record,
@@ -24,28 +25,23 @@
   } = $props();
 
   const name = $derived(record ? fileName(record.path) : "");
-  const thumbnail = $derived(record ? thumbnailUrl(record) : null);
-  const previewSrc = $derived(preview.kind === "ready" ? preview.url : null);
   const details = $derived(record ? imageDetails(record) : []);
 
   // What the browser did with the URLs: an image shows once loaded, a failed one is given up.
   let loadedUrl = $state<string | null>(null);
   let failedUrl = $state<string | null>(null);
   let failedThumbnail = $state<string | null>(null);
-  const shown = $derived(previewSrc !== null && loadedUrl === previewSrc);
-  const displayFailed = $derived(
-    previewSrc !== null && failedUrl === previewSrc,
+  const display = $derived(
+    previewDisplay(record, preview, { loadedUrl, failedUrl, failedThumbnail }),
   );
-  const showThumbnail = $derived(
-    thumbnail !== null && thumbnail !== failedThumbnail && !shown,
-  );
-  const pending = $derived(
-    record !== undefined &&
-      !record.error &&
-      !displayFailed &&
-      preview.kind !== "error" &&
-      !shown,
-  );
+  const {
+    thumbnail,
+    previewSrc,
+    shown,
+    displayFailed,
+    showThumbnail,
+    pending,
+  } = $derived(display);
 </script>
 
 <aside class="panel" data-side-panel aria-label={t("panel.label")}>

@@ -1,5 +1,6 @@
 import { ImagePages, type ImagePagesOptions } from "./image-pages.svelte";
 import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
+import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
 import {
   getLibraryStats,
   type ImageRecord,
@@ -16,6 +17,7 @@ export const STATS_REFRESH_MS = 1000;
 export interface LibraryViewOptions {
   pages?: ImagePagesOptions;
   preview?: ImagePreviewOptions;
+  viewer?: ImageViewerOptions;
   /** Minimum time between two readings of the number of images while a scan runs. */
   statsRefreshMs?: number;
 }
@@ -31,11 +33,15 @@ export interface LibraryViewOptions {
  * `clearSelection`), the record at that position, and the large preview of that image
  * (`preview`, which the screen keeps pointed at `previewTarget`). The selection is a position
  * of the grid, so it is dropped when the order changes and when the library shrinks under it.
+ * The full screen view (`viewer`) shows the selected image: opening it selects the image, moving
+ * in it moves the selection, closing it keeps the selection (the panel stays); dropping the
+ * selection closes it.
  */
 export class LibraryView {
   readonly scan: ScanState;
   readonly pages: ImagePages;
   readonly preview: ImagePreview;
+  readonly viewer: ImageViewer;
 
   stats = $state.raw<LibraryStats | null>(null);
   /** The last failure to read the number of images. */
@@ -54,6 +60,16 @@ export class LibraryView {
   constructor(options: LibraryViewOptions = {}) {
     this.pages = new ImagePages(options.pages);
     this.preview = new ImagePreview(options.preview);
+    this.viewer = new ImageViewer(
+      {
+        total: () => this.total,
+        selectedIndex: () => this.selectedIndex,
+        select: (index) => this.select(index),
+        record: (index) => this.pages.get(index),
+        previewState: () => this.preview.state,
+      },
+      options.viewer,
+    );
     this.scan = new ScanState({
       onProgress: () => this.#refreshStatsThrottled(),
       onEnd: () => {
@@ -98,15 +114,17 @@ export class LibraryView {
 
   /** Selects the image at `index` (out of range: nothing is selected). */
   select(index: number): void {
-    this.#selected =
-      Number.isInteger(index) && index >= 0 && index < this.total
-        ? index
-        : null;
+    if (Number.isInteger(index) && index >= 0 && index < this.total) {
+      this.#selected = index;
+    } else {
+      this.clearSelection();
+    }
   }
 
-  /** Closes the side panel. */
+  /** Closes the side panel (and the full screen view, which needs a selection). */
   clearSelection(): void {
     this.#selected = null;
+    this.viewer.close();
   }
 
   /** Reads the number of images already indexed, then follows (or starts) the scan. */
@@ -123,6 +141,7 @@ export class LibraryView {
     this.#refreshStatsThrottled.cancel();
     this.scan.destroy();
     this.preview.destroy();
+    this.viewer.destroy();
   }
 
   /**
@@ -139,7 +158,7 @@ export class LibraryView {
       this.statsError = null;
       this.pages.setTotal(stats.total);
       if (this.#selected !== null && this.#selected >= stats.total) {
-        this.#selected = null;
+        this.clearSelection();
       }
       if (changed || force) this.pages.invalidate();
     } catch (error) {
@@ -152,7 +171,7 @@ export class LibraryView {
   setSort(sort: ImageSort): void {
     if (sort === this.pages.sort) return;
     this.pages.setSort(sort);
-    this.#selected = null;
+    this.clearSelection();
     this.generation++;
   }
 }

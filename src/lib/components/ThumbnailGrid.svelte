@@ -23,6 +23,7 @@
     resetKey = 0,
     selected = null,
     onSelect,
+    onOpen,
     config = DEFAULT_GRID_CONFIG,
   }: {
     /** Number of images: the grid is exactly as tall as they need. */
@@ -35,12 +36,15 @@
     resetKey?: number;
     /**
      * The image the side panel shows (`null` without panel). While there is one, moving with the
-     * keyboard selects the image the move lands on, and it is kept in view when the grid is
-     * resized (the panel opening or closing changes the width).
+     * keyboard selects the image the move lands on, and it is kept in view when it changes (the
+     * full screen view moving on) and when the grid is resized (the panel opening or closing
+     * changes the width). The keyboard cursor follows it.
      */
     selected?: number | null;
-    /** An image was chosen: clicked, or Enter or Space on the active cell, or a move while `selected`. */
+    /** An image was chosen: clicked, or Space on the active cell, or a move while `selected`. */
     onSelect?: (index: number) => void;
+    /** An image was asked to be opened full screen: double-clicked, or Enter on the active cell. */
+    onOpen?: (index: number) => void;
     config?: GridConfig;
   } = $props();
 
@@ -105,6 +109,17 @@
     scroller?.focus();
   }
 
+  // A selection made elsewhere (the full screen view going to the next image) moves the keyboard
+  // cursor to it and brings it on screen.
+  $effect(() => {
+    const index = selected;
+    untrack(() => {
+      if (index === null || index >= count) return;
+      activeRaw = index;
+      reveal(index);
+    });
+  });
+
   // The panel opening or closing resizes the grid: keep the selected image on screen when the
   // number of columns changes.
   $effect(() => {
@@ -138,7 +153,10 @@
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     if ((event.key === "Enter" || event.key === " ") && count > 0) {
       event.preventDefault();
-      onSelect?.(active);
+      // A held key repeats: the first press acts, the repeats must not select or open again.
+      if (event.repeat) return;
+      if (event.key === "Enter") onOpen?.(active);
+      else onSelect?.(active);
       return;
     }
     if (!isNavigationKey(event.key) || count === 0) return;
@@ -158,11 +176,24 @@
     if (active >= 0) reveal(active);
   }
 
-  function onclick(event: MouseEvent): void {
+  function cellIndexOf(event: MouseEvent): number | null {
     const cell = (event.target as Element).closest<HTMLElement>("[data-index]");
-    if (!cell) return;
-    activeRaw = Number(cell.dataset.index);
-    onSelect?.(activeRaw);
+    return cell ? Number(cell.dataset.index) : null;
+  }
+
+  function onclick(event: MouseEvent): void {
+    const index = cellIndexOf(event);
+    if (index === null) return;
+    activeRaw = index;
+    onSelect?.(index);
+  }
+
+  // A double click is two clicks first: the image is already selected when it opens.
+  function ondblclick(event: MouseEvent): void {
+    const index = cellIndexOf(event);
+    if (index === null) return;
+    activeRaw = index;
+    onOpen?.(index);
   }
 </script>
 
@@ -180,6 +211,7 @@
   {onkeydown}
   {onfocus}
   {onclick}
+  {ondblclick}
 >
   <div class="sizer" style:height="{layout.totalHeight}px">
     {#each rows as row (row)}
