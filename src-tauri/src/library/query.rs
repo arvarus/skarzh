@@ -19,6 +19,10 @@ use super::thumbnail;
 /// The most images a page may hold; a bigger `limit` is lowered to this.
 pub const MAX_PAGE_SIZE: u64 = 1000;
 
+/// The most entries a call of [`ids`] (and so `library_ids`) returns; a bigger `limit` is lowered
+/// to this. A whole library takes `ceil(total / MAX_IDS_PAGE)` calls.
+pub const MAX_IDS_PAGE: u64 = 50_000;
+
 /// The largest Hamming distance that makes sense for a 64-bit hash.
 pub const MAX_DISTANCE_LIMIT: u32 = 64;
 
@@ -87,6 +91,21 @@ pub fn thumbnail_path(thumbnails_dir: &Path, name: Option<&str>) -> Option<Strin
     thumbnails_dir.join(name).to_str().map(str::to_owned)
 }
 
+/// An image reduced to what a selection needs: its id and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageRef {
+    pub id: i64,
+    /// Size of the file in bytes, as the index recorded it.
+    pub size: u64,
+}
+
+impl From<(i64, u64)> for ImageRef {
+    fn from((id, size): (i64, u64)) -> Self {
+        Self { id, size }
+    }
+}
+
 pub(super) fn view(record: ImageRecord, thumbnails_dir: &Path) -> ImageView {
     let thumbnail_path = thumbnail_path(thumbnails_dir, record.thumbnail.as_deref());
     let modified_ms = record.mtime_ns.div_euclid(1_000_000);
@@ -121,6 +140,26 @@ pub fn list(
     Ok(records
         .into_iter()
         .map(|record| view(record, thumbnails_dir))
+        .collect())
+}
+
+/// The ids (with the sizes) of `limit` (at most [`MAX_IDS_PAGE`]) images after the first `offset`,
+/// in the order of [`list`]: what a selection range needs, without the records. Empty past the
+/// end and when there is no index. Not meant for [`Sort::Similarity`], see
+/// [`similarity::list_ids`](super::similarity::list_ids).
+pub fn ids(
+    cache_dir: &Path,
+    sort: SortKey,
+    offset: u64,
+    limit: u64,
+) -> Result<Vec<ImageRef>, LibraryError> {
+    let Some(index) = IndexStore::open_read_only(cache_dir)? else {
+        return Ok(Vec::new());
+    };
+    Ok(index
+        .list_sizes(sort, offset, limit.min(MAX_IDS_PAGE))?
+        .into_iter()
+        .map(ImageRef::from)
         .collect())
 }
 

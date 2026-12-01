@@ -112,6 +112,7 @@ pub fn run() {
             library_commands::library_list,
             library_commands::library_get,
             library_commands::library_position,
+            library_commands::library_ids,
             library_commands::library_preview,
             library_commands::duplicate_groups
         ])

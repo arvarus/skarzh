@@ -141,6 +141,75 @@ fn the_position_of_an_image_is_its_offset_in_the_list() {
 }
 
 #[test]
+fn the_ids_of_a_range_follow_the_list_with_their_sizes() {
+    let fixture = Fixture::new();
+    assert!(
+        ids(&fixture.cache, SortKey::Path, 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !fixture.cache.exists(),
+        "a query must never create the cache folder"
+    );
+    let store = fixture.store();
+    for (path, date, size) in [
+        (r"C:\b.jpg", Some("2024-01-02T00:00:00"), 20),
+        (r"C:\a.jpg", Some("2024-03-01T00:00:00"), 10),
+        (r"C:\c.jpg", None, 30),
+    ] {
+        store
+            .upsert(&ImageData {
+                size,
+                ..data(path, date, None, None)
+            })
+            .unwrap();
+    }
+    for sort in [SortKey::Path, SortKey::DateTaken] {
+        let listed = list(&fixture.cache, &fixture.thumbnails, sort, 0, 10).unwrap();
+        let expected: Vec<ImageRef> = listed
+            .iter()
+            .map(|view| ImageRef {
+                id: view.record.id,
+                size: view.record.data.size,
+            })
+            .collect();
+        assert_eq!(ids(&fixture.cache, sort, 0, 10).unwrap(), expected);
+        assert_eq!(ids(&fixture.cache, sort, 1, 1).unwrap(), expected[1..2]);
+        assert_eq!(ids(&fixture.cache, sort, 2, 10).unwrap(), expected[2..]);
+        // Beyond the end, and an empty range.
+        assert!(ids(&fixture.cache, sort, 3, 10).unwrap().is_empty());
+        assert!(ids(&fixture.cache, sort, 100, 10).unwrap().is_empty());
+        assert!(ids(&fixture.cache, sort, 0, 0).unwrap().is_empty());
+    }
+    let sizes: Vec<u64> = ids(&fixture.cache, SortKey::Path, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|image| image.size)
+        .collect();
+    assert_eq!(sizes, [10, 20, 30]);
+}
+
+#[test]
+fn the_ids_of_a_range_are_capped() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    store
+        .transaction(|store| {
+            for n in 0..(MAX_IDS_PAGE + 5) {
+                store.upsert(&data(&format!(r"C:\img{n:06}.jpg"), None, None, None))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let first = ids(&fixture.cache, SortKey::Path, 0, u64::MAX).unwrap();
+    assert_eq!(first.len() as u64, MAX_IDS_PAGE);
+    let rest = ids(&fixture.cache, SortKey::Path, MAX_IDS_PAGE, u64::MAX).unwrap();
+    assert_eq!(rest.len(), 5);
+    assert!(first.iter().chain(&rest).all(|image| image.size == 10));
+}
+
+#[test]
 fn the_page_size_is_capped() {
     let fixture = Fixture::new();
     let mut store = fixture.store();

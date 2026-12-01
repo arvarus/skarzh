@@ -16,7 +16,8 @@
 //! The order of the whole library cannot be made by the database, so it is computed from all the
 //! hashes ([`order`], O(n²) like [`hash::group_duplicates`]: a fraction of a second up to about
 //! 20 000 images) and kept in a [`SimilarityCache`] shared by the queries; a page is a slice of
-//! the ordered ids, whose rows are then read ([`list_page`]).
+//! the ordered ids, whose rows are then read ([`list_page`]), or only their ids and sizes
+//! ([`list_ids`], for a selection range).
 //!
 //! # Cache validity
 //!
@@ -81,7 +82,7 @@ use super::error::LibraryError;
 use super::hash;
 use super::index::IndexStore;
 use super::job::LibraryJob;
-use super::query::{self, ImageView, MAX_PAGE_SIZE};
+use super::query::{self, ImageRef, ImageView, MAX_IDS_PAGE, MAX_PAGE_SIZE};
 
 /// How many distances the cache keeps an order for (an order is 8 bytes per image).
 pub const MAX_CACHED: usize = 3;
@@ -449,6 +450,80 @@ fn list_page_using(
     limit: u64,
     order_of: OrderFn<'_>,
 ) -> Result<Vec<ImageView>, LibraryError> {
+    page_of_order(
+        job,
+        cache_dir,
+        max_distance,
+        offset,
+        limit.min(MAX_PAGE_SIZE),
+        order_of,
+        |index, ids| {
+            Ok(index
+                .get_many(ids)?
+                .into_iter()
+                .map(|record| query::view(record, thumbnails_dir))
+                .collect())
+        },
+    )
+}
+
+/// The ids (with the sizes) of the images of [`list_page`], without their records: `limit` (at
+/// most [`MAX_IDS_PAGE`]) positions after the first `offset` of the order, so a range of the order
+/// is read in a few calls whatever its size. An image that disappeared since the order was made
+/// is skipped, so the answer can be shorter than the range (the offsets of the following calls
+/// are still positions of the order).
+///
+/// Same cache, generation, epoch and gate rules as [`list_page`] (it shares the order with the
+/// pages): the caller must not hold the gate, a reset never waits for the computation, and an
+/// answer never holds ids of a previous session (it is empty when the library changed twice under
+/// the request).
+pub fn list_ids(
+    job: &LibraryJob,
+    cache_dir: &Path,
+    max_distance: u32,
+    offset: u64,
+    limit: u64,
+) -> Result<Vec<ImageRef>, LibraryError> {
+    list_ids_using(job, cache_dir, max_distance, offset, limit, &order)
+}
+
+fn list_ids_using(
+    job: &LibraryJob,
+    cache_dir: &Path,
+    max_distance: u32,
+    offset: u64,
+    limit: u64,
+    order_of: OrderFn<'_>,
+) -> Result<Vec<ImageRef>, LibraryError> {
+    page_of_order(
+        job,
+        cache_dir,
+        max_distance,
+        offset,
+        limit.min(MAX_IDS_PAGE),
+        order_of,
+        |index, ids| {
+            Ok(index
+                .sizes_of(ids)?
+                .into_iter()
+                .map(ImageRef::from)
+                .collect())
+        },
+    )
+}
+
+/// What [`list_page`] and [`list_ids`] share: the positions `offset..offset + limit` of the cached
+/// order for `max_distance`, read from the index by `read` under the gate (empty when there is no
+/// index, or when the epoch moved twice during the request).
+fn page_of_order<T>(
+    job: &LibraryJob,
+    cache_dir: &Path,
+    max_distance: u32,
+    offset: u64,
+    limit: u64,
+    order_of: OrderFn<'_>,
+    read: impl Fn(&IndexStore, &[i64]) -> Result<Vec<T>, LibraryError>,
+) -> Result<Vec<T>, LibraryError> {
     let cache = job.similarity();
     for _ in 0..2 {
         let epoch = cache.epoch();
@@ -462,16 +537,12 @@ fn list_page_using(
             continue;
         }
         let start = usize::try_from(offset).map_or(ids.len(), |offset| offset.min(ids.len()));
-        let count = usize::try_from(limit.min(MAX_PAGE_SIZE)).unwrap_or(usize::MAX);
+        let count = usize::try_from(limit).unwrap_or(usize::MAX);
         let ids = &ids[start..start.saturating_add(count).min(ids.len())];
         let Some(index) = IndexStore::open_read_only(cache_dir)? else {
             return Ok(Vec::new());
         };
-        return Ok(index
-            .get_many(ids)?
-            .into_iter()
-            .map(|record| query::view(record, thumbnails_dir))
-            .collect());
+        return read(&index, ids);
     }
     // The epoch moved twice during one request: give nothing rather than ids of the past.
     Ok(Vec::new())

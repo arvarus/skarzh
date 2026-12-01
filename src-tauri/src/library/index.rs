@@ -347,6 +347,52 @@ impl IndexStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The `(id, size)` of `limit` rows after the first `offset`, in the order of
+    /// [`list`](Self::list) (the very same `ORDER BY`).
+    pub fn list_sizes(
+        &self,
+        sort: SortKey,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<(i64, u64)>, LibraryError> {
+        let order = sort.order_by();
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT id, size FROM images ORDER BY {order} LIMIT ?1 OFFSET ?2"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                i64::try_from(offset).unwrap_or(i64::MAX)
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u64)),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The `(id, size)` of the rows with these ids, in the order of `ids` (expected to be
+    /// distinct: a repeated id gives its row once); ids that have no row any more are skipped.
+    /// Reads by chunks of [`IDS_PER_QUERY`].
+    pub fn sizes_of(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, LibraryError> {
+        let mut found: HashMap<i64, u64> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(IDS_PER_QUERY) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT id, size FROM images WHERE id IN ({placeholders})"
+            ))?;
+            let rows = statement.query_map(rusqlite::params_from_iter(chunk), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u64))
+            })?;
+            for row in rows {
+                let (id, size) = row?;
+                found.insert(id, size);
+            }
+        }
+        Ok(ids
+            .iter()
+            .filter_map(|id| found.remove(id).map(|size| (*id, size)))
+            .collect())
+    }
+
     /// The position (0-based) of the row with this id in the order of [`list`](Self::list), that
     /// is the `offset` at which `list` returns it; `None` when there is no such row.
     ///
@@ -834,6 +880,54 @@ mod tests {
         let records = store.get_many(&reversed).unwrap();
         let got: Vec<i64> = records.iter().map(|record| record.id).collect();
         assert_eq!(got, reversed);
+    }
+
+    #[test]
+    fn sizes_of_keeps_the_order_of_the_ids_skips_the_missing_ones_and_reads_in_chunks() {
+        let (_tmp, mut store) = open_temp();
+        let ids: Vec<i64> = store
+            .transaction(|store| {
+                (0..(IDS_PER_QUERY * 2 + 7))
+                    .map(|n| {
+                        let mut data = image(&format!("img{n:05}"));
+                        data.size = n as u64 + 1;
+                        store.upsert(&data)
+                    })
+                    .collect::<Result<_, _>>()
+            })
+            .unwrap();
+        let mut asked: Vec<i64> = ids.iter().rev().copied().collect();
+        asked.insert(3, 999_999);
+        let sizes = store.sizes_of(&asked).unwrap();
+        assert_eq!(sizes.len(), ids.len());
+        let got: Vec<i64> = sizes.iter().map(|(id, _)| *id).collect();
+        let expected: Vec<i64> = ids.iter().rev().copied().collect();
+        assert_eq!(got, expected);
+        for (id, size) in sizes {
+            let n = ids.iter().position(|candidate| *candidate == id).unwrap();
+            assert_eq!(size, n as u64 + 1);
+        }
+    }
+
+    #[test]
+    fn list_sizes_follows_the_list() {
+        let (_tmp, store) = open_temp();
+        for (name, size) in [("b.jpg", 2), ("a.jpg", 1), ("c.jpg", 3)] {
+            let mut data = image(name);
+            data.size = size;
+            store.upsert(&data).unwrap();
+        }
+        for sort in [SortKey::Path, SortKey::DateTaken] {
+            let listed: Vec<(i64, u64)> = store
+                .list(sort, 0, 10)
+                .unwrap()
+                .iter()
+                .map(|record| (record.id, record.size))
+                .collect();
+            assert_eq!(store.list_sizes(sort, 0, 10).unwrap(), listed);
+            assert_eq!(store.list_sizes(sort, 1, 1).unwrap(), listed[1..2]);
+            assert!(store.list_sizes(sort, 3, 10).unwrap().is_empty());
+        }
     }
 
     #[test]

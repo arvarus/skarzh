@@ -25,7 +25,7 @@ use crate::library::job::{
     EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
 };
 use crate::library::preview::{self, PreviewError};
-use crate::library::query::{self, ImageView, QueryError, Sort};
+use crate::library::query::{self, ImageRef, ImageView, QueryError, Sort};
 use crate::library::similarity;
 use crate::library::{Counts, LibraryError, Options};
 use crate::session::{ErrorContext, Session, SessionConfig, SessionError, serialize_error};
@@ -221,6 +221,37 @@ pub fn position_in(
     Ok(query::position(&dirs.cache, key, id)?)
 }
 
+/// The ids and sizes of a range of the order of [`list_in`]: `limit` (at most
+/// [`query::MAX_IDS_PAGE`], a bigger value is lowered to it) images after the first `offset`, same
+/// `sort` and `similarity_distance` rules (`invalid_argument` for a distance out of 0 to 64, only
+/// read for [`Sort::Similarity`]). The front end selects a range of images, or all of them, that
+/// way, without loading their records. Empty past the end of the order; a `similarity` answer can
+/// be shorter than `limit` while a scan runs, like a page.
+///
+/// Gate rules of [`list_in`]: `path` and `dateTaken` hold the read side for the whole read,
+/// `similarity` takes it itself (see [`similarity::list_ids`]).
+pub fn ids_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    sort: Sort,
+    offset: u64,
+    limit: u64,
+    similarity_distance: Option<i64>,
+) -> Result<Vec<ImageRef>, CommandError> {
+    let Some(key) = sort.sql_key() else {
+        let distance = query::parse_distance("similarityDistance", similarity_distance)?;
+        return Ok(similarity::list_ids(
+            job,
+            &dirs.cache,
+            distance,
+            offset,
+            limit,
+        )?);
+    };
+    let _access = job.read_access();
+    Ok(query::ids(&dirs.cache, key, offset, limit)?)
+}
+
 /// The preview of an image (see [`preview`]): the absolute path of a JPEG of at most 1600 px under
 /// the session `previews/` folder, made now unless it already exists. It takes the read side of
 /// the query gate itself, only for the index lookup and for the write (**not** while the original
@@ -375,6 +406,33 @@ pub async fn library_position(
             &dirs,
             id,
             sort.unwrap_or(Sort::Path),
+            similarity_distance,
+        )
+    })
+    .await
+}
+
+/// The ids and sizes (`[{ id, size }]`) of `limit` images (at most 50 000) after the first `offset`
+/// in the order of `library_list` (same `sort` and `similarityDistance`): what the front end needs
+/// to select a range of images, or all of them, without loading their records.
+#[tauri::command]
+pub async fn library_ids(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    sort: Option<Sort>,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    similarity_distance: Option<i64>,
+) -> Result<Vec<ImageRef>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || {
+        ids_in(
+            &job,
+            &dirs,
+            sort.unwrap_or(Sort::Path),
+            offset.unwrap_or(0),
+            limit.unwrap_or(query::MAX_IDS_PAGE),
             similarity_distance,
         )
     })
