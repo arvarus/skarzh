@@ -11,6 +11,7 @@
   import type { Session } from "#lib/session.ts";
   import ErrorAlert from "./ErrorAlert.svelte";
   import PreviewPanel from "./PreviewPanel.svelte";
+  import SelectionPanel from "./SelectionPanel.svelte";
   import ScanHeader from "./ScanHeader.svelte";
   import SessionDetails from "./SessionDetails.svelte";
   import ThumbnailGrid from "./ThumbnailGrid.svelte";
@@ -46,7 +47,7 @@
     view.clearSelection();
   }
 
-  // Escape closes the panel; the focus only moves when it was inside it (a select or a button
+  // Escape closes the panel (and clears the selection, whatever its size); the focus only moves when it was inside it (a select or a button
   // elsewhere keeps it). The full screen view takes its own Escape: it closes alone and leaves
   // the panel open.
   function onwindowkeydown(event: KeyboardEvent): void {
@@ -176,10 +177,21 @@
         resetKey={view.generation}
         selected={view.selectedIndex}
         revealKey={view.revealKey}
+        isSelected={(index) => view.isSelected(index)}
+        selectedCount={view.selection.count}
         onSelect={(index) => view.select(index)}
+        onToggle={(index) => view.toggle(index)}
+        onExtend={(index) => view.selectRange(index)}
+        onSelectAll={() => view.selectAll()}
         onOpen={(index) => viewer.openAt(index)}
       />
-      {#if view.hasSelection}
+      {#if view.isMultiple}
+        <SelectionPanel
+          count={view.selection.count}
+          totalBytes={view.selection.totalBytes}
+          onClose={closePanel}
+        />
+      {:else if view.hasSelection}
         <PreviewPanel
           record={view.selectedRecord}
           preview={view.preview.state}

@@ -54,6 +54,13 @@ beforeEach(() => {
         (_, i) => records(offset + i),
       );
     },
+    library_ids: (args) => {
+      const { offset, limit } = args as { offset: number; limit: number };
+      return Array.from(
+        { length: Math.max(0, Math.min(limit, TOTAL - offset)) },
+        (_, i) => ({ id: offset + i, size: records(offset + i).size }),
+      );
+    },
     library_preview: (args) => {
       const id = (args as { id: number }).id;
       if (id === 99) throw backendError("decode", "raw");
@@ -750,6 +757,150 @@ describe("similarity sort", () => {
     await fireEvent.change(sortSelect(), { target: { value: "dateTaken" } });
     await waitFor(() => expect(listCalls().at(-1)?.sort).toBe("dateTaken"));
     expect(listCalls().at(-1)?.similarityDistance).toBeUndefined();
+  });
+});
+
+describe("several images", () => {
+  const selected = () =>
+    [...document.querySelectorAll<HTMLElement>('[aria-selected="true"]')].map(
+      (element) => Number(element.dataset.index),
+    );
+  const summary = () =>
+    screen.queryByRole("complementary", { name: "Selected images" });
+
+  it("a Ctrl+click adds an image and the panel becomes a summary without preview", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(1));
+    await large("img-1.jpg");
+    expect(previewCalls()).toEqual([1]);
+
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await waitFor(() => expect(summary()).not.toBeNull());
+    expect(selected()).toEqual([1, 4]);
+    expect(
+      screen.getByRole("heading", { name: "2 images selected" }),
+    ).toBeInTheDocument();
+    // Two files of 2,345,678 bytes.
+    expect(summary()).toHaveTextContent("Total size: 4.5 MB");
+    expect(
+      screen.queryByRole("complementary", { name: "Selected image" }),
+    ).toBeNull();
+    expect(document.querySelector("img.large")).toBeNull();
+    expect(previewCalls()).toEqual([1]); // nothing more was decoded
+    // A screen reader hears the count.
+    expect(
+      within(document.body)
+        .getAllByRole("status")
+        .map((e) => e.textContent),
+    ).toContain("2 images selected");
+  });
+
+  it("a Ctrl+click on a selected image removes it, and one image left is shown as before", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(1));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await waitFor(() => expect(summary()).not.toBeNull());
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    const complementary = await screen.findByRole("complementary", {
+      name: "Selected image",
+    });
+    expect(complementary).toHaveTextContent("img-1.jpg");
+    expect(selected()).toEqual([1]);
+    await large("img-1.jpg");
+  });
+
+  it("a Shift+click selects the range from the clicked image, in both directions", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(5), { shiftKey: true });
+    await waitFor(() => expect(selected()).toEqual([2, 3, 4, 5]));
+    expect(summary()).toHaveTextContent("4 images selected");
+    await fireEvent.click(cell(0), { shiftKey: true });
+    await waitFor(() => expect(selected()).toEqual([0, 1, 2]));
+  });
+
+  it("Shift+arrows extend the range and Ctrl+Space adds the cell with the cursor", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(1));
+    await fireEvent.keyDown(grid(), { key: "ArrowRight", shiftKey: true });
+    await fireEvent.keyDown(grid(), { key: "ArrowRight", shiftKey: true });
+    await waitFor(() => expect(selected()).toEqual([1, 2, 3]));
+    // A move of the cursor alone changes nothing; the next Ctrl+Space adds the cell.
+    await fireEvent.keyDown(grid(), { key: "ArrowDown", ctrlKey: true });
+    expect(selected()).toEqual([1, 2, 3]);
+    await fireEvent.keyDown(grid(), { key: " ", ctrlKey: true });
+    await waitFor(() => expect(selected()).toEqual([1, 2, 3, 7]));
+    expect(summary()).toHaveTextContent("4 images selected");
+  });
+
+  it("Ctrl+A selects the whole library, even the images that are not loaded", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "a", ctrlKey: true });
+    await waitFor(() =>
+      expect(summary()).toHaveTextContent("50 images selected"),
+    );
+    // 50 images of 2,345,678 bytes.
+    expect(summary()).toHaveTextContent("Total size: 111.9 MB");
+    expect(previewCalls()).toEqual([]);
+  });
+
+  it("Escape clears the selection, the summary closes", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "a", ctrlKey: true });
+    await waitFor(() => expect(summary()).not.toBeNull());
+    await fireEvent.keyDown(grid(), { key: "Escape" });
+    expect(summary()).toBeNull();
+    expect(panel()).toBeNull();
+    expect(selected()).toEqual([]);
+  });
+
+  it("the button of the summary clears it and gives the focus back to the grid", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(1));
+    await fireEvent.click(cell(2), { ctrlKey: true });
+    await waitFor(() => expect(summary()).not.toBeNull());
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Clear the selection" }),
+    );
+    expect(panel()).toBeNull();
+    expect(grid()).toHaveFocus();
+  });
+
+  it("a plain click goes back to one image and its preview", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "a", ctrlKey: true });
+    await waitFor(() => expect(summary()).not.toBeNull());
+    await fireEvent.click(cell(3));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    expect(selected()).toEqual([3]);
+    await large("img-3.jpg");
+  });
+
+  it("Enter opens the full screen view on one image, Escape closes the view first, then the selection", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(1));
+    await fireEvent.click(cell(2), { ctrlKey: true });
+    await waitFor(() => expect(summary()).not.toBeNull());
+    await fireEvent.keyDown(grid(), { key: "Enter" });
+    const dialog = await screen.findByRole("dialog", { name: "img-2.jpg" });
+    expect(selected()).toEqual([2]);
+
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(viewer()).toBeNull();
+    expect(panel()).not.toBeNull();
+    await fireEvent.keyDown(grid(), { key: "Escape" });
+    expect(panel()).toBeNull();
+  });
+
+  it("changing the sort clears it", async () => {
+    await openLibrary();
+    await fireEvent.keyDown(grid(), { key: "a", ctrlKey: true });
+    await waitFor(() => expect(summary()).not.toBeNull());
+    await fireEvent.change(screen.getByLabelText("Sort by"), {
+      target: { value: "dateTaken" },
+    });
+    expect(panel()).toBeNull();
+    expect(selected()).toEqual([]);
   });
 });
 
