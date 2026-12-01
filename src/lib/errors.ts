@@ -31,6 +31,7 @@ export type KnownErrorCode =
   | "index_schema_too_new"
   | "invalid_argument"
   | "image_not_found"
+  | "cluster_not_found"
   | "preview_cancelled"
   | "unsupported_format"
   | "too_large"
@@ -79,6 +80,7 @@ export const ERROR_MESSAGE_KEYS: Record<KnownErrorCode, SimpleKey> = {
   index_schema_too_new: "error.index_schema_too_new",
   invalid_argument: "error.invalid_argument",
   image_not_found: "error.image_not_found",
+  cluster_not_found: "error.cluster_not_found",
   preview_cancelled: "error.preview_cancelled",
   unsupported_format: "error.unsupported_format",
   too_large: "error.too_large",

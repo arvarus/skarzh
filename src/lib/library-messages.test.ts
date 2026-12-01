@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { en } from "./i18n/locales/en";
 import {
+  clusterDisplayName,
+  clusterOf,
   fileName,
   folderOf,
   IMAGE_ERROR_KEYS,
@@ -192,5 +194,30 @@ describe("previewErrorKey", () => {
     expect(previewErrorKey({ code: "brand_new", message: "x" })).toBe(
       "error.generic",
     );
+  });
+});
+
+describe("clusterDisplayName", () => {
+  it("is the name the user gave", () => {
+    expect(clusterDisplayName({ id: 3, name: "Beach" })).toBe("Beach");
+  });
+
+  it("is the number while the cluster has no name", () => {
+    expect(clusterDisplayName({ id: 3, name: null })).toBe("Cluster 3");
+  });
+});
+
+describe("clusterOf", () => {
+  it("is the cluster of a record, or null for an image in none and for no record", () => {
+    expect(clusterOf({ clusterId: 4, clusterName: "x" })).toEqual({
+      id: 4,
+      name: "x",
+    });
+    expect(clusterOf({ clusterId: 4, clusterName: null })).toEqual({
+      id: 4,
+      name: null,
+    });
+    expect(clusterOf({ clusterId: null, clusterName: null })).toBeNull();
+    expect(clusterOf(undefined)).toBeNull();
   });
 });

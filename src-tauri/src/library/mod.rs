@@ -23,6 +23,7 @@
 //! - [`job`]: runs the pipeline in the background, one job at a time, with a status, throttled
 //!   progress events and a safe way to cancel it before a session reset.
 //! - [`similarity`]: the order that puts near-duplicates next to each other, and the cache of it.
+//! - [`cluster`]: the groups the user makes by hand (stored in the index, by image path).
 //! - [`query`]: the reads behind the commands (statistics, pages of images with their thumbnail
 //!   path, duplicate groups) on short-lived read-only connections.
 //!
@@ -43,6 +44,7 @@
 //! or sub folder that could not be read this time. A file that cannot be processed gets an
 //! `error` recorded and never aborts the run.
 
+pub mod cluster;
 pub mod decode;
 pub mod error;
 pub mod exif;

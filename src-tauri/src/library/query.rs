@@ -46,7 +46,8 @@ impl QueryError {
     }
 }
 
-/// How the images are ordered, as the front end writes it (`path`, `dateTaken`, `similarity`).
+/// How the images are ordered, as the front end writes it (`path`, `dateTaken`, `similarity`,
+/// `cluster`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Sort {
@@ -55,6 +56,10 @@ pub enum Sort {
     /// Near-duplicates next to each other, see [`similarity`](super::similarity). It cannot be
     /// done by the database: [`list`] does not know it, see [`Sort::sql_key`].
     Similarity,
+    /// The clusters first (in the order they were made, their images by path), then the images in
+    /// none, by path. A plain `ORDER BY` of the database ([`SortKey::Cluster`]): always the order
+    /// of the clusters of the moment, nothing to invalidate.
+    Cluster,
 }
 
 impl Sort {
@@ -64,6 +69,7 @@ impl Sort {
         match self {
             Sort::Path => Some(SortKey::Path),
             Sort::DateTaken => Some(SortKey::DateTaken),
+            Sort::Cluster => Some(SortKey::Cluster),
             Sort::Similarity => None,
         }
     }

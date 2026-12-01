@@ -29,6 +29,8 @@ function record(id: number, extra: Partial<ImageRecord> = {}): ImageRecord {
     error: null,
     scannedAt: "2024-07-15T10:00:00Z",
     modifiedMs: 1_720_951_200_000,
+    clusterId: null,
+    clusterName: null,
     ...extra,
   };
 }

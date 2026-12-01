@@ -21,6 +21,8 @@ use serde::ser::Serializer;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::SessionState;
+use crate::library::cluster::{self, ClusterError, ClusterMembers};
+use crate::library::index::ClusterInfo;
 use crate::library::job::{
     EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
 };
@@ -49,6 +51,8 @@ pub enum CommandError {
     Query(#[from] QueryError),
     #[error(transparent)]
     Preview(#[from] PreviewError),
+    #[error(transparent)]
+    Cluster(#[from] ClusterError),
     /// Something that should not happen (a blocking task that did not complete...).
     #[error("internal error: {0}")]
     Internal(String),
@@ -63,6 +67,7 @@ impl CommandError {
             Self::Library(error) => error.code(),
             Self::Query(error) => error.code(),
             Self::Preview(error) => error.code(),
+            Self::Cluster(error) => error.code(),
             Self::Internal(_) => "internal_error",
         }
     }
@@ -278,6 +283,49 @@ fn preview_in_using(
     )?)
 }
 
+/// Makes one new cluster of the images with these ids (see [`cluster::create`]): the images move
+/// out of the cluster they were in, a cluster left empty disappears. Returns the cluster. Holds the
+/// read side of the query gate while the index is open, like a query (a reset waits for it, never
+/// the other way round), and waits at most a few seconds for a scan batch that is being written.
+pub fn cluster_create_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    ids: &[i64],
+) -> Result<ClusterInfo, CommandError> {
+    let _access = job.read_access();
+    Ok(cluster::create(&dirs.cache, ids)?)
+}
+
+/// Gives a cluster a name (trimmed, at most 80 characters, `invalid_argument` otherwise), or back
+/// its automatic one when `name` is absent or empty. Same gate rules as [`cluster_create_in`].
+pub fn cluster_rename_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    id: i64,
+    name: Option<&str>,
+) -> Result<ClusterInfo, CommandError> {
+    let _access = job.read_access();
+    Ok(cluster::rename(&dirs.cache, id, name)?)
+}
+
+/// Dissolves a cluster: the images stay, the grouping goes. Same gate rules as
+/// [`cluster_create_in`].
+pub fn cluster_dissolve_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<(), CommandError> {
+    let _access = job.read_access();
+    Ok(cluster::dissolve(&dirs.cache, id)?)
+}
+
+/// A cluster and the ids and sizes of its images, by path: one read, so a consistent answer. Holds
+/// the read side of the gate for the whole read, like [`list_in`].
+pub fn cluster_members_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    id: i64,
+) -> Result<ClusterMembers, CommandError> {
+    let _access = job.read_access();
+    Ok(cluster::members(&dirs.cache, id)?)
+}
+
 pub fn duplicates_in(
     job: &LibraryJob,
     dirs: &Dirs,
@@ -347,7 +395,7 @@ pub async fn library_stats(
     blocking(move || stats_in(&job, &dirs)).await
 }
 
-/// A page of images, `sort` being `path` (default), `dateTaken` or `similarity`; at most 1000 per
+/// A page of images, `sort` being `path` (default), `dateTaken`, `similarity` or `cluster`; at most 1000 per
 /// call. `similarityDistance` (0 to 64, default 5) is the Hamming distance under which two images
 /// count as similar, only used by the `similarity` sort (near-duplicates grouped first, see
 /// [`similarity`]); a page of that sort can be shorter than `limit` while a scan runs.
@@ -453,6 +501,62 @@ pub async fn library_preview(
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
     blocking(move || preview_in(&job, &dirs, id)).await
+}
+
+/// Makes one new cluster of the images with these ids (at most 100 000; unknown ids are skipped,
+/// `image_not_found` when none is known, `invalid_argument` for none or too many): they move out
+/// of their former cluster, which disappears when it is left empty. Resolves with the cluster
+/// `{ id, name, size }` (`name` is `null` while it has none; the id is also its number).
+#[tauri::command]
+pub async fn cluster_create(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    ids: Vec<i64>,
+) -> Result<ClusterInfo, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || cluster_create_in(&job, &dirs, &ids)).await
+}
+
+/// Renames a cluster: the name is trimmed and has 1 to 80 characters (`invalid_argument` over 80
+/// or with a control character); `null` or an empty text gives it back its automatic name. Fails
+/// with `cluster_not_found`. Resolves with the cluster.
+#[tauri::command]
+pub async fn cluster_rename(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    id: i64,
+    name: Option<String>,
+) -> Result<ClusterInfo, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || cluster_rename_in(&job, &dirs, id, name.as_deref())).await
+}
+
+/// Dissolves a cluster (its images stay in the library). Fails with `cluster_not_found`.
+#[tauri::command]
+pub async fn cluster_dissolve(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    id: i64,
+) -> Result<(), CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || cluster_dissolve_in(&job, &dirs, id)).await
+}
+
+/// A cluster and its images: `{ cluster: { id, name, size }, images: [{ id, size }] }`, the images
+/// by path, read in one snapshot (`images.length == cluster.size`): what the front end selects to
+/// "select the cluster". Fails with `cluster_not_found`.
+#[tauri::command]
+pub async fn cluster_members(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    id: i64,
+) -> Result<ClusterMembers, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || cluster_members_in(&job, &dirs, id)).await
 }
 
 /// The groups of duplicate images (ids), for a Hamming distance of at most `maxDistance`

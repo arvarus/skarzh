@@ -12,8 +12,11 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
 import { backendError, routeInvoke } from "../test/backend";
 import {
   cancelScan,
+  createCluster,
   DEFAULT_MAX_DISTANCE,
   DEFAULT_SIMILARITY_LEVEL,
+  dissolveCluster,
+  getClusterMembers,
   getDuplicateGroups,
   getImage,
   getImagePosition,
@@ -26,6 +29,7 @@ import {
   onScanFinished,
   onScanProgress,
   previewUrl,
+  renameCluster,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
   startScan,
@@ -67,6 +71,8 @@ const image: ImageRecord = {
   error: null,
   scannedAt: "2024-07-15T10:00:00Z",
   modifiedMs: 1_720_951_200_000,
+  clusterId: null,
+  clusterName: null,
 };
 
 beforeEach(() => {
@@ -215,6 +221,59 @@ describe("command wrappers", () => {
       limit: undefined,
       similarityDistance: 10,
     });
+  });
+
+  it("sends the cluster sort like any other, without a distance", async () => {
+    invokeMock.mockResolvedValue([]);
+    await listImages({ sort: "cluster", offset: 2, limit: 5 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: "cluster",
+      offset: 2,
+      limit: 5,
+      similarityDistance: undefined,
+    });
+    await listImageIds({ sort: "cluster", similarityDistance: 10 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_ids", {
+      sort: "cluster",
+      offset: undefined,
+      limit: undefined,
+      similarityDistance: undefined,
+    });
+    await getImagePosition(4, { sort: "cluster", similarityDistance: 10 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_position", {
+      id: 4,
+      sort: "cluster",
+      similarityDistance: undefined,
+    });
+  });
+
+  it("the cluster wrappers call the cluster commands with the ids, never a path", async () => {
+    invokeMock.mockResolvedValue({ id: 1, name: null, size: 2 });
+    expect(await createCluster([4, 5])).toEqual({ id: 1, name: null, size: 2 });
+    expect(invokeMock).toHaveBeenLastCalledWith("cluster_create", {
+      ids: [4, 5],
+    });
+    await renameCluster(1, "Beach");
+    expect(invokeMock).toHaveBeenLastCalledWith("cluster_rename", {
+      id: 1,
+      name: "Beach",
+    });
+    await renameCluster(1, null);
+    expect(invokeMock).toHaveBeenLastCalledWith("cluster_rename", {
+      id: 1,
+      name: null,
+    });
+    await dissolveCluster(1);
+    expect(invokeMock).toHaveBeenLastCalledWith("cluster_dissolve", { id: 1 });
+    await getClusterMembers(1);
+    expect(invokeMock).toHaveBeenLastCalledWith("cluster_members", { id: 1 });
+  });
+
+  it("throws the failure of a cluster command as AppFailure with its code", async () => {
+    invokeMock.mockRejectedValue(backendError("cluster_not_found"));
+    const error = await dissolveCluster(9).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AppFailure);
+    expect((error as AppFailure).code).toBe("cluster_not_found");
   });
 
   it("the similarity levels are the documented Hamming distances", () => {

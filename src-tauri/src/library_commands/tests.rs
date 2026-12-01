@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Instant;
 
 use super::*;
+use crate::library::cluster::ClusterError;
 use crate::library::testutil::{blob_image, write_jpeg};
 use crate::library::{Phase, Summary};
 use crate::session::{SessionStatus, SessionStore};
@@ -494,6 +495,16 @@ fn errors_serialise_with_the_code_of_what_failed() {
             "too_large",
         ),
         (PreviewError::Write("x".into()).into(), "io"),
+        (ClusterError::ClusterNotFound.into(), "cluster_not_found"),
+        (ClusterError::ImageNotFound.into(), "image_not_found"),
+        (
+            ClusterError::InvalidArgument("bad".into()).into(),
+            "invalid_argument",
+        ),
+        (
+            ClusterError::Library(LibraryError::Io("x".into())).into(),
+            "io",
+        ),
         (CommandError::Internal("x".into()), "internal_error"),
     ];
     for (error, code) in cases {
@@ -1106,4 +1117,270 @@ fn the_ids_of_a_range_wait_for_a_reset_in_progress() {
             assert_eq!(query.join().unwrap().unwrap().len(), 6, "{sort:?}");
         });
     }
+}
+
+// --- Clusters -------------------------------------------------------------------------------
+
+/// The file names of the images of a page, with the cluster each one is in.
+fn clustered(fixture: &Fixture, sort: Sort, distance: Option<i64>) -> Vec<(String, Option<i64>)> {
+    list_in(&fixture.job, &fixture.dirs(), sort, 0, 100, distance)
+        .unwrap()
+        .into_iter()
+        .map(|view| {
+            let name = Path::new(&view.record.data.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            (name, view.record.cluster_id)
+        })
+        .collect()
+}
+
+/// The ids of the images with these file names, in the order given.
+fn ids_named(fixture: &Fixture, names: &[&str]) -> Vec<i64> {
+    let views = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 100, None).unwrap();
+    names
+        .iter()
+        .map(|name| {
+            views
+                .iter()
+                .find(|view| {
+                    Path::new(&view.record.data.path)
+                        .file_name()
+                        .is_some_and(|file| file == *name)
+                })
+                .unwrap()
+                .record
+                .id
+        })
+        .collect()
+}
+
+#[test]
+fn the_cluster_commands_make_dissolve_and_rename_and_every_sort_sees_them() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(
+        &fixture,
+        &["img002.jpg", "zz-copy-of-img001.jpg", "img000.jpg"],
+    );
+    let cluster = cluster_create_in(&fixture.job, &dirs, &ids).unwrap();
+    assert_eq!((cluster.name.clone(), cluster.size), (None, 3));
+
+    // The cluster sort: its images by path, then the others by path.
+    let names: Vec<String> = clustered(&fixture, Sort::Cluster, None)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "img000.jpg",
+            "img002.jpg",
+            "zz-copy-of-img001.jpg",
+            "aa-broken.jpg",
+            "copy-of-img000.jpg",
+            "img001.jpg",
+        ]
+    );
+    // Every sort serves the cluster of an image; the similarity pages see a change at once (their
+    // order is cached, the records are not).
+    for (sort, distance) in [
+        (Sort::Path, None),
+        (Sort::DateTaken, None),
+        (Sort::Cluster, None),
+        (Sort::Similarity, None),
+        (Sort::Similarity, Some(0)),
+    ] {
+        let members = clustered(&fixture, sort, distance)
+            .into_iter()
+            .filter(|(_, id)| *id == Some(cluster.id))
+            .count();
+        assert_eq!(members, 3, "{sort:?} {distance:?}");
+    }
+    // List, position and ids agree.
+    let listed = listed_ids(&fixture, Sort::Cluster, 0, 100, None);
+    let ranged = ids_in(&fixture.job, &dirs, Sort::Cluster, 0, 100, None).unwrap();
+    assert_eq!(
+        ranged.iter().map(|image| image.id).collect::<Vec<_>>(),
+        listed
+    );
+    for (index, id) in listed.iter().enumerate() {
+        assert_eq!(
+            position_in(&fixture.job, &dirs, *id, Sort::Cluster, None).unwrap(),
+            Some(index as u64)
+        );
+    }
+    let members = cluster_members_in(&fixture.job, &dirs, cluster.id).unwrap();
+    assert_eq!(members.cluster.id, cluster.id);
+    assert_eq!(members.cluster.size, 3);
+    assert_eq!(
+        members
+            .images
+            .iter()
+            .map(|image| image.id)
+            .collect::<Vec<_>>(),
+        listed[..3]
+    );
+
+    let renamed = cluster_rename_in(&fixture.job, &dirs, cluster.id, Some(" Trip ")).unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("Trip"));
+    let view = &list_in(&fixture.job, &dirs, Sort::Cluster, 0, 1, None).unwrap()[0];
+    assert_eq!(view.record.cluster_name.as_deref(), Some("Trip"));
+    let json = serde_json::to_value(view).unwrap();
+    assert_eq!(json["clusterId"], cluster.id);
+    assert_eq!(json["clusterName"], "Trip");
+    let too_long = "x".repeat(81);
+    assert_eq!(
+        error_code(cluster_rename_in(
+            &fixture.job,
+            &dirs,
+            cluster.id,
+            Some(&too_long)
+        )),
+        "invalid_argument"
+    );
+
+    cluster_dissolve_in(&fixture.job, &dirs, cluster.id).unwrap();
+    assert!(
+        clustered(&fixture, Sort::Similarity, None)
+            .iter()
+            .all(|(_, id)| id.is_none())
+    );
+    assert_eq!(
+        listed_ids(&fixture, Sort::Cluster, 0, 100, None),
+        listed_ids(&fixture, Sort::Path, 0, 100, None)
+    );
+    assert_eq!(
+        error_code(cluster_members_in(&fixture.job, &dirs, cluster.id)),
+        "cluster_not_found"
+    );
+    assert_eq!(
+        error_code(cluster_dissolve_in(&fixture.job, &dirs, cluster.id)),
+        "cluster_not_found"
+    );
+}
+
+#[test]
+fn the_clusters_are_kept_by_a_new_scan_and_wiped_by_a_reset() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(&fixture, &["img000.jpg", "img001.jpg"]);
+    let cluster = cluster_create_in(&fixture.job, &dirs, &ids).unwrap();
+    let before = clustered(&fixture, Sort::Cluster, None);
+
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(clustered(&fixture, Sort::Cluster, None), before);
+
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+    assert!(!fixture.session_dir().exists());
+    assert_eq!(
+        error_code(cluster_members_in(&fixture.job, &dirs, cluster.id)),
+        "cluster_not_found"
+    );
+    assert_eq!(
+        error_code(cluster_create_in(&fixture.job, &dirs, &ids)),
+        "image_not_found"
+    );
+    assert_eq!(
+        error_code(cluster_rename_in(&fixture.job, &dirs, cluster.id, None)),
+        "cluster_not_found"
+    );
+    assert_eq!(
+        error_code(cluster_dissolve_in(&fixture.job, &dirs, cluster.id)),
+        "cluster_not_found"
+    );
+    assert!(!fixture.session_dir().exists(), "nothing was recreated");
+
+    // A new session starts clean: no cluster, and the numbering starts again.
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert!(
+        clustered(&fixture, Sort::Cluster, None)
+            .iter()
+            .all(|(_, id)| id.is_none())
+    );
+    let ids = ids_named(&fixture, &["img000.jpg"]);
+    assert_eq!(cluster_create_in(&fixture.job, &dirs, &ids).unwrap().id, 1);
+}
+
+#[test]
+fn the_cluster_commands_wait_for_a_reset_in_progress() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(&fixture, &["img000.jpg"]);
+    let other = ids_named(&fixture, &["img001.jpg"]);
+    let cluster = cluster_create_in(&fixture.job, &dirs, &ids).unwrap();
+    let guard = fixture.job.begin_reset(Duration::from_secs(5)).unwrap();
+    thread::scope(|scope| {
+        let create = scope.spawn(|| cluster_create_in(&fixture.job, &dirs, &other));
+        let rename = scope.spawn(|| cluster_rename_in(&fixture.job, &dirs, cluster.id, None));
+        let members = scope.spawn(|| cluster_members_in(&fixture.job, &dirs, cluster.id));
+        thread::sleep(Duration::from_millis(150));
+        assert!(!create.is_finished(), "the gate is closed");
+        assert!(!rename.is_finished());
+        assert!(!members.is_finished());
+        drop(guard);
+        // Nothing was deleted in this reset: they all go through.
+        create.join().unwrap().unwrap();
+        rename.join().unwrap().unwrap();
+        members.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_reset_does_not_deadlock_with_cluster_commands_and_they_recreate_nothing() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(&fixture, &["img000.jpg", "img001.jpg", "img002.jpg"]);
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..3)
+            .map(|worker| {
+                let (job, dirs, ids, stop) = (&fixture.job, &dirs, &ids, &stop);
+                scope.spawn(move || {
+                    let mut calls = 0u32;
+                    while !stop.load(Ordering::SeqCst) {
+                        match cluster_create_in(job, dirs, &ids[worker..]) {
+                            Ok(cluster) => {
+                                let _ = cluster_rename_in(job, dirs, cluster.id, Some("n"));
+                                let _ = cluster_members_in(job, dirs, cluster.id);
+                                if worker == 0 {
+                                    let _ = cluster_dissolve_in(job, dirs, cluster.id);
+                                }
+                            }
+                            Err(error) => assert!(
+                                ["image_not_found", "cluster_not_found"].contains(&error.code()),
+                                "{error}"
+                            ),
+                        }
+                        calls += 1;
+                    }
+                    calls
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(100));
+        // The reset waits for the writers that hold the gate, and gets it.
+        let reset =
+            scope.spawn(|| reset_session(&fixture.session, &fixture.job, Duration::from_secs(10)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reset.is_finished() {
+            assert!(Instant::now() < deadline, "the reset deadlocked");
+            thread::sleep(Duration::from_millis(10));
+        }
+        reset.join().unwrap().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        for worker in workers {
+            assert!(worker.join().unwrap() > 0);
+        }
+    });
+    assert!(
+        !fixture.session_dir().exists(),
+        "a command recreated the session"
+    );
 }

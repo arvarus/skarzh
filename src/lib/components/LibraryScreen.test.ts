@@ -1030,3 +1030,334 @@ describe("while the scan adds images", () => {
     expect(viewer()).toBeNull();
   });
 });
+
+describe("clusters", () => {
+  /** The cluster of each image and the name of each cluster, as the fake backend keeps them. */
+  let clusterOfImage: Map<number, number>;
+  let clusterNames: Map<number, string | null>;
+  let nextCluster: number;
+  let clusterFailure: unknown;
+  const clusterCalls = (command: string) =>
+    invokeMock.mock.calls.filter(([c]) => c === command);
+
+  const members = (id: number) =>
+    [...clusterOfImage]
+      .filter(([, cluster]) => cluster === id)
+      .map(([image]) => ({ id: image, size: imageRecord(image).size }));
+  const info = (id: number) => ({
+    id,
+    name: clusterNames.get(id) ?? null,
+    size: members(id).length,
+  });
+
+  beforeEach(() => {
+    clusterOfImage = new Map();
+    clusterNames = new Map();
+    nextCluster = 1;
+    clusterFailure = null;
+    records = (index) => {
+      const cluster = clusterOfImage.get(index) ?? null;
+      return imageRecord(index, {
+        clusterId: cluster,
+        clusterName:
+          cluster === null ? null : (clusterNames.get(cluster) ?? null),
+      });
+    };
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (command.startsWith("cluster_") && clusterFailure) {
+          throw clusterFailure;
+        }
+        switch (command) {
+          case "cluster_create": {
+            const id = nextCluster++;
+            for (const image of args!.ids as number[]) {
+              clusterOfImage.set(image, id);
+            }
+            clusterNames.set(id, null);
+            return info(id);
+          }
+          case "cluster_rename": {
+            const { id, name } = args as { id: number; name: string | null };
+            clusterNames.set(id, name);
+            return info(id);
+          }
+          case "cluster_dissolve": {
+            const { id } = args as { id: number };
+            for (const [image, cluster] of [...clusterOfImage]) {
+              if (cluster === id) clusterOfImage.delete(image);
+            }
+            return undefined;
+          }
+          case "cluster_members": {
+            const { id } = args as { id: number };
+            return { cluster: info(id), images: members(id) };
+          }
+          case "library_get":
+            return records((args as { id: number }).id);
+          case "library_position":
+            return (args as { id: number }).id;
+          default:
+            return base(command, args);
+        }
+      },
+    );
+  });
+
+  const button = (name: string | RegExp) =>
+    screen.getByRole("button", { name });
+
+  it("offers the cluster sort and asks the backend for that order", async () => {
+    await openLibrary();
+    const select = screen.getByLabelText("Sort by");
+    expect(
+      within(select)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Path", "Date taken", "Similarity", "Cluster"]);
+    await fireEvent.change(select, { target: { value: "cluster" } });
+    await screen.findByAltText("img-0.jpg");
+    const lists = invokeMock.mock.calls.filter(([c]) => c === "library_list");
+    expect((lists.at(-1)?.[1] as { sort: string }).sort).toBe("cluster");
+  });
+
+  it("marks the images of a cluster with its name or its number, and the others with nothing", async () => {
+    clusterOfImage = new Map([
+      [0, 3],
+      [1, 3],
+      [2, 4],
+    ]);
+    clusterNames.set(4, "Holiday");
+    await openLibrary();
+    expect(cell(0)).toHaveTextContent("Cluster 3");
+    expect(cell(1)).toHaveTextContent("Cluster 3");
+    expect(cell(2)).toHaveTextContent("Holiday");
+    expect(cell(2)).not.toHaveTextContent("Cluster 4");
+    expect(cell(3)).not.toHaveTextContent("Cluster");
+    expect(within(cell(2)).getByTitle("In Holiday")).toBeInTheDocument();
+  });
+
+  it("makes a cluster of the one image shown in the panel, which then shows it", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    expect(screen.queryByRole("button", { name: "Rename" })).toBeNull();
+
+    await fireEvent.click(button("Create a cluster from this image"));
+    await waitFor(() => expect(cell(5)).toHaveTextContent("Cluster 1"));
+    expect(clusterCalls("cluster_create")[0][1]).toEqual({ ids: [5] });
+    const shown = screen.getByRole("complementary", {
+      name: "Selected image",
+    });
+    expect(shown).toHaveTextContent("In Cluster 1");
+    // The only image of its cluster: the selection already is the cluster.
+    await waitFor(() =>
+      expect(
+        within(shown).queryByRole("button", {
+          name: /Create a cluster|Select the cluster/,
+        }),
+      ).toBeNull(),
+    );
+    expect(
+      within(shown).getByRole("button", { name: "Rename" }),
+    ).toBeInTheDocument();
+    expect(cell(5)).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("makes a cluster of several images, which stay selected and can be renamed or dissolved", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(1));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await fireEvent.click(cell(6), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "3 images selected" });
+
+    await fireEvent.click(button("Create a cluster from these 3 images"));
+    await waitFor(() => expect(cell(4)).toHaveTextContent("Cluster 1"));
+    expect(clusterCalls("cluster_create")[0][1]).toEqual({ ids: [1, 4, 6] });
+    // Still the same three images, now exactly one cluster: nothing to create or select.
+    expect(
+      screen.getByRole("heading", { name: "3 images selected" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("complementary")).toHaveTextContent("In Cluster 1");
+    expect(
+      screen.queryByRole("button", { name: /Create a cluster/ }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Select the cluster" }),
+    ).toBeNull();
+    for (const index of [1, 4, 6]) {
+      expect(cell(index)).toHaveAttribute("aria-selected", "true");
+    }
+
+    await fireEvent.click(button("Rename"));
+    const field = screen.getByLabelText("Cluster name");
+    await fireEvent.input(field, { target: { value: "  Beach  " } });
+    await fireEvent.click(button("Save"));
+    await waitFor(() => expect(cell(4)).toHaveTextContent("Beach"));
+    expect(clusterCalls("cluster_rename")[0][1]).toEqual({
+      id: 1,
+      name: "  Beach  ",
+    });
+    expect(screen.getByRole("complementary")).toHaveTextContent("In Beach");
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Cluster name")).toBeNull(),
+    );
+
+    await fireEvent.click(button("Dissolve"));
+    await waitFor(() => expect(cell(4)).not.toHaveTextContent("Beach"));
+    expect(clusterCalls("cluster_dissolve")[0][1]).toEqual({ id: 1 });
+    // The images stay, selected, and can be grouped again.
+    expect(
+      screen.getByRole("heading", { name: "3 images selected" }),
+    ).toBeInTheDocument();
+    expect(button("Create a cluster from these 3 images")).toBeInTheDocument();
+  });
+
+  it("selects the whole cluster from the panel of one of its images", async () => {
+    clusterOfImage = new Map([
+      [2, 1],
+      [7, 1],
+      [9, 1],
+    ]);
+    nextCluster = 2;
+    await openLibrary();
+    await fireEvent.click(cell(7));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    await fireEvent.click(button("Select the cluster"));
+
+    await screen.findByRole("heading", { name: "3 images selected" });
+    for (const index of [2, 7, 9]) {
+      expect(cell(index)).toHaveAttribute("aria-selected", "true");
+    }
+    expect(cell(3)).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("cancels a rename with Escape without closing the panel", async () => {
+    clusterOfImage = new Map([[3, 1]]);
+    nextCluster = 2;
+    await openLibrary();
+    await fireEvent.click(cell(3));
+    await screen.findByRole("complementary");
+    await fireEvent.click(button("Rename"));
+    const field = screen.getByLabelText("Cluster name");
+    expect(field).toHaveAttribute("maxlength", "80");
+    expect(field).toHaveAttribute("placeholder", "Cluster 1");
+
+    await fireEvent.keyDown(field, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Cluster name")).toBeNull(),
+    );
+    expect(panel()).not.toBeNull();
+    expect(clusterCalls("cluster_rename")).toHaveLength(0);
+    // A second Escape closes the panel as it always did.
+    await fireEvent.keyDown(grid(), { key: "Escape" });
+    expect(panel()).toBeNull();
+  });
+
+  it("says what went wrong from the code, never the text of the backend", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await screen.findByRole("complementary");
+    clusterFailure = backendError("image_not_found", "raw backend text");
+    await fireEvent.click(button("Create a cluster from this image"));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The cluster could not be changed");
+    expect(alert).toHaveTextContent(
+      "This image is not in the library any more.",
+    );
+    expect(document.body).not.toHaveTextContent("raw backend text");
+    expect(cell(5)).not.toHaveTextContent("Cluster");
+    expect(cell(5)).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+describe("clusters: whole clusters and focus", () => {
+  let clusterOfImage: Map<number, number>;
+  const calls = (command: string) =>
+    invokeMock.mock.calls.filter(([c]) => c === command);
+
+  beforeEach(() => {
+    clusterOfImage = new Map([
+      [2, 1],
+      [3, 1],
+      [4, 1],
+    ]);
+    records = (index) => {
+      const cluster = clusterOfImage.get(index) ?? null;
+      return imageRecord(index, { clusterId: cluster, clusterName: null });
+    };
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        switch (command) {
+          case "cluster_members": {
+            const { id } = args as { id: number };
+            const images = [...clusterOfImage]
+              .filter(([, cluster]) => cluster === id)
+              .map(([image]) => ({ id: image, size: records(image).size }));
+            return {
+              cluster: { id, name: null, size: images.length },
+              images,
+            };
+          }
+          case "cluster_dissolve":
+            clusterOfImage.clear();
+            return undefined;
+          case "library_get":
+            return records((args as { id: number }).id);
+          case "library_position":
+            return (args as { id: number }).id;
+          default:
+            return base(command, args);
+        }
+      },
+    );
+  });
+
+  it("does not offer to create a cluster of exactly the images of one", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    // One of three: it can be moved to a cluster of its own.
+    expect(
+      screen.getByRole("button", { name: "Create a cluster from this image" }),
+    ).toBeInTheDocument();
+
+    await fireEvent.click(cell(4), { shiftKey: true });
+    await screen.findByRole("heading", { name: "3 images selected" });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /Create a cluster/ }),
+      ).toBeNull(),
+    );
+    expect(screen.getByRole("complementary")).toHaveTextContent("In Cluster 1");
+    expect(calls("cluster_create")).toHaveLength(0);
+
+    // Add an image of none: a different set, it can be grouped.
+    await fireEvent.click(cell(6), { ctrlKey: true });
+    await screen.findByRole("button", {
+      name: "Create a cluster from these 4 images",
+    });
+  });
+
+  it("gives the focus to the heading of the panel when Dissolve removes its button", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(3));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    const dissolve = screen.getByRole("button", { name: "Dissolve" });
+    dissolve.focus();
+    await fireEvent.click(dissolve);
+    await waitFor(() => expect(cell(3)).not.toHaveTextContent("Cluster 1"));
+    const heading = screen.getByRole("heading", { level: 2 });
+    await waitFor(() => expect(heading).toHaveFocus());
+    expect(screen.getByRole("complementary")).not.toHaveTextContent(
+      "In Cluster",
+    );
+    expect(
+      within(screen.getByRole("complementary"))
+        .getAllByRole("status")
+        .map((region) => region.textContent),
+    ).toContain("Cluster dissolved. The images stay in the library.");
+  });
+});

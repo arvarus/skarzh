@@ -29,6 +29,8 @@ function record(id: number, extra: Partial<ImageRecord> = {}): ImageRecord {
     error: null,
     scannedAt: "2024-07-15T10:00:00Z",
     modifiedMs: 1_720_951_200_000,
+    clusterId: null,
+    clusterName: null,
     ...extra,
   };
 }
@@ -577,6 +579,53 @@ describe("growth and invalidation", () => {
     expect(pages.get(3)).not.toBe(first);
     expect(pages.get(3)?.error).toBe("decode: bad");
     expect(pages.get(4)).toBeDefined();
+  });
+
+  it("replaces a record whose cluster changed, and only that one", async () => {
+    const { pages, requests } = setup(100);
+    pages.setWindow(0, 10);
+    requests.splice(0).forEach((r) => r.resolve());
+    await flush();
+    const first = pages.get(3)!;
+    const other = pages.get(4)!;
+
+    // The cluster is not part of the row the scan writes: scannedAt does not change with it.
+    pages.invalidate();
+    requests
+      .splice(0)
+      .forEach((r) =>
+        r.resolve(
+          Array.from({ length: 100 }, (_, i) =>
+            i === 3
+              ? record(3, { clusterId: 2, clusterName: "Beach" })
+              : record(i),
+          ),
+        ),
+      );
+    await flush();
+
+    expect(pages.get(3)).not.toBe(first);
+    expect(pages.get(3)?.clusterId).toBe(2);
+    expect(pages.get(3)?.clusterName).toBe("Beach");
+    expect(pages.get(4)).toBe(other);
+
+    // Renamed, then dissolved: each change is seen.
+    const clustered = pages.get(3)!;
+    pages.invalidate();
+    requests
+      .splice(0)
+      .forEach((r) =>
+        r.resolve(
+          Array.from({ length: 100 }, (_, i) =>
+            i === 3
+              ? record(3, { clusterId: 2, clusterName: null })
+              : record(i),
+          ),
+        ),
+      );
+    await flush();
+    expect(pages.get(3)).not.toBe(clustered);
+    expect(pages.get(3)?.clusterName).toBeNull();
   });
 
   it("asks again when a request made before the invalidation is in flight", async () => {
