@@ -662,6 +662,112 @@ fn a_page_is_empty_when_the_epoch_moves_twice_during_the_request() {
     assert_eq!(fixture.page(5, 0, 100), SAMPLE_ORDER);
 }
 
+// --- Positions ------------------------------------------------------------------------------
+
+#[test]
+fn the_position_of_an_image_is_its_offset_in_the_similarity_pages() {
+    let fixture = Fixture::new();
+    let ids = sample(&fixture);
+    for distance in [0, 5, 64] {
+        let order: Vec<i64> = list_page(
+            &fixture.job,
+            &fixture.cache,
+            &fixture.thumbnails,
+            distance,
+            0,
+            100,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|view| view.record.id)
+        .collect();
+        assert_eq!(order.len(), ids.len());
+        for (offset, id) in order.iter().enumerate() {
+            assert_eq!(
+                position(&fixture.job, &fixture.cache, distance, *id).unwrap(),
+                Some(offset as u64),
+                "distance {distance}"
+            );
+        }
+    }
+    // An unknown id, and an empty library that has no index at all.
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, 9999).unwrap(),
+        None
+    );
+    let empty = Fixture::new();
+    assert_eq!(position(&empty.job, &empty.cache, 5, 1).unwrap(), None);
+    assert!(!empty.cache.exists());
+}
+
+#[test]
+fn a_position_moves_with_the_order_and_a_new_image_is_found() {
+    let fixture = Fixture::new();
+    let ids = sample(&fixture);
+    let singleton = ids[2]; // "m-single.jpg", after the three pairs
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, singleton).unwrap(),
+        Some(6)
+    );
+    // A new pair that sorts first, seen from the next generation: the singleton moves down.
+    let added = fixture.add(&[
+        ("0-new-a.jpg", Some(0x00FF_00FF_00FF_00FF)),
+        ("0-new-b.jpg", Some(0x00FF_00FF_00FF_00FE)),
+    ]);
+    fixture.job.similarity().bump();
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, singleton).unwrap(),
+        Some(8)
+    );
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, added[0]).unwrap(),
+        Some(0)
+    );
+    // An image the cached order does not know yet (added after it) is found at once: the order is
+    // computed again.
+    let later = fixture.add(&[("0-later.jpg", None)]);
+    assert!(
+        position(&fixture.job, &fixture.cache, 5, later[0])
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_deleted_image_has_no_position_even_when_the_cached_order_has_it() {
+    let fixture = Fixture::new();
+    let ids = sample(&fixture);
+    assert!(
+        position(&fixture.job, &fixture.cache, 5, ids[0])
+            .unwrap()
+            .is_some()
+    );
+    fixture.store().delete(&[ids[0]]).unwrap();
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, ids[0]).unwrap(),
+        None
+    );
+    // The others keep the position of the cached order, like the offsets of the pages.
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, ids[6]).unwrap(),
+        Some(0)
+    );
+}
+
+#[test]
+fn a_position_waits_for_a_reset_in_progress() {
+    let fixture = Fixture::new();
+    let ids = sample(&fixture);
+    let guard = fixture.job.begin_reset(Duration::from_secs(5)).unwrap();
+    thread::scope(|scope| {
+        let query = scope.spawn(|| position(&fixture.job, &fixture.cache, 5, ids[0]));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!query.is_finished(), "the gate is closed during the reset");
+        drop(guard);
+        assert!(query.join().unwrap().unwrap().is_some());
+    });
+}
+
 #[test]
 fn a_query_waits_for_a_reset_in_progress() {
     let fixture = Fixture::new();

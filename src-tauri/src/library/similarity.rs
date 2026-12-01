@@ -471,5 +471,53 @@ fn list_page_using(
     Ok(Vec::new())
 }
 
+/// The position of an image in the similarity order for `max_distance`: the `offset` at which
+/// [`list_page`] serves it (the offsets of a page are positions of the cached order). `None` when
+/// the image is not in the library.
+///
+/// Uses the same cache, generation and epoch rules as [`list_page`] (it shares the order with the
+/// pages of the same moment), takes the read side of the gate itself, once to check the image
+/// still has a row and never while ordering: the caller must not hold it.
+///
+/// Like an empty page, `None` is also the answer when the library changes under the request (the
+/// epoch moved twice, see the module doc): a caller that acts on "gone" checks with
+/// [`query::get`] first.
+pub fn position(
+    job: &LibraryJob,
+    cache_dir: &Path,
+    max_distance: u32,
+    id: i64,
+) -> Result<Option<u64>, LibraryError> {
+    let cache = job.similarity();
+    for attempt in 0..2 {
+        let epoch = cache.epoch();
+        let (ids, _) = cache.get_or_compute(max_distance, || {
+            compute_order(job, cache_dir, max_distance, &order)
+        })?;
+        let _access = job.read_access();
+        if cache.epoch() != epoch {
+            continue;
+        }
+        let Some(index) = IndexStore::open_read_only(cache_dir)? else {
+            return Ok(None);
+        };
+        // The order may be a progress generation old: an image deleted since is not there any
+        // more, whatever the order says.
+        if index.get(id)?.is_none() {
+            return Ok(None);
+        }
+        if let Some(position) = ids.iter().position(|candidate| *candidate == id) {
+            return Ok(Some(position as u64));
+        }
+        // A row the order does not know yet (added after it was computed): order again, once.
+        if attempt == 0 {
+            cache.bump();
+        }
+    }
+    // The epoch moved twice during the request, or the order never caught up with the image:
+    // no position, like a page that comes back empty in the same case.
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests;

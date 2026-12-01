@@ -199,6 +199,28 @@ pub fn get_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<Option<ImageView
     Ok(query::get(&dirs.cache, &dirs.thumbnails, id)?)
 }
 
+/// The position of an image in the order of [`list_in`] (the `offset` at which a page serves
+/// it), `None` when it is not in the library (or, for the `similarity` sort, when the library
+/// changed under the request: ask `library_get` before concluding it is gone). The front end uses
+/// it to find a selected image again when its page is not loaded.
+///
+/// The `path` and `dateTaken` sorts hold the read side of the gate for the whole read, `similarity`
+/// takes it itself (see [`similarity::position`]).
+pub fn position_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    id: i64,
+    sort: Sort,
+    similarity_distance: Option<i64>,
+) -> Result<Option<u64>, CommandError> {
+    let Some(key) = sort.sql_key() else {
+        let distance = query::parse_distance("similarityDistance", similarity_distance)?;
+        return Ok(similarity::position(job, &dirs.cache, distance, id)?);
+    };
+    let _access = job.read_access();
+    Ok(query::position(&dirs.cache, key, id)?)
+}
+
 /// The preview of an image (see [`preview`]): the absolute path of a JPEG of at most 1600 px under
 /// the session `previews/` folder, made now unless it already exists. It takes the read side of
 /// the query gate itself, only for the index lookup and for the write (**not** while the original
@@ -332,6 +354,31 @@ pub async fn library_get(
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
     blocking(move || get_in(&job, &dirs, id)).await
+}
+
+/// Where an image is in the order of `library_list` (same `sort` and `similarityDistance`), as
+/// the `offset` that returns it, or `null` when it is not in the library. Lets the front end keep
+/// a selected image when the order changes under it.
+#[tauri::command]
+pub async fn library_position(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    id: i64,
+    sort: Option<Sort>,
+    similarity_distance: Option<i64>,
+) -> Result<Option<u64>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || {
+        position_in(
+            &job,
+            &dirs,
+            id,
+            sort.unwrap_or(Sort::Path),
+            similarity_distance,
+        )
+    })
+    .await
 }
 
 /// The larger preview (1600 px at most, orientation applied) of an image, made on demand and

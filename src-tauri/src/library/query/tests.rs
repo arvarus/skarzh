@@ -112,6 +112,35 @@ fn lists_pages_in_the_requested_order() {
 }
 
 #[test]
+fn the_position_of_an_image_is_its_offset_in_the_list() {
+    let fixture = Fixture::new();
+    assert_eq!(position(&fixture.cache, SortKey::Path, 1).unwrap(), None);
+    assert!(
+        !fixture.cache.exists(),
+        "a query must never create the cache folder"
+    );
+    let store = fixture.store();
+    store
+        .upsert(&data(r"C:\b.jpg", Some("2024-01-02T00:00:00"), None, None))
+        .unwrap();
+    store
+        .upsert(&data(r"C:\a.jpg", Some("2024-03-01T00:00:00"), None, None))
+        .unwrap();
+    store.upsert(&data(r"C:\c.jpg", None, None, None)).unwrap();
+    for sort in [SortKey::Path, SortKey::DateTaken] {
+        let page = list(&fixture.cache, &fixture.thumbnails, sort, 0, 10).unwrap();
+        for (offset, view) in page.iter().enumerate() {
+            assert_eq!(
+                position(&fixture.cache, sort, view.record.id).unwrap(),
+                Some(offset as u64),
+                "{sort:?}"
+            );
+        }
+        assert_eq!(position(&fixture.cache, sort, 9999).unwrap(), None);
+    }
+}
+
+#[test]
 fn the_page_size_is_capped() {
     let fixture = Fixture::new();
     let mut store = fixture.store();
