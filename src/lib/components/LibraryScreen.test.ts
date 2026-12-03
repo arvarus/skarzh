@@ -1361,3 +1361,198 @@ describe("clusters: whole clusters and focus", () => {
     ).toContain("Cluster dissolved. The images stay in the library.");
   });
 });
+
+describe("removing images from the session", () => {
+  /** The images the fake backend hides, and what it was last asked. */
+  let hidden: Set<number>;
+  let lastRemoved: number[];
+  let removalFailure: unknown;
+  const calls = (command: string) =>
+    invokeMock.mock.calls.filter(([c]) => c === command);
+  const visible = () =>
+    Array.from({ length: TOTAL }, (_, i) => i).filter((i) => !hidden.has(i));
+
+  beforeEach(() => {
+    hidden = new Set();
+    lastRemoved = [];
+    removalFailure = null;
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        switch (command) {
+          case "library_stats":
+            return {
+              total: visible().length,
+              failed: 0,
+              hashed: visible().length,
+            };
+          case "library_list": {
+            const { offset, limit } = args as { offset: number; limit: number };
+            return visible()
+              .slice(offset, offset + limit)
+              .map((id) => records(id));
+          }
+          case "library_get": {
+            const { id } = args as { id: number };
+            return visible().includes(id) ? records(id) : null;
+          }
+          case "library_position": {
+            const index = visible().indexOf((args as { id: number }).id);
+            return index < 0 ? null : index;
+          }
+          case "library_remove": {
+            if (removalFailure) throw removalFailure;
+            lastRemoved = (args as { ids: number[] }).ids;
+            for (const id of lastRemoved) hidden.add(id);
+            return { removalId: 7, removed: lastRemoved.length };
+          }
+          case "library_restore": {
+            for (const id of lastRemoved) hidden.delete(id);
+            return { restored: lastRemoved.length };
+          }
+          default:
+            return base(command, args);
+        }
+      },
+    );
+  });
+
+  const removeButton = (name: string | RegExp) =>
+    screen.getByRole("button", { name });
+  // The scan header has a Cancel of its own: ask the dialog.
+  const inDialog = (name: string) =>
+    within(screen.getByRole("alertdialog")).getByRole("button", { name });
+
+  it("asks first: Cancel removes nothing and the panel stays", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+
+    const open = removeButton("Remove this image from the session");
+    open.focus();
+    await fireEvent.click(open);
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Remove this image from the session?",
+    });
+    expect(dialog).toHaveTextContent("The files stay on disk");
+    expect(inDialog("Cancel")).toHaveFocus();
+
+    await fireEvent.click(inDialog("Cancel"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(calls("library_remove")).toHaveLength(0);
+    expect(panel()).not.toBeNull();
+    expect(open).toHaveFocus();
+  });
+
+  it("Escape in the question closes only the question, not the panel", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    await fireEvent.click(removeButton("Remove this image from the session"));
+    await screen.findByRole("alertdialog");
+
+    await fireEvent.keyDown(inDialog("Cancel"), { key: "Escape" });
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(panel()).not.toBeNull();
+    expect(cell(2)).toHaveAttribute("aria-selected", "true");
+    expect(calls("library_remove")).toHaveLength(0);
+  });
+
+  it("removes the image, closes the panel, announces it and gives the keyboard to the grid", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+
+    await fireEvent.click(removeButton("Remove this image from the session"));
+    await fireEvent.click(removeButton("Remove from the session"));
+
+    await screen.findByText("1 image removed from the session.");
+    expect(calls("library_remove")[0]?.[1]).toEqual({ ids: [2] });
+    expect(panel()).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    // The list moved up by one: position 2 shows the next image.
+    await waitFor(() => expect(cell(2)).toHaveTextContent(/img-3\.jpg/));
+    expect(screen.getByText("49 images")).toBeInTheDocument();
+    expect(removeButton("Undo")).not.toHaveFocus();
+    await waitFor(() => expect(grid()).toHaveFocus());
+  });
+
+  it("removes several images with the count in the question", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+
+    await fireEvent.click(
+      removeButton("Remove these 2 images from the session"),
+    );
+    await screen.findByRole("alertdialog", {
+      name: "Remove these 2 images from the session?",
+    });
+    await fireEvent.click(removeButton("Remove from the session"));
+
+    await screen.findByText("2 images removed from the session.");
+    expect(
+      (calls("library_remove")[0]?.[1] as { ids: number[] }).ids.sort(),
+    ).toEqual([2, 4]);
+    expect(panel()).toBeNull();
+  });
+
+  it("undoes the removal from the notice and gives the keyboard back to the grid", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    await fireEvent.click(removeButton("Remove this image from the session"));
+    await fireEvent.click(removeButton("Remove from the session"));
+    await screen.findByText("1 image removed from the session.");
+
+    await fireEvent.click(removeButton("Undo"));
+
+    await screen.findByText("1 image restored.");
+    expect(calls("library_restore")[0]?.[1]).toEqual({ removalId: 7 });
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    await waitFor(() => expect(cell(2)).toHaveTextContent(/img-2\.jpg/));
+    expect(screen.getByText("50 images")).toBeInTheDocument();
+    await waitFor(() => expect(grid()).toHaveFocus());
+    // The restored image is not selected again: no panel.
+    expect(panel()).toBeNull();
+  });
+
+  it("dismisses the notice", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(removeButton("Remove this image from the session"));
+    await fireEvent.click(removeButton("Remove from the session"));
+    await screen.findByText("1 image removed from the session.");
+
+    await fireEvent.click(removeButton("Dismiss"));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText("1 image removed from the session."),
+      ).toBeNull(),
+    );
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("keeps the selection and shows the failure by its code when the removal fails", async () => {
+    removalFailure = backendError("index_database", "SQLITE raw text");
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    const open = removeButton("Remove this image from the session");
+    open.focus();
+    await fireEvent.click(open);
+    await fireEvent.click(removeButton("Remove from the session"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The images could not be removed");
+    expect(alert).not.toHaveTextContent("SQLITE raw text");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(panel()).not.toBeNull();
+    expect(cell(2)).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    await waitFor(() => expect(open).toHaveFocus());
+  });
+});

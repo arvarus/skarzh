@@ -245,6 +245,45 @@ export const en = {
   "cluster.error.title": "The cluster could not be changed",
   "cluster.selected": "This cluster is selected.",
 
+  // Removing images from the session (the files are never touched)
+  "remove.section": "Remove from the session",
+  "remove.action": {
+    one: "Remove this image from the session",
+    other: "Remove these {count} images from the session",
+  },
+  "remove.hint": "The files stay on disk. You can undo it right after.",
+  "remove.tooMany":
+    "At most {max} images can be removed at once: select fewer images.",
+  "remove.confirm.title": {
+    one: "Remove this image from the session?",
+    other: "Remove these {count} images from the session?",
+  },
+  "remove.confirm.body": {
+    one: "{count} image will disappear from the library, the clusters and the counts.",
+    other:
+      "{count} images will disappear from the library, the clusters and the counts.",
+  },
+  "remove.confirm.safe":
+    "The files stay on disk: nothing is deleted or moved in the input and output folders.",
+  "remove.confirm.undo":
+    "You can undo this right after, until you remove other images or start a new session.",
+  "remove.confirm.submit": "Remove from the session",
+  "remove.confirm.pending": "Removing…",
+  "remove.done": {
+    one: "{count} image removed from the session.",
+    other: "{count} images removed from the session.",
+  },
+  "remove.undo": "Undo",
+  "remove.undone": {
+    one: "{count} image restored.",
+    other: "{count} images restored.",
+  },
+  "remove.undone.nothing":
+    "Nothing was restored: that removal can no longer be undone.",
+  "remove.dismiss": "Dismiss",
+  "remove.error.remove": "The images could not be removed",
+  "remove.error.restore": "The images could not be restored",
+
   // Full screen view
   "viewer.close": "Close the full screen view",
   "viewer.previous": "Previous image",

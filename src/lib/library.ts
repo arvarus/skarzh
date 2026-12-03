@@ -124,6 +124,9 @@ export const MAX_CLUSTER_IMAGES = 100_000;
 /** The longest name of a cluster, in characters (after trimming). */
 export const MAX_CLUSTER_NAME_LENGTH = 80;
 
+/** The most images that can be removed from the session at once (`library_remove`). */
+export const MAX_REMOVED_IMAGES = 100_000;
+
 /**
  * Order of {@link listImages}: by path, by date taken (oldest first, undated last), by
  * similarity (near-duplicate images next to each other, see {@link SimilarityLevel}), or by
@@ -316,6 +319,37 @@ export interface ClusterMembers {
  */
 export function getClusterMembers(id: number): Promise<ClusterMembers> {
   return invokeCommand<ClusterMembers>("cluster_members", { id });
+}
+
+/** What `library_remove` answers: the number of the removal (for the undo) and its size. */
+export interface Removal {
+  /** Never reused within a session; `restoreRemoval` takes it. */
+  removalId: number;
+  /** How many images were hidden (ids unknown or already removed are skipped). */
+  removed: number;
+}
+
+/**
+ * Removes the images with these ids from the session (`MAX_REMOVED_IMAGES` at most, distinct):
+ * they leave every list, count and cluster until the session is reset or the removal is undone;
+ * no file is touched. Fails with `invalid_argument` (none, or too many) and `image_not_found`
+ * (none of them is in the library). Only the last removal can be undone.
+ */
+export function removeImages(ids: number[]): Promise<Removal> {
+  return invokeCommand<Removal>("library_remove", { ids });
+}
+
+/**
+ * Undoes a removal: its images are in the library again (same ids, same clusters). Resolves with
+ * how many came back, `0` for a removal that can no longer be undone (a newer one was made, it
+ * was undone already, or the session was reset): not an error.
+ */
+export function restoreRemoval(
+  removalId: number,
+): Promise<{ restored: number }> {
+  return invokeCommand<{ restored: number }>("library_restore", {
+    removalId,
+  });
 }
 
 /**
