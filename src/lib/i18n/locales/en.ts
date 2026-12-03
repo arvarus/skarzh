@@ -284,6 +284,65 @@ export const en = {
   "remove.error.remove": "The images could not be removed",
   "remove.error.restore": "The images could not be restored",
 
+  // Moving images to the Windows Recycle Bin (a restore is done from Explorer)
+  "delete.section": "Move to the Recycle Bin",
+  "delete.action": {
+    one: "Move this image to the Recycle Bin",
+    other: "Move these {count} images to the Recycle Bin",
+  },
+  "delete.hint":
+    "The files go to the Windows Recycle Bin, from where you can restore them.",
+  "delete.hint.steps":
+    "The files go to the Windows Recycle Bin. This is done in {steps} steps of at most {max} images.",
+  "delete.confirm.title": {
+    one: "Move this image to the Recycle Bin?",
+    other: "Move these {count} images to the Recycle Bin?",
+  },
+  "delete.confirm.body": {
+    one: "The file of this image will be moved to the Windows Recycle Bin, and the image will disappear from the library, the clusters and the counts.",
+    other:
+      "The {count} files of these images will be moved to the Windows Recycle Bin, and the images will disappear from the library, the clusters and the counts.",
+  },
+  "delete.confirm.restore": {
+    one: "You can restore the file from the Recycle Bin in Windows Explorer.",
+    other:
+      "You can restore the files from the Recycle Bin in Windows Explorer.",
+  },
+  "delete.confirm.noUndo":
+    "skarzh cannot undo this: there is no Undo for it in the application.",
+  "delete.confirm.steps":
+    "It is done in {steps} steps of at most {max} images, one after the other. You can stop between two steps.",
+  "delete.confirm.progress": "{done} of {total} images handled…",
+  "delete.confirm.submit": "Move to the Recycle Bin",
+  "delete.confirm.pending": "Moving…",
+  "delete.confirm.stop": "Stop after this step",
+  "delete.confirm.stopping": "Stopping…",
+  "delete.done": {
+    one: "{count} image moved to the Recycle Bin.",
+    other: "{count} images moved to the Recycle Bin.",
+  },
+  "delete.stopped": {
+    one: "Stopped: {count} image was left untouched.",
+    other: "Stopped: {count} images were left untouched.",
+  },
+  "delete.failed.title": {
+    one: "{count} image could not be moved. It was left as it was and is still selected:",
+    other:
+      "{count} images could not be moved. They were left as they were and are still selected:",
+  },
+  "delete.failed.reason": {
+    one: "{count} image: {reason}",
+    other: "{count} images: {reason}",
+  },
+  "delete.failed.rescan":
+    "Some files are not where the library thinks they are: scan again to update it.",
+  "delete.error.title": "The images could not be moved to the Recycle Bin",
+  "delete.notProcessed": {
+    one: "{count} image was not handled.",
+    other: "{count} images were not handled.",
+  },
+  "delete.dismiss": "Dismiss",
+
   // Full screen view
   "viewer.close": "Close the full screen view",
   "viewer.previous": "Previous image",

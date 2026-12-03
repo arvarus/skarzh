@@ -5,6 +5,7 @@ import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
 import {
   createCluster,
   DEFAULT_SIMILARITY_LEVEL,
+  deleteImages,
   dissolveCluster,
   getClusterMembers,
   getImage,
@@ -12,6 +13,7 @@ import {
   getLibraryStats,
   listImageIds,
   MAX_CLUSTER_IMAGES,
+  MAX_DELETED_IMAGES,
   MAX_IDS_PAGE,
   MAX_REMOVED_IMAGES,
   removeImages,
@@ -21,6 +23,7 @@ import {
   SIMILARITY_LEVELS,
   type Cluster,
   type ClusterMembers,
+  type DeleteResult,
   type ImageRecord,
   type ImageRef,
   type ImageSort,
@@ -39,6 +42,25 @@ export const STATS_REFRESH_MS = 1000;
  * one is read from the backend (which does not need the pages).
  */
 export const MAX_LOCAL_RANGE = 1000;
+
+/**
+ * What the last move to the Recycle Bin did (`LibraryView.deleteOutcome`), until it is dismissed
+ * or another one replaces it.
+ */
+export interface DeleteOutcome {
+  /** How many images were asked about. */
+  requested: number;
+  /** How many files went to the Recycle Bin (and so left the library). */
+  moved: number;
+  /** The images left untouched, counted by reason, in the order the reasons first came. */
+  failed: { code: string; count: number }[];
+  /** The failure of a call that ended the run (no image of that call was touched), if any. */
+  error: AppError | null;
+  /** The run was stopped by the user between two calls. */
+  stopped: boolean;
+  /** How many images were never tried because the run ended early (an error or a stop). */
+  notTried: number;
+}
 
 /** How many times a read of a range of ids is repeated when its answer does not hold. */
 const MAX_READ_ATTEMPTS = 3;
@@ -154,6 +176,19 @@ function refOf(record: ImageRecord): ImageRef {
  * outcome of the last undo (`restored: 0` for a removal that can no longer be undone). The
  * restored images are **not** selected again.
  *
+ * **Moving to the Recycle Bin**: `deleteSelection()` sends the selected images' files to the
+ * Windows Recycle Bin (`deleteImages`), in calls of at most `MAX_DELETED_IMAGES` images made one
+ * after the other (never in parallel). It is a command like the others (`commandBusy`, also true
+ * while it runs: `deleteBusy`, with `deleteProgress` for a long run, and `stopDeleting()` to end
+ * a run between two calls). After **each** call the images the backend moved leave the selection
+ * exactly as a removal does (`#dropRemoved`) and the library is read again; the images that
+ * stayed (`failed`) stay selected and are counted by code in `deleteOutcome`, which also holds the
+ * failure of a call that failed as a whole (the run stops there, nothing of that call is
+ * touched). Unlike `removalFailure`, `deleteOutcome` is not forgotten by the next action on the
+ * selection (the user clicks the images that could not be moved to look at them): it stays until
+ * `dismissDeleteNotice()` or the next deletion. The Undo of a removal is not touched: the backend
+ * simply restores fewer images when some were deleted since.
+ *
  * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
  * level is kept for the life of the screen. Changing the sort, or the level while the sort is
  * `similarity`, drops the pages, the selection and the scroll position.
@@ -191,6 +226,14 @@ export class LibraryView {
     action: "remove" | "restore";
     error: AppError;
   } | null>(null);
+  /** Images are being moved to the Recycle Bin (the buttons of the selection wait). */
+  deleteBusy = $state(false);
+  /** While a deletion runs: how many images were handled out of how many, `null` otherwise. */
+  deleteProgress = $state.raw<{ done: number; total: number } | null>(null);
+  /** What the last deletion did, until dismissed or replaced by the next one. */
+  deleteOutcome = $state.raw<DeleteOutcome | null>(null);
+  /** The user asked to end the running deletion after the call in progress. */
+  #stopDelete = false;
   /** The cluster whose images are exactly the selection, `null` when the selection is another. */
   #wholeCluster = $state.raw<Cluster | null>(null);
   /** The clusters read to tell whether the selection is one (by id), forgotten at every change. */
@@ -300,9 +343,17 @@ export class LibraryView {
     return this.#selection.count > MAX_CLUSTER_IMAGES;
   }
 
-  /** A command on the selection (a cluster command, a removal or an undo) is running. */
+  /**
+   * A command on the selection (a cluster command, a removal, an undo or a move to the Recycle
+   * Bin) is running.
+   */
   get commandBusy(): boolean {
-    return this.clusterBusy || this.removalBusy;
+    return this.clusterBusy || this.removalBusy || this.deleteBusy;
+  }
+
+  /** How many calls moving the selection to the Recycle Bin takes (`MAX_DELETED_IMAGES` each). */
+  get deleteSteps(): number {
+    return Math.ceil(this.#selection.count / MAX_DELETED_IMAGES);
   }
 
   /** The selection is more images than one removal takes: it cannot be removed at once. */
@@ -592,6 +643,95 @@ export class LibraryView {
     } finally {
       this.removalBusy = false;
     }
+  }
+
+  /**
+   * Moves the files of the selected images to the Windows Recycle Bin (the confirmation is the
+   * screen's job). The ids are copied at the start and sent in calls of at most
+   * `MAX_DELETED_IMAGES`, one after the other. After each call the moved images leave the
+   * selection and the library (nothing left closes the panel and the full screen view; the
+   * others stay selected, without an anchor if it was moved) and the lists are read again; an
+   * image that could not be moved stays selected and is counted in `deleteOutcome`. A call that
+   * fails as a whole (`delete_cancelled`, an index error...) ends the run: the library is read
+   * again (files may have moved) and `deleteOutcome.error` says why, with what was not tried.
+   * Resolves with `true` when at least one file was moved (the panel may be gone then: the screen
+   * moves the keyboard), `false` otherwise. Does nothing without a selection or while a command
+   * runs.
+   */
+  async deleteSelection(): Promise<boolean> {
+    if (this.commandBusy) return false;
+    const ids = this.#selection.ids();
+    if (ids.length === 0) return false;
+    // Numbers the action: a range read asked before it is not applied after it.
+    this.#touch();
+    this.deleteBusy = true;
+    this.deleteOutcome = null;
+    this.deleteProgress = { done: 0, total: ids.length };
+    this.#stopDelete = false;
+    let moved = 0;
+    let handled = 0;
+    let error: AppError | null = null;
+    let stopped = false;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, not state
+    const reasons = new Map<string, number>();
+    try {
+      for (let start = 0; start < ids.length; start += MAX_DELETED_IMAGES) {
+        if (start > 0 && this.#stopDelete) {
+          stopped = true;
+          break;
+        }
+        const chunk = ids.slice(start, start + MAX_DELETED_IMAGES);
+        let result: DeleteResult;
+        try {
+          result = await deleteImages(chunk);
+        } catch (failure) {
+          if (this.#destroyed) return false;
+          error = toAppError(failure);
+          // Files may have moved before the call failed (a reset, an index failure): whatever
+          // the library says now is read again, and the selection checked against it.
+          this.#forgetClusters();
+          await this.refreshStats(true);
+          break;
+        }
+        if (this.#destroyed) return false;
+        handled = start + chunk.length;
+        moved += result.deleted.length;
+        for (const { code } of result.failed) {
+          reasons.set(code, (reasons.get(code) ?? 0) + 1);
+        }
+        this.deleteProgress = { done: handled, total: ids.length };
+        // The selection follows the image: what went to the Recycle Bin is no longer selected.
+        if (result.deleted.length > 0) this.#dropRemoved(result.deleted);
+        this.#forgetClusters();
+        await this.refreshStats(true);
+        if (this.#destroyed) return false;
+      }
+      this.deleteOutcome = {
+        requested: ids.length,
+        moved,
+        failed: [...reasons].map(([code, count]) => ({ code, count })),
+        error,
+        stopped,
+        notTried: ids.length - handled,
+      };
+      return moved > 0;
+    } finally {
+      this.deleteBusy = false;
+      this.deleteProgress = null;
+    }
+  }
+
+  /**
+   * Ends the running deletion after the call in progress: what was moved stays moved, the images
+   * not yet sent are left alone (`deleteOutcome.stopped`). Only a run of several calls can stop.
+   */
+  stopDeleting(): void {
+    if (this.deleteBusy) this.#stopDelete = true;
+  }
+
+  /** Closes the notice of the last deletion. */
+  dismissDeleteNotice(): void {
+    this.deleteOutcome = null;
   }
 
   /** Closes the Undo notice, and what it says of the last undo or failure. */

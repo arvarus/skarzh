@@ -1556,3 +1556,254 @@ describe("removing images from the session", () => {
     await waitFor(() => expect(open).toHaveFocus());
   });
 });
+
+describe("moving images to the Recycle Bin", () => {
+  /** The images the fake backend moved to the bin, and what it was last asked. */
+  let gone: Set<number>;
+  let cannotMove: Map<number, string>;
+  let deleteFailure: unknown;
+  const calls = (command: string) =>
+    invokeMock.mock.calls.filter(([c]) => c === command);
+  const visible = () =>
+    Array.from({ length: TOTAL }, (_, i) => i).filter((i) => !gone.has(i));
+
+  beforeEach(() => {
+    gone = new Set();
+    cannotMove = new Map();
+    deleteFailure = null;
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        switch (command) {
+          case "library_stats":
+            return {
+              total: visible().length,
+              failed: 0,
+              hashed: visible().length,
+            };
+          case "library_list": {
+            const { offset, limit } = args as { offset: number; limit: number };
+            return visible()
+              .slice(offset, offset + limit)
+              .map((id) => records(id));
+          }
+          case "library_get": {
+            const { id } = args as { id: number };
+            return visible().includes(id) ? records(id) : null;
+          }
+          case "library_position": {
+            const index = visible().indexOf((args as { id: number }).id);
+            return index < 0 ? null : index;
+          }
+          case "library_remove": {
+            const { ids } = args as { ids: number[] };
+            for (const id of ids) gone.add(id);
+            return { removalId: 7, removed: ids.length };
+          }
+          case "library_delete": {
+            if (deleteFailure) throw deleteFailure;
+            const { ids } = args as { ids: number[] };
+            const deleted: number[] = [];
+            const failed: { id: number; code: string }[] = [];
+            for (const id of ids) {
+              const code = cannotMove.get(id);
+              if (code) {
+                failed.push({ id, code });
+              } else {
+                gone.add(id);
+                deleted.push(id);
+              }
+            }
+            return { deleted, failed };
+          }
+          default:
+            return base(command, args);
+        }
+      },
+    );
+  });
+
+  const button = (name: string | RegExp) =>
+    screen.getByRole("button", { name });
+  // The scan header has a Cancel of its own: ask the dialog.
+  const inDialog = (name: string) =>
+    within(screen.getByRole("alertdialog")).getByRole("button", { name });
+
+  it("asks first: Cancel moves nothing, the panel stays and the focus goes back to the button", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+
+    const open = button("Move this image to the Recycle Bin");
+    open.focus();
+    await fireEvent.click(open);
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Move this image to the Recycle Bin?",
+    });
+    expect(dialog).toHaveTextContent("Windows Recycle Bin");
+    expect(dialog).toHaveTextContent("skarzh cannot undo this");
+    expect(inDialog("Cancel")).toHaveFocus();
+
+    await fireEvent.click(inDialog("Cancel"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(calls("library_delete")).toHaveLength(0);
+    expect(panel()).not.toBeNull();
+    expect(open).toHaveFocus();
+  });
+
+  it("Escape in the question closes only the question, not the panel", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    await fireEvent.click(button("Move this image to the Recycle Bin"));
+    await screen.findByRole("alertdialog");
+
+    await fireEvent.keyDown(inDialog("Cancel"), { key: "Escape" });
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(panel()).not.toBeNull();
+    expect(cell(2)).toHaveAttribute("aria-selected", "true");
+    expect(calls("library_delete")).toHaveLength(0);
+  });
+
+  it("moves the image, closes the panel, announces it and gives the keyboard to the grid", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+
+    await fireEvent.click(button("Move this image to the Recycle Bin"));
+    await fireEvent.click(inDialog("Move to the Recycle Bin"));
+
+    await screen.findByText("1 image moved to the Recycle Bin.");
+    expect(calls("library_delete")[0]?.[1]).toEqual({ ids: [2] });
+    expect(panel()).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    // The list moved up by one: position 2 shows the next image.
+    await waitFor(() => expect(cell(2)).toHaveTextContent(/img-3\.jpg/));
+    expect(screen.getByText("49 images")).toBeInTheDocument();
+    await waitFor(() => expect(grid()).toHaveFocus());
+    // No Undo for it: the Recycle Bin is the undo.
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("moves several images with the count in the question", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+
+    await fireEvent.click(button("Move these 2 images to the Recycle Bin"));
+    await screen.findByRole("alertdialog", {
+      name: "Move these 2 images to the Recycle Bin?",
+    });
+    await fireEvent.click(inDialog("Move to the Recycle Bin"));
+
+    await screen.findByText("2 images moved to the Recycle Bin.");
+    expect(
+      (calls("library_delete")[0]?.[1] as { ids: number[] }).ids.sort(),
+    ).toEqual([2, 4]);
+    expect(panel()).toBeNull();
+  });
+
+  it("keeps the images that could not be moved selected and says why, by reason", async () => {
+    cannotMove.set(4, "file_in_use");
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+
+    await fireEvent.click(button("Move these 2 images to the Recycle Bin"));
+    await fireEvent.click(inDialog("Move to the Recycle Bin"));
+
+    await screen.findByText("1 image moved to the Recycle Bin.");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("1 image could not be moved");
+    expect(alert).toHaveTextContent(
+      "Another program is using this file. Close it, then try again.",
+    );
+    // Image 4 is still in the library and selected: the panel shows it, as a single image.
+    const complementary = await screen.findByRole("complementary", {
+      name: "Selected image",
+    });
+    expect(complementary).toHaveTextContent("img-4.jpg");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(grid()).toHaveFocus());
+    expect(screen.getByText("49 images")).toBeInTheDocument();
+  });
+
+  it("changes nothing when no file could be moved, and gives the focus back to the button", async () => {
+    cannotMove.set(2, "file_not_found");
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    const open = button("Move this image to the Recycle Bin");
+    open.focus();
+    await fireEvent.click(open);
+    await fireEvent.click(inDialog("Move to the Recycle Bin"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("1 image could not be moved");
+    expect(alert).toHaveTextContent("scan again to update it");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(panel()).not.toBeNull();
+    expect(cell(2)).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("50 images")).toBeInTheDocument();
+    await waitFor(() => expect(open).toHaveFocus());
+  });
+
+  it("shows a failed call by its code and keeps the selection", async () => {
+    deleteFailure = backendError("delete_cancelled", "raw text");
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary", { name: "Selected image" });
+    const open = button("Move this image to the Recycle Bin");
+    open.focus();
+    await fireEvent.click(open);
+    await fireEvent.click(inDialog("Move to the Recycle Bin"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "The images could not be moved to the Recycle Bin",
+    );
+    expect(alert).toHaveTextContent("The session was reset");
+    expect(alert).not.toHaveTextContent("raw text");
+    expect(panel()).not.toBeNull();
+    await waitFor(() => expect(open).toHaveFocus());
+  });
+
+  it("dismisses the notice and gives the keyboard to the grid", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(button("Move this image to the Recycle Bin"));
+    await fireEvent.click(inDialog("Move to the Recycle Bin"));
+    await screen.findByText("1 image moved to the Recycle Bin.");
+
+    await fireEvent.click(button("Dismiss"));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText("1 image moved to the Recycle Bin."),
+      ).toBeNull(),
+    );
+    await waitFor(() => expect(grid()).toHaveFocus());
+  });
+
+  it("does not change the Undo bar of an earlier removal", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(button("Remove this image from the session"));
+    await fireEvent.click(button("Remove from the session"));
+    await screen.findByText("1 image removed from the session.");
+    expect(calls("library_delete")).toHaveLength(0);
+
+    await fireEvent.click(cell(5));
+    await fireEvent.click(button("Move this image to the Recycle Bin"));
+    await fireEvent.click(inDialog("Move to the Recycle Bin"));
+    await screen.findByText("1 image moved to the Recycle Bin.");
+
+    expect(
+      screen.getByText("1 image removed from the session."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+  });
+});
