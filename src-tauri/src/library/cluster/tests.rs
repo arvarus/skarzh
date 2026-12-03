@@ -737,7 +737,10 @@ fn an_index_of_the_previous_schema_is_migrated_without_losing_a_row() {
     assert_eq!(code(create(&fixture.cache(), &[1])), "image_not_found");
 
     let store = fixture.store();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        crate::library::index::SCHEMA_VERSION
+    );
     let records = store.list(SortKey::Cluster, 0, 10).unwrap();
     assert_eq!(paths_of(&records), ["a.jpg", "b.jpg"]);
     assert!(records.iter().all(|record| record.cluster_id.is_none()));

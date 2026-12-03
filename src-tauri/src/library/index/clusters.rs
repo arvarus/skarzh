@@ -5,8 +5,11 @@
 //! stays, but a path that vanishes and comes back gets a new one, and a changed file is a
 //! re-indexed row of the same path, so the path is what survives. A member whose image is no
 //! longer indexed (its file is gone) is kept, dormant, and counts for nothing: it does not show in
-//! a cluster, a size or an order, and it takes part again if the file comes back. A cluster
-//! without any indexed image is deleted by the next [`IndexStore::create_cluster`].
+//! a cluster, a size or an order, and it takes part again if the file comes back. A removed image
+//! (see [`exclusions`](super::exclusions)) is the same for every read: it keeps its member row
+//! while the removal can still be undone, and leaves the cluster for good when it can not. A
+//! cluster without any visible image is deleted by [`IndexStore::collect_clusters`], called by the
+//! next [`IndexStore::create_cluster`] and the next removal.
 //!
 //! The id of a cluster is an `AUTOINCREMENT`, so it is never reused within a session (a dissolved
 //! cluster's number is not given again) and it is the creation order. It doubles as the number
@@ -15,7 +18,7 @@
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use super::{IDS_PER_QUERY, IndexStore, PATH_ORDER};
+use super::{IDS_PER_QUERY, IndexStore, PATH_ORDER, VISIBLE_IMAGES};
 use crate::library::error::LibraryError;
 
 /// A cluster as the commands return it.
@@ -62,19 +65,8 @@ impl IndexStore {
                 statement.execute(params![path, cluster])?;
             }
         }
-        // The clusters the images left, when nothing indexed remains in them (this also collects
-        // the clusters whose files all vanished), and the dormant members of the deleted ones.
-        self.conn.execute(
-            "DELETE FROM clusters WHERE NOT EXISTS ( \
-                 SELECT 1 FROM cluster_members AS m \
-                 JOIN images AS i ON i.path = m.path \
-                 WHERE m.cluster_id = clusters.id)",
-            [],
-        )?;
-        self.conn.execute(
-            "DELETE FROM cluster_members WHERE cluster_id NOT IN (SELECT id FROM clusters)",
-            [],
-        )?;
+        // The clusters the images left, when nothing visible remains in them.
+        self.collect_clusters()?;
         self.cluster(cluster)
     }
 
@@ -99,14 +91,14 @@ impl IndexStore {
         Ok(deleted > 0)
     }
 
-    /// A cluster with the number of its indexed images, `None` when there is no such cluster.
+    /// A cluster with the number of its visible images (indexed and not removed), `None` when there is no such cluster.
     pub fn cluster(&self, id: i64) -> Result<Option<ClusterInfo>, LibraryError> {
-        let mut statement = self.conn.prepare_cached(
+        let mut statement = self.conn.prepare_cached(&format!(
             "SELECT c.id, c.name, COUNT(i.id) FROM clusters AS c \
              LEFT JOIN cluster_members AS m ON m.cluster_id = c.id \
-             LEFT JOIN images AS i ON i.path = m.path \
-             WHERE c.id = ?1 GROUP BY c.id",
-        )?;
+             LEFT JOIN {VISIBLE_IMAGES} AS i ON i.path = m.path \
+             WHERE c.id = ?1 GROUP BY c.id"
+        ))?;
         Ok(statement
             .query_row([id], |row| {
                 Ok(ClusterInfo {
@@ -125,7 +117,7 @@ impl IndexStore {
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT i.id, i.size FROM clusters AS c \
              LEFT JOIN cluster_members AS m ON m.cluster_id = c.id \
-             LEFT JOIN images AS i ON i.path = m.path \
+             LEFT JOIN {VISIBLE_IMAGES} AS i ON i.path = m.path \
              WHERE c.id = ?1 ORDER BY {PATH_ORDER}"
         ))?;
         let rows = statement.query_map([id], |row| {
@@ -155,6 +147,35 @@ impl IndexStore {
         Ok(found)
     }
 
+    /// Collects what the clusters no longer need (the caller runs it in a transaction):
+    ///
+    /// 1. the member rows of the images whose removal is final (see
+    ///    [`exclusions`](super::exclusions)): they can never come back;
+    /// 2. the clusters that have no image left to show: an image counts when it is indexed and
+    ///    either visible or removed with a removal that can still be undone, so that an undo finds
+    ///    its cluster again (with its name and number);
+    /// 3. the member rows of the clusters that were just deleted, dormant ones included.
+    pub(super) fn collect_clusters(&self) -> Result<(), LibraryError> {
+        self.conn.execute(
+            "DELETE FROM cluster_members WHERE path IN ( \
+                 SELECT path FROM excluded_paths WHERE removal = 0)",
+            [],
+        )?;
+        self.conn.execute(
+            "DELETE FROM clusters WHERE NOT EXISTS ( \
+                 SELECT 1 FROM cluster_members AS m \
+                 JOIN images AS i ON i.path = m.path \
+                 LEFT JOIN excluded_paths AS x ON x.path = i.path \
+                 WHERE m.cluster_id = clusters.id AND (x.path IS NULL OR x.removal <> 0))",
+            [],
+        )?;
+        self.conn.execute(
+            "DELETE FROM cluster_members WHERE cluster_id NOT IN (SELECT id FROM clusters)",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// The cluster whose indexed images are exactly `paths` (distinct), if there is one.
     fn whole_cluster_of(&self, paths: &[String]) -> Result<Option<ClusterInfo>, LibraryError> {
         let mut clusters = std::collections::HashSet::new();
@@ -182,14 +203,14 @@ impl IndexStore {
             .filter(|info| members == paths.len() && info.size == paths.len() as u64))
     }
 
-    /// The paths of the images with these ids, each once (ids that are not in the index are
-    /// skipped).
-    fn paths_of(&self, ids: &[i64]) -> Result<Vec<String>, LibraryError> {
+    /// The paths of the images with these ids, each once (ids that are not in the index, or that
+    /// the user removed from the session, are skipped).
+    pub(super) fn paths_of(&self, ids: &[i64]) -> Result<Vec<String>, LibraryError> {
         let mut paths = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(IDS_PER_QUERY) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut statement = self.conn.prepare(&format!(
-                "SELECT i.path FROM images AS i WHERE i.id IN ({placeholders})"
+                "SELECT i.path FROM {VISIBLE_IMAGES} AS i WHERE i.id IN ({placeholders})"
             ))?;
             let rows = statement.query_map(rusqlite::params_from_iter(chunk), |row| {
                 row.get::<_, String>(0)

@@ -28,6 +28,7 @@ use crate::library::job::{
 };
 use crate::library::preview::{self, PreviewError};
 use crate::library::query::{self, ImageRef, ImageView, QueryError, Sort};
+use crate::library::removal::{self, RemovalError, Removed, Restored};
 use crate::library::similarity;
 use crate::library::{Counts, LibraryError, Options};
 use crate::session::{ErrorContext, Session, SessionConfig, SessionError, serialize_error};
@@ -53,6 +54,8 @@ pub enum CommandError {
     Preview(#[from] PreviewError),
     #[error(transparent)]
     Cluster(#[from] ClusterError),
+    #[error(transparent)]
+    Removal(#[from] RemovalError),
     /// Something that should not happen (a blocking task that did not complete...).
     #[error("internal error: {0}")]
     Internal(String),
@@ -68,6 +71,7 @@ impl CommandError {
             Self::Query(error) => error.code(),
             Self::Preview(error) => error.code(),
             Self::Cluster(error) => error.code(),
+            Self::Removal(error) => error.code(),
             Self::Internal(_) => "internal_error",
         }
     }
@@ -326,6 +330,45 @@ pub fn cluster_members_in(
     Ok(cluster::members(&dirs.cache, id)?)
 }
 
+/// Removes images from the session (see [`removal::remove`]): they disappear from every list,
+/// count, order, cluster and duplicate group until a session reset, whatever a later scan finds;
+/// their files are never touched. Returns what [`restore_in`] needs to undo it. Holds the read side
+/// of the query gate while the index is open, like the cluster commands (a reset waits for it,
+/// never the other way round), and bumps the similarity cache afterwards: its orders hold ids of
+/// the images that just went.
+pub fn remove_in(job: &LibraryJob, dirs: &Dirs, ids: &[i64]) -> Result<Removed, CommandError> {
+    let _access = job.read_access();
+    let result = removal::remove(&dirs.cache, ids);
+    // Bumped under the gate, after the commit: a reader that takes the new generation reads the
+    // index after the change (see `SimilarityCache`). Not for a call that changed nothing.
+    if result
+        .as_ref()
+        .map_or_else(RemovalError::may_have_changed_rows, |_| true)
+    {
+        job.similarity().bump();
+    }
+    Ok(result?)
+}
+
+/// Undoes the last removal (see [`removal::restore`]): its images are back, in their clusters.
+/// `restored` is 0 for a removal that is not the last one any more. Same gate and cache rules as
+/// [`remove_in`].
+pub fn restore_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    removal_id: i64,
+) -> Result<Restored, CommandError> {
+    let _access = job.read_access();
+    let result = removal::restore(&dirs.cache, removal_id);
+    if result
+        .as_ref()
+        .map_or_else(RemovalError::may_have_changed_rows, |_| true)
+    {
+        job.similarity().bump();
+    }
+    Ok(result?)
+}
+
 pub fn duplicates_in(
     job: &LibraryJob,
     dirs: &Dirs,
@@ -557,6 +600,36 @@ pub async fn cluster_members(
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
     blocking(move || cluster_members_in(&job, &dirs, id)).await
+}
+
+/// Removes images from the session until it is reset (at most 100 000 ids; unknown or already
+/// removed ids are skipped, `image_not_found` when none is left, `invalid_argument` for none or too
+/// many): they are in no list, count, order, cluster or duplicate group any more, and a scan does
+/// not bring them back. The files are never touched. Resolves with `{ removalId, removed }`:
+/// `removalId` undoes this removal with `library_restore` while it is the last one.
+#[tauri::command]
+pub async fn library_remove(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    ids: Vec<i64>,
+) -> Result<Removed, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || remove_in(&job, &dirs, &ids)).await
+}
+
+/// Undoes the last removal: its images are back, in the clusters they were in. Resolves with
+/// `{ restored }`, the number of images visible again (0 when `removalId` is not the last removal
+/// any more, which is not an error). `invalid_argument` for a number that is not positive.
+#[tauri::command]
+pub async fn library_restore(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    removal_id: i64,
+) -> Result<Restored, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || restore_in(&job, &dirs, removal_id)).await
 }
 
 /// The groups of duplicate images (ids), for a Hamming distance of at most `maxDistance`

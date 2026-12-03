@@ -13,7 +13,10 @@ import {
   listImageIds,
   MAX_CLUSTER_IMAGES,
   MAX_IDS_PAGE,
+  MAX_REMOVED_IMAGES,
+  removeImages,
   renameCluster,
+  restoreRemoval,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
   type Cluster,
@@ -137,6 +140,20 @@ function refOf(record: ImageRecord): ImageRef {
  * `selectionCluster` is the cluster whose images are exactly the selection (just made, or just
  * selected), `null` as soon as the selection changes.
  *
+ * **Removing from the session**: `removeSelection()` hides the selected images (the backend
+ * keeps the files; `removeImages`), `undoRemoval()` brings the last removal back
+ * (`restoreRemoval`). Both are commands on the selection like the cluster ones: one at a time
+ * (`commandBusy`, also true while a cluster command runs), a failure keeps everything and is
+ * kept in `removalFailure` (an `AppError`: show it by its code) until the next action on the
+ * selection or `dismissRemovalNotice()`. The images that were removed leave the selection (the
+ * focused one too: `clearSelection()` when nothing is left, so the panel and the full screen
+ * view close; otherwise the others stay selected, without an anchor if it was removed), the
+ * pages and the number of images are read again. `lastRemoval` (`{ removalId, count }`) is what
+ * the Undo notice shows: it lives until another removal replaces it, `dismissRemovalNotice()`
+ * or the screen goes away (a sort change keeps it: the ids do not change); `lastUndo` is the
+ * outcome of the last undo (`restored: 0` for a removal that can no longer be undone). The
+ * restored images are **not** selected again.
+ *
  * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
  * level is kept for the life of the screen. Changing the sort, or the level while the sort is
  * `similarity`, drops the pages, the selection and the scroll position.
@@ -163,6 +180,17 @@ export class LibraryView {
   clusterBusy = $state(false);
   /** The failure of the last cluster command, until the next action on the selection. */
   clusterError = $state.raw<AppError | null>(null);
+  /** A removal or an undo is running (the buttons of the selection wait). */
+  removalBusy = $state(false);
+  /** The last removal, while it can be undone from the notice; `null` otherwise. */
+  lastRemoval = $state.raw<{ removalId: number; count: number } | null>(null);
+  /** What the last undo did (`restored` can be 0: nothing could be restored), until dismissed. */
+  lastUndo = $state.raw<{ restored: number } | null>(null);
+  /** The failure of the last removal or undo, until the next action on the selection. */
+  removalFailure = $state.raw<{
+    action: "remove" | "restore";
+    error: AppError;
+  } | null>(null);
   /** The cluster whose images are exactly the selection, `null` when the selection is another. */
   #wholeCluster = $state.raw<Cluster | null>(null);
   /** The clusters read to tell whether the selection is one (by id), forgotten at every change. */
@@ -270,6 +298,16 @@ export class LibraryView {
   /** The selection is more images than a cluster can hold: it cannot be made one. */
   get selectionTooLargeForCluster(): boolean {
     return this.#selection.count > MAX_CLUSTER_IMAGES;
+  }
+
+  /** A command on the selection (a cluster command, a removal or an undo) is running. */
+  get commandBusy(): boolean {
+    return this.clusterBusy || this.removalBusy;
+  }
+
+  /** The selection is more images than one removal takes: it cannot be removed at once. */
+  get selectionTooLargeToRemove(): boolean {
+    return this.#selection.count > MAX_REMOVED_IMAGES;
   }
 
   /** Whether something is selected (the side panel is open). */
@@ -418,7 +456,7 @@ export class LibraryView {
    * holds (`selectionTooLargeForCluster`: the screen says so).
    */
   async createCluster(): Promise<boolean> {
-    if (this.clusterBusy) return false;
+    if (this.commandBusy) return false;
     const ids = this.#selection.ids();
     if (ids.length === 0 || ids.length > MAX_CLUSTER_IMAGES) return false;
     this.clusterError = null;
@@ -440,7 +478,7 @@ export class LibraryView {
    * focused image stays where it was when it is one of them. `true` when it was done.
    */
   async selectCluster(id: number): Promise<boolean> {
-    if (this.clusterBusy || this.#dissolved.has(id)) return false;
+    if (this.commandBusy || this.#dissolved.has(id)) return false;
     const op = this.#touch();
     return this.#clusterCommand(async () => {
       const found = await getClusterMembers(id);
@@ -458,7 +496,7 @@ export class LibraryView {
 
   /** Gives a cluster a name, or its automatic name back when `name` is blank. */
   async renameCluster(id: number, name: string): Promise<boolean> {
-    if (this.clusterBusy || this.#dissolved.has(id)) return false;
+    if (this.commandBusy || this.#dissolved.has(id)) return false;
     this.clusterError = null;
     return this.#clusterCommand(async () => {
       const cluster = await renameCluster(id, name.trim() === "" ? null : name);
@@ -473,7 +511,7 @@ export class LibraryView {
   async dissolveCluster(id: number): Promise<boolean> {
     // A cluster that was dissolved here is gone for good (its id is never reused): asking again
     // would only fail.
-    if (this.clusterBusy || this.#dissolved.has(id)) return false;
+    if (this.commandBusy || this.#dissolved.has(id)) return false;
     this.clusterError = null;
     return this.#clusterCommand(async () => {
       await dissolveCluster(id);
@@ -483,6 +521,84 @@ export class LibraryView {
       await this.#afterClusterChange();
       return true;
     });
+  }
+
+  /**
+   * Removes the selected images from the session (nothing is deleted on disk). `true` when the
+   * backend removed them. They leave the selection (and so the side panel and the full screen
+   * view) and the lists; `lastRemoval` is what the Undo notice offers. Does nothing for no image
+   * or more than the backend takes (`selectionTooLargeToRemove`: the screen says so). A failure
+   * keeps the selection as it is and sets `removalFailure`; `image_not_found` (the images are
+   * gone already) also refreshes the library.
+   */
+  async removeSelection(): Promise<boolean> {
+    if (this.commandBusy) return false;
+    const ids = this.#selection.ids();
+    if (ids.length === 0 || ids.length > MAX_REMOVED_IMAGES) return false;
+    // Numbers the action: a range read asked before it is not applied after it.
+    this.#touch();
+    this.removalBusy = true;
+    try {
+      const removal = await removeImages(ids);
+      if (this.#destroyed) return false;
+      this.lastRemoval = {
+        removalId: removal.removalId,
+        count: removal.removed,
+      };
+      this.lastUndo = null;
+      this.#dropRemoved(ids);
+      this.#forgetClusters();
+      // Forced: the pages are asked again even when a scan hid the change in the count.
+      await this.refreshStats(true);
+      return true;
+    } catch (error) {
+      if (this.#destroyed) return false;
+      const failure = toAppError(error);
+      // The images are gone already: the library is read again (which may drop the selection and
+      // so forget a failure), then the failure is shown.
+      if (failure.code === "image_not_found") await this.refreshStats(true);
+      if (this.#destroyed) return false;
+      this.removalFailure = { action: "remove", error: failure };
+      return false;
+    } finally {
+      this.removalBusy = false;
+    }
+  }
+
+  /**
+   * Undoes the last removal (`lastRemoval`): its images are in the library again, with their
+   * clusters, and the lists are read again; they are not selected. `true` when the backend
+   * answered, even with `restored: 0` (a removal that can no longer be undone, which `lastUndo`
+   * says); the notice has no removal to offer then. A failure keeps `lastRemoval` (try again)
+   * and sets `removalFailure`.
+   */
+  async undoRemoval(): Promise<boolean> {
+    const last = this.lastRemoval;
+    if (last === null || this.commandBusy) return false;
+    this.removalFailure = null;
+    this.removalBusy = true;
+    try {
+      const { restored } = await restoreRemoval(last.removalId);
+      if (this.#destroyed) return false;
+      this.lastRemoval = null;
+      this.lastUndo = { restored };
+      this.#forgetClusters();
+      await this.refreshStats(true);
+      return true;
+    } catch (error) {
+      if (this.#destroyed) return false;
+      this.removalFailure = { action: "restore", error: toAppError(error) };
+      return false;
+    } finally {
+      this.removalBusy = false;
+    }
+  }
+
+  /** Closes the Undo notice, and what it says of the last undo or failure. */
+  dismissRemovalNotice(): void {
+    this.lastRemoval = null;
+    this.lastUndo = null;
+    this.removalFailure = null;
   }
 
   /** Empties the selection: closes the side panel (and the full screen view, which needs one). */
@@ -592,7 +708,29 @@ export class LibraryView {
   #touch(): number {
     this.#wholeCluster = null;
     this.clusterError = null;
+    this.removalFailure = null;
     return ++this.#op;
+  }
+
+  /**
+   * Takes the removed images out of the selection: **the selection follows the image**, so the
+   * ones that stay selected keep their selection. Nothing left closes the panel and the full
+   * screen view; a focused image that was removed leaves the others without an anchor. A read of
+   * ids started before is dropped (`#touch`) and a position lookup in flight is superseded
+   * (`clearSelection` and `#dropFocus` number the lookups), so none can bring them back.
+   */
+  #dropRemoved(ids: number[]): void {
+    const focus = this.#selectedId;
+    let focusRemoved = false;
+    for (const id of ids) {
+      this.#selection.remove(id);
+      this.#seen.delete(id);
+      if (id === focus) focusRemoved = true;
+    }
+    this.#touch();
+    if (this.#selection.count === 0) this.clearSelection();
+    else if (focusRemoved) this.#dropFocus();
+    else this.#reconcile();
   }
 
   /**

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { focusOnMount } from "#lib/actions.ts";
   import { t, tn } from "#lib/i18n/index.ts";
   import { LibraryView } from "#lib/library-view.svelte.ts";
@@ -13,6 +13,8 @@
   import ClusterActions from "./ClusterActions.svelte";
   import ErrorAlert from "./ErrorAlert.svelte";
   import PreviewPanel from "./PreviewPanel.svelte";
+  import RemovalNotice from "./RemovalNotice.svelte";
+  import RemoveActions from "./RemoveActions.svelte";
   import SelectionPanel from "./SelectionPanel.svelte";
   import ScanHeader from "./ScanHeader.svelte";
   import SessionDetails from "./SessionDetails.svelte";
@@ -27,6 +29,31 @@
   const viewer = view.viewer;
 
   let grid = $state<ThumbnailGrid>();
+  let heading = $state<HTMLElement>();
+
+  /** The keyboard goes to the grid, or to the title while there is no grid (an empty library). */
+  async function focusLibrary(): Promise<void> {
+    await tick();
+    if (grid) grid.focus();
+    else heading?.focus();
+  }
+
+  // The panel that held the Remove button is gone once the images are removed: the keyboard goes
+  // back to the library. Not to Undo: a held Enter would press it at once.
+  async function removeSelected(): Promise<boolean> {
+    const done = await view.removeSelection();
+    if (done) await focusLibrary();
+    return done;
+  }
+
+  async function undoRemoval(): Promise<void> {
+    if (await view.undoRemoval()) await focusLibrary();
+  }
+
+  function dismissNotice(): void {
+    view.dismissRemovalNotice();
+    void focusLibrary();
+  }
 
   // The large preview follows the selected image (once its record is loaded).
   $effect(() => view.preview.follow(view.previewTarget));
@@ -108,7 +135,7 @@
     showSelect={showSelect && view.selectionCluster === null}
     canCreate={view.selection.count > 0 && view.selectionCluster === null}
     tooLarge={view.selectionTooLargeForCluster}
-    busy={view.clusterBusy}
+    busy={view.commandBusy}
     error={view.clusterError}
     onCreate={() => view.createCluster()}
     onSelect={() =>
@@ -121,10 +148,26 @@
   />
 {/snippet}
 
+<!-- What both side panels offer for the selection: the clusters, then removing it. -->
+{#snippet selectionActions(
+  cluster: { id: number; name: string | null } | null,
+  showSelect: boolean,
+)}
+  {@render clusterActions(cluster, showSelect)}
+  <RemoveActions
+    count={view.selection.count}
+    tooLarge={view.selectionTooLargeToRemove}
+    busy={view.commandBusy}
+    onRemove={removeSelected}
+  />
+{/snippet}
+
 <div class="library">
   <header>
     <div class="bar">
-      <h1 tabindex="-1" use:focusOnMount>{t("library.title")}</h1>
+      <h1 tabindex="-1" use:focusOnMount bind:this={heading}>
+        {t("library.title")}
+      </h1>
       <span class="count muted">{tn("library.count", total)}</span>
       <div class="sorting">
         <label class="sort">
@@ -194,6 +237,15 @@
     </details>
   </header>
 
+  <RemovalNotice
+    removal={view.lastRemoval}
+    undone={view.lastUndo}
+    failure={view.removalFailure}
+    busy={view.commandBusy}
+    onUndo={() => void undoRemoval()}
+    onDismiss={dismissNotice}
+  />
+
   {#if total > 0}
     <div class="main">
       <ThumbnailGrid
@@ -218,7 +270,7 @@
           totalBytes={view.selection.totalBytes}
           onClose={closePanel}
         >
-          {@render clusterActions(view.selectionCluster, false)}
+          {@render selectionActions(view.selectionCluster, false)}
         </SelectionPanel>
       {:else if view.hasSelection}
         <PreviewPanel
@@ -228,7 +280,7 @@
           onRetry={() => view.preview.retry()}
         >
           {#if view.selectedRecord}
-            {@render clusterActions(clusterOf(view.selectedRecord), true)}
+            {@render selectionActions(clusterOf(view.selectedRecord), true)}
           {/if}
         </PreviewPanel>
       {/if}

@@ -14,6 +14,13 @@
 //! tables `clusters` and `cluster_members` (keyed by the image **path**, so a cluster survives a
 //! rescan and the re-indexing of a changed file). Every read joins them to the images, so a row
 //! carries its cluster and the `cluster` sort is a plain `ORDER BY`.
+//!
+//! Since schema version 3 the index also holds the images the user removed from the session (see
+//! [`exclusions`]): the table `excluded_paths`, keyed by path like the clusters. The rows of those
+//! images stay in `images` (the scan keeps working on them, an undo needs them), but **every read
+//! goes through [`VISIBLE_IMAGES`]**, so they are in no list, count, order, cluster or hash group.
+//! The only reads that see them are the ones of the scan pipeline ([`IndexStore::existing`],
+//! [`IndexStore::thumbnail_names`]) and the writes.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -28,16 +35,18 @@ use time::format_description::well_known::Rfc3339;
 use super::error::LibraryError;
 
 mod clusters;
+mod exclusions;
 
 pub use clusters::ClusterInfo;
+pub use exclusions::Removal;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 /// Name of the database file inside the session cache directory.
 pub const INDEX_FILE_NAME: &str = "index.db";
 
 /// Migration `n` upgrades a database from version `n` to version `n + 1`.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
     CREATE TABLE images (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,6 +78,16 @@ const MIGRATIONS: [&str; 2] = [
     ) WITHOUT ROWID;
     CREATE INDEX cluster_members_cluster ON cluster_members (cluster_id);
 ",
+    "
+    CREATE TABLE removals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT
+    );
+    CREATE TABLE excluded_paths (
+        path    TEXT    NOT NULL PRIMARY KEY,
+        removal INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX excluded_paths_removal ON excluded_paths (removal);
+",
 ];
 
 /// How many ids [`IndexStore::get_many`] puts in one `IN (...)` (far under the SQLite limit of
@@ -80,11 +99,28 @@ const IDS_PER_QUERY: usize = 500;
 /// `images` (alias `i`) because the reads join the cluster tables.
 const PATH_ORDER: &str = "i.path COLLATE NOCASE, i.id";
 
-/// What every read selects from: an image with its cluster, if any. An image is in at most one
-/// cluster (`cluster_members.path` is the primary key), so the joins never repeat a row.
-const FROM_IMAGES: &str = "images AS i \
+/// The text of [`VISIBLE_IMAGES`], a macro only so that `concat!` can build [`FROM_IMAGES`] from it.
+macro_rules! visible_images {
+    () => {
+        "(SELECT * FROM images WHERE NOT EXISTS ( \
+             SELECT 1 FROM excluded_paths AS x WHERE x.path = images.path))"
+    };
+}
+
+/// The images of the session: the rows of `images` whose path the user did not remove (see
+/// [`exclusions`]). A subquery to use as `{VISIBLE_IMAGES} AS i` wherever a read would say
+/// `images AS i`: it is the one place that spells the filter, so no read can forget it. (The scan
+/// pipeline reads `images` itself: it must see every row.)
+const VISIBLE_IMAGES: &str = visible_images!();
+
+/// What every read selects from: a visible image with its cluster, if any. An image is in at most
+/// one cluster (`cluster_members.path` is the primary key), so the joins never repeat a row.
+const FROM_IMAGES: &str = concat!(
+    visible_images!(),
+    " AS i \
      LEFT JOIN cluster_members AS m ON m.path = i.path \
-     LEFT JOIN clusters AS c ON c.id = m.cluster_id";
+     LEFT JOIN clusters AS c ON c.id = m.cluster_id"
+);
 
 const COLUMNS: &str = "i.id, i.path, i.size, i.mtime_ns, i.width, i.height, i.format, \
                        i.date_taken, i.camera_make, i.camera_model, i.orientation, i.thumbnail, \
@@ -449,7 +485,7 @@ impl IndexStore {
         for chunk in ids.chunks(IDS_PER_QUERY) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut statement = self.conn.prepare(&format!(
-                "SELECT id, size FROM images WHERE id IN ({placeholders})"
+                "SELECT i.id, i.size FROM {VISIBLE_IMAGES} AS i WHERE i.id IN ({placeholders})"
             ))?;
             let rows = statement.query_map(rusqlite::params_from_iter(chunk), |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u64))
@@ -501,12 +537,12 @@ impl IndexStore {
         Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
     }
 
-    /// The `(id, hash)` of every row, in the order of [`SortKey::Path`] (`hash` is `None` for a
+    /// The `(id, hash)` of every image of the session, in the order of [`SortKey::Path`] (`hash` is `None` for a
     /// row without one): the input of [`similarity::order`](super::similarity::order), which only
     /// needs the ids and the hashes, the position giving the order of the paths.
     pub fn similarity_rows(&self) -> Result<Vec<(i64, Option<u64>)>, LibraryError> {
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT i.id, i.dhash FROM images AS i ORDER BY {PATH_ORDER}"
+            "SELECT i.id, i.dhash FROM {VISIBLE_IMAGES} AS i ORDER BY {PATH_ORDER}"
         ))?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -517,10 +553,10 @@ impl IndexStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Row counts.
+    /// Row counts of the images of the session (the removed ones are not counted).
     pub fn counts(&self) -> Result<Counts, LibraryError> {
         let counts = self.conn.query_row(
-            "SELECT COUNT(*), COUNT(error), COUNT(dhash) FROM images",
+            &format!("SELECT COUNT(*), COUNT(i.error), COUNT(i.dhash) FROM {VISIBLE_IMAGES} AS i"),
             [],
             |row| {
                 Ok(Counts {
@@ -533,24 +569,26 @@ impl IndexStore {
         Ok(counts)
     }
 
-    /// Number of rows.
+    /// Number of images of the session (the removed ones are not counted).
     pub fn count(&self) -> Result<u64, LibraryError> {
         Ok(self.counts()?.total)
     }
 
-    /// The `(id, hash)` of every hashed image, ordered by id: the input of
+    /// The `(id, hash)` of every hashed image of the session, ordered by id: the input of
     /// [`group_duplicates`](super::hash::group_duplicates).
     pub fn all_hashes(&self) -> Result<Vec<(i64, u64)>, LibraryError> {
-        let mut statement = self
-            .conn
-            .prepare_cached("SELECT id, dhash FROM images WHERE dhash IS NOT NULL ORDER BY id")?;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT i.id, i.dhash FROM {VISIBLE_IMAGES} AS i WHERE i.dhash IS NOT NULL ORDER BY i.id"
+        ))?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u64))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// What the incremental run compares the scanned files to, by path.
+    /// What the incremental run compares the scanned files to, by path. **Every row, the removed
+    /// images included**: the scan keeps working on them (a row that is not seen would be deleted,
+    /// and an undo would find nothing to bring back).
     pub fn existing(&self) -> Result<HashMap<String, ExistingRow>, LibraryError> {
         let mut statement = self
             .conn
@@ -569,7 +607,8 @@ impl IndexStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The thumbnail file names referenced by the rows.
+    /// The thumbnail file names referenced by the rows, the removed images included (an undo
+    /// needs their thumbnails).
     pub fn thumbnail_names(&self) -> Result<HashSet<String>, LibraryError> {
         let mut statement = self
             .conn
@@ -1064,6 +1103,34 @@ mod tests {
         assert_eq!(json["dhash"], "deadbeef00000001");
         assert!(json.get("mtimeNs").is_none());
         assert!(json["scannedAt"].is_string());
+    }
+
+    #[test]
+    fn the_filter_of_the_removed_images_probes_the_primary_key_of_the_exclusions() {
+        let (_tmp, store) = open_temp();
+        let plan = |sql: &str| -> String {
+            let mut statement = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join(
+                "
+",
+            )
+        };
+        for order in [SortKey::Path, SortKey::Cluster] {
+            let plan = plan(&format!(
+                "SELECT {COLUMNS} FROM {FROM_IMAGES} ORDER BY {}",
+                order.order_by()
+            ));
+            assert!(
+                !plan.contains("SCAN x") && !plan.contains("SCAN excluded_paths"),
+                "{order:?}: {plan}"
+            );
+        }
     }
 
     #[test]

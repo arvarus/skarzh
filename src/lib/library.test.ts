@@ -25,11 +25,14 @@ import {
   getScanStatus,
   listImageIds,
   listImages,
+  MAX_REMOVED_IMAGES,
   onScanFailed,
   onScanFinished,
   onScanProgress,
   previewUrl,
+  removeImages,
   renameCluster,
+  restoreRemoval,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
   startScan,
@@ -274,6 +277,30 @@ describe("command wrappers", () => {
     const error = await dissolveCluster(9).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(AppFailure);
     expect((error as AppFailure).code).toBe("cluster_not_found");
+  });
+
+  it("the removal wrappers call the removal commands with ids only", async () => {
+    invokeMock.mockResolvedValue({ removalId: 3, removed: 2 });
+    expect(await removeImages([4, 5])).toEqual({ removalId: 3, removed: 2 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_remove", {
+      ids: [4, 5],
+    });
+    invokeMock.mockResolvedValue({ restored: 2 });
+    expect(await restoreRemoval(3)).toEqual({ restored: 2 });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_restore", {
+      removalId: 3,
+    });
+    expect(MAX_REMOVED_IMAGES).toBe(100_000);
+  });
+
+  it("throws the failure of a removal command as AppFailure with its code", async () => {
+    invokeMock.mockRejectedValue(backendError("image_not_found"));
+    const error = await removeImages([9]).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AppFailure);
+    expect((error as AppFailure).code).toBe("image_not_found");
+    invokeMock.mockRejectedValue(backendError("invalid_argument"));
+    const other = await restoreRemoval(0).catch((e: unknown) => e);
+    expect((other as AppFailure).code).toBe("invalid_argument");
   });
 
   it("the similarity levels are the documented Hamming distances", () => {

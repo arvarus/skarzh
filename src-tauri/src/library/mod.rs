@@ -24,6 +24,7 @@
 //!   progress events and a safe way to cancel it before a session reset.
 //! - [`similarity`]: the order that puts near-duplicates next to each other, and the cache of it.
 //! - [`cluster`]: the groups the user makes by hand (stored in the index, by image path).
+//! - [`removal`]: the images the user removed from the session (hidden by path, undoable once).
 //! - [`query`]: the reads behind the commands (statistics, pages of images with their thumbnail
 //!   path, duplicate groups) on short-lived read-only connections.
 //!
@@ -56,6 +57,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod query;
 pub mod ram;
+pub mod removal;
 pub mod scan;
 pub mod similarity;
 pub mod thumbnail;
