@@ -33,6 +33,14 @@ export type KnownErrorCode =
   | "image_not_found"
   | "cluster_not_found"
   | "preview_cancelled"
+  | "file_not_found"
+  | "outside_input_folders"
+  | "not_a_regular_file"
+  | "permission_denied"
+  | "file_in_use"
+  | "recycle_bin_unavailable"
+  | "trash_failed"
+  | "delete_cancelled"
   | "unsupported_format"
   | "too_large"
   | "decode"
@@ -82,6 +90,14 @@ export const ERROR_MESSAGE_KEYS: Record<KnownErrorCode, SimpleKey> = {
   image_not_found: "error.image_not_found",
   cluster_not_found: "error.cluster_not_found",
   preview_cancelled: "error.preview_cancelled",
+  file_not_found: "error.file_not_found",
+  outside_input_folders: "error.outside_input_folders",
+  not_a_regular_file: "error.not_a_regular_file",
+  permission_denied: "error.permission_denied",
+  file_in_use: "error.file_in_use",
+  recycle_bin_unavailable: "error.recycle_bin_unavailable",
+  trash_failed: "error.trash_failed",
+  delete_cancelled: "error.delete_cancelled",
   unsupported_format: "error.unsupported_format",
   too_large: "error.too_large",
   decode: "error.decode",

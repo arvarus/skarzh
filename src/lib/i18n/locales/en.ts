@@ -378,6 +378,21 @@ export const en = {
   "error.image_not_found": "This image is not in the library any more.",
   "error.cluster_not_found": "This cluster does not exist any more.",
   "error.preview_cancelled": "The preview was interrupted. Try again.",
+  "error.file_not_found": "The file is not at its place any more.",
+  "error.outside_input_folders":
+    "The file is not in one of your input folders, so it was not touched.",
+  "error.not_a_regular_file":
+    "This is a link or a folder, not a regular file, so it was not touched.",
+  "error.permission_denied":
+    "Windows does not allow moving this file to the Recycle Bin.",
+  "error.file_in_use":
+    "Another program is using this file. Close it, then try again.",
+  "error.recycle_bin_unavailable":
+    "This file cannot go to the Recycle Bin (a network or removable drive, for example). It was not deleted.",
+  "error.trash_failed":
+    "The file could not be moved to the Recycle Bin. It was not deleted.",
+  "error.delete_cancelled":
+    "The session was reset while the files were being moved. The files already moved are in the Recycle Bin.",
   "error.unsupported_format": "This file format is not supported.",
   "error.too_large": "The image is too large to be previewed.",
   "error.decode": "The image is damaged and could not be decoded.",

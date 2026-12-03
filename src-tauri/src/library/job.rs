@@ -382,7 +382,8 @@ impl LibraryJob {
         self.shared.limiter.clone()
     }
 
-    /// The token a preview must check while it works: a reset cancels it before waiting for the
+    /// The token a preview (or a [`deletion`](super::deletion), which works the same way) must check
+    /// while it works: a reset cancels it before waiting for the
     /// queries. Take it after [`read_access`](Self::read_access), so that a token cancelled by a
     /// reset in progress is never one from before it, and check it again under the read side
     /// before writing anything (a reset that began meanwhile has cancelled it, and a token of

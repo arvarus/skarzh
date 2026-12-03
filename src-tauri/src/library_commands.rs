@@ -22,12 +22,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::SessionState;
 use crate::library::cluster::{self, ClusterError, ClusterMembers};
+use crate::library::deletion::{self, Deleted, DeletionError};
 use crate::library::index::ClusterInfo;
 use crate::library::job::{
     EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
 };
 use crate::library::preview::{self, PreviewError};
 use crate::library::query::{self, ImageRef, ImageView, QueryError, Sort};
+use crate::library::recycle_bin::{RecycleBin, Trash};
 use crate::library::removal::{self, RemovalError, Removed, Restored};
 use crate::library::similarity;
 use crate::library::{Counts, LibraryError, Options};
@@ -56,6 +58,8 @@ pub enum CommandError {
     Cluster(#[from] ClusterError),
     #[error(transparent)]
     Removal(#[from] RemovalError),
+    #[error(transparent)]
+    Deletion(#[from] DeletionError),
     /// Something that should not happen (a blocking task that did not complete...).
     #[error("internal error: {0}")]
     Internal(String),
@@ -72,6 +76,7 @@ impl CommandError {
             Self::Preview(error) => error.code(),
             Self::Cluster(error) => error.code(),
             Self::Removal(error) => error.code(),
+            Self::Deletion(error) => error.code(),
             Self::Internal(_) => "internal_error",
         }
     }
@@ -369,6 +374,28 @@ pub fn restore_in(
     Ok(result?)
 }
 
+/// Moves the files of images to the Windows Recycle Bin and forgets the images (see
+/// [`deletion::delete`]): **the one command that changes a file of the user**, never a permanent
+/// delete. `inputs` are the input folders of the current session; the paths come from the index
+/// only. It holds the read side of the query gate **only** around the index (never while a file
+/// moves, which may hang on a slow disk or share: a reset never waits for it), so the caller must
+/// not hold it. A reset that begins meanwhile stops it between two files and makes it write
+/// nothing. Bumps the similarity cache after the commit.
+pub fn delete_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    inputs: &[PathBuf],
+    ids: &[i64],
+    trash: &dyn Trash,
+) -> Result<Deleted, CommandError> {
+    let folders = deletion::Folders {
+        cache: &dirs.cache,
+        thumbnails: &dirs.thumbnails,
+        previews: &dirs.previews,
+    };
+    Ok(deletion::delete(job, &folders, inputs, ids, trash)?)
+}
+
 pub fn duplicates_in(
     job: &LibraryJob,
     dirs: &Dirs,
@@ -630,6 +657,27 @@ pub async fn library_restore(
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
     blocking(move || restore_in(&job, &dirs, removal_id)).await
+}
+
+/// Moves the files of images to the Windows Recycle Bin (never a permanent delete: the user
+/// restores them from Explorer) and removes the images from the library, their clusters, their
+/// thumbnails and previews. At most 10 000 ids (`invalid_argument` for none or more; repeated ids
+/// count once). Resolves with `{ deleted: [id], failed: [{ id, code }] }`: a failure of one file
+/// (`image_not_found`, `file_not_found`, `outside_input_folders`, `not_a_regular_file`,
+/// `permission_denied`, `file_in_use`, `recycle_bin_unavailable`, `trash_failed`) leaves that image
+/// untouched in the library and does not stop the others. Fails as a whole with
+/// `invalid_argument`, `no_session`, the index codes, or `delete_cancelled` when a session reset
+/// began meanwhile (the files already moved are in the Recycle Bin).
+#[tauri::command]
+pub async fn library_delete(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    ids: Vec<i64>,
+) -> Result<Deleted, CommandError> {
+    let dirs = Dirs::of(&session);
+    let inputs = session.lock().get()?.config.input_folders;
+    let job = job.inner().clone();
+    blocking(move || delete_in(&job, &dirs, &inputs, &ids, &RecycleBin)).await
 }
 
 /// The groups of duplicate images (ids), for a Hamming distance of at most `maxDistance`

@@ -21,6 +21,10 @@
 //! goes through [`VISIBLE_IMAGES`]**, so they are in no list, count, order, cluster or hash group.
 //! The only reads that see them are the ones of the scan pipeline ([`IndexStore::existing`],
 //! [`IndexStore::thumbnail_names`]) and the writes.
+//!
+//! An image whose file was moved to the Recycle Bin (see [`deletion`](super::deletion)) is forgotten
+//! for good by [`IndexStore::purge_paths`] (see [`purge`]): its row, its cluster membership and its
+//! exclusion all go, by path.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -36,9 +40,11 @@ use super::error::LibraryError;
 
 mod clusters;
 mod exclusions;
+mod purge;
 
 pub use clusters::ClusterInfo;
 pub use exclusions::Removal;
+pub use purge::PurgedRow;
 
 /// Current schema version (`PRAGMA user_version`).
 pub const SCHEMA_VERSION: i64 = 3;

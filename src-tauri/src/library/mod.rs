@@ -25,6 +25,8 @@
 //! - [`similarity`]: the order that puts near-duplicates next to each other, and the cache of it.
 //! - [`cluster`]: the groups the user makes by hand (stored in the index, by image path).
 //! - [`removal`]: the images the user removed from the session (hidden by path, undoable once).
+//! - [`deletion`] and [`recycle_bin`]: the one action that changes the user's files, moving the
+//!   files of chosen images to the Windows Recycle Bin (never a permanent delete).
 //! - [`query`]: the reads behind the commands (statistics, pages of images with their thumbnail
 //!   path, duplicate groups) on short-lived read-only connections.
 //!
@@ -32,7 +34,7 @@
 //!
 //! Everything is derived data and lives under the session directory (see
 //! [`SessionPaths`](crate::session::SessionPaths)): the index in `cache/index.db`, the thumbnails
-//! in `thumbnails/<key>.jpg`, the previews made on demand in `previews/<key>.jpg`. The input folders are only ever read. The index must be closed
+//! in `thumbnails/<key>.jpg`, the previews made on demand in `previews/<key>.jpg`. The input folders are only ever read, except by [`deletion`] (the Recycle Bin, on an explicit user action). The index must be closed
 //! ([`index::IndexStore::close`] or dropped) before the session is reset, and the pipeline must
 //! be cancelled and finished first, otherwise they would recreate files in the directory being
 //! wiped.
@@ -47,6 +49,7 @@
 
 pub mod cluster;
 pub mod decode;
+pub mod deletion;
 pub mod error;
 pub mod exif;
 pub mod hash;
@@ -57,6 +60,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod query;
 pub mod ram;
+pub mod recycle_bin;
 pub mod removal;
 pub mod scan;
 pub mod similarity;
