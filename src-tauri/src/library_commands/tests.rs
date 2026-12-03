@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::library::cluster::ClusterError;
+use crate::library::removal::RemovalError;
 use crate::library::testutil::{blob_image, write_jpeg};
 use crate::library::{Phase, Summary};
 use crate::session::{SessionStatus, SessionStore};
@@ -504,6 +505,11 @@ fn errors_serialise_with_the_code_of_what_failed() {
         (
             ClusterError::Library(LibraryError::Io("x".into())).into(),
             "io",
+        ),
+        (RemovalError::ImageNotFound.into(), "image_not_found"),
+        (
+            RemovalError::InvalidArgument("bad".into()).into(),
+            "invalid_argument",
         ),
         (CommandError::Internal("x".into()), "internal_error"),
     ];
@@ -1357,6 +1363,300 @@ fn a_reset_does_not_deadlock_with_cluster_commands_and_they_recreate_nothing() {
                                 "{error}"
                             ),
                         }
+                        calls += 1;
+                    }
+                    calls
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(100));
+        // The reset waits for the writers that hold the gate, and gets it.
+        let reset =
+            scope.spawn(|| reset_session(&fixture.session, &fixture.job, Duration::from_secs(10)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reset.is_finished() {
+            assert!(Instant::now() < deadline, "the reset deadlocked");
+            thread::sleep(Duration::from_millis(10));
+        }
+        reset.join().unwrap().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        for worker in workers {
+            assert!(worker.join().unwrap() > 0);
+        }
+    });
+    assert!(
+        !fixture.session_dir().exists(),
+        "a command recreated the session"
+    );
+}
+
+// --- Removing images ------------------------------------------------------------------------
+
+/// The file names of a page of any sort.
+fn names_of(fixture: &Fixture, sort: Sort, distance: Option<i64>) -> Vec<String> {
+    clustered(fixture, sort, distance)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn similar_ids(job: &LibraryJob, dirs: &Dirs) -> Vec<i64> {
+    list_in(job, dirs, Sort::Similarity, 0, 100, None)
+        .unwrap()
+        .iter()
+        .map(|view| view.record.id)
+        .collect()
+}
+
+#[test]
+fn a_removed_image_is_in_no_sort_and_the_similarity_orders_follow_at_once() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    // Fill the cache of two distances before the removal: they must not serve the removed images.
+    assert_eq!(similar_names(&fixture, 0, 100, None), SIMILAR_ORDER);
+    assert_eq!(similar_names(&fixture, 0, 100, Some(0)), SIMILAR_ORDER);
+    let generation = fixture.job.similarity().generation();
+
+    let gone = ids_named(&fixture, &["img000.jpg", "aa-broken.jpg"]);
+    let removed = remove_in(&fixture.job, &dirs, &gone).unwrap();
+    assert_eq!(removed.removed, 2);
+    assert!(fixture.job.similarity().generation() > generation);
+
+    // The pair first, then the pictures that have no copy left.
+    let expected = [
+        "img001.jpg",
+        "zz-copy-of-img001.jpg",
+        "copy-of-img000.jpg",
+        "img002.jpg",
+    ];
+    assert_eq!(similar_names(&fixture, 0, 100, None), expected);
+    assert_eq!(similar_names(&fixture, 0, 100, Some(0)), expected);
+    // Pages cut the order anywhere without a hole: the removed images are not in the order.
+    let mut paged = similar_names(&fixture, 0, 3, None);
+    paged.extend(similar_names(&fixture, 3, 3, None));
+    assert_eq!(paged, expected);
+    for sort in [Sort::Path, Sort::DateTaken, Sort::Cluster] {
+        let names = names_of(&fixture, sort, None);
+        assert_eq!(names.len(), 4, "{sort:?}");
+        assert!(!names.contains(&"img000.jpg".to_string()), "{sort:?}");
+        assert!(!names.contains(&"aa-broken.jpg".to_string()), "{sort:?}");
+    }
+
+    // Stats, get, position, ids and the duplicate groups agree.
+    let stats = stats_in(&fixture.job, &dirs).unwrap();
+    assert_eq!((stats.total, stats.failed), (4, 0));
+    for id in &gone {
+        assert!(get_in(&fixture.job, &dirs, *id).unwrap().is_none());
+        for (sort, distance) in [
+            (Sort::Path, None),
+            (Sort::DateTaken, None),
+            (Sort::Cluster, None),
+            (Sort::Similarity, None),
+            (Sort::Similarity, Some(0)),
+        ] {
+            assert_eq!(
+                position_in(&fixture.job, &dirs, *id, sort, distance).unwrap(),
+                None,
+                "{sort:?}"
+            );
+        }
+        assert_eq!(
+            error_code(preview_in(&fixture.job, &dirs, *id)),
+            "image_not_found"
+        );
+    }
+    for (sort, distance) in [
+        (Sort::Path, None),
+        (Sort::Cluster, None),
+        (Sort::Similarity, None),
+    ] {
+        let listed = listed_ids(&fixture, sort, 0, 100, distance);
+        assert_eq!(listed.len(), 4);
+        let ranged = ids_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
+        assert_eq!(
+            ranged.iter().map(|image| image.id).collect::<Vec<_>>(),
+            listed,
+            "{sort:?}"
+        );
+        for (index, id) in listed.iter().enumerate() {
+            assert_eq!(
+                position_in(&fixture.job, &dirs, *id, sort, distance).unwrap(),
+                Some(index as u64),
+                "{sort:?}"
+            );
+        }
+    }
+    let groups = duplicates_in(&fixture.job, &dirs, None).unwrap();
+    assert!(groups.iter().flatten().all(|id| !gone.contains(id)));
+
+    // The undo brings them back everywhere, in the order they had.
+    let restored = restore_in(&fixture.job, &dirs, removed.removal_id).unwrap();
+    assert_eq!(restored.restored, 2);
+    assert_eq!(similar_names(&fixture, 0, 100, None), SIMILAR_ORDER);
+    assert_eq!(similar_names(&fixture, 0, 100, Some(0)), SIMILAR_ORDER);
+    assert_eq!(names_of(&fixture, Sort::Path, None).len(), 6);
+    assert_eq!(stats_in(&fixture.job, &dirs).unwrap().total, 6);
+    assert!(get_in(&fixture.job, &dirs, gone[0]).unwrap().is_some());
+    // A second undo of the same removal changes nothing.
+    assert_eq!(
+        restore_in(&fixture.job, &dirs, removed.removal_id)
+            .unwrap()
+            .restored,
+        0
+    );
+}
+
+#[test]
+fn the_removal_commands_check_their_arguments_and_a_refused_call_invalidates_nothing() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let generation = fixture.job.similarity().generation();
+    assert_eq!(
+        error_code(remove_in(&fixture.job, &dirs, &[])),
+        "invalid_argument"
+    );
+    assert_eq!(
+        error_code(remove_in(&fixture.job, &dirs, &[9999])),
+        "image_not_found"
+    );
+    assert_eq!(
+        error_code(restore_in(&fixture.job, &dirs, 0)),
+        "invalid_argument"
+    );
+    assert_eq!(stats_in(&fixture.job, &dirs).unwrap().total, 6);
+    assert_eq!(fixture.job.similarity().generation(), generation);
+}
+
+#[test]
+fn a_removal_is_kept_by_a_new_scan_even_one_that_runs_meanwhile_and_wiped_by_a_reset() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let gone = ids_named(&fixture, &["img001.jpg", "zz-copy-of-img001.jpg"]);
+    remove_in(&fixture.job, &dirs, &gone).unwrap();
+    let before = names_of(&fixture, Sort::Path, None);
+    assert_eq!(before.len(), 4);
+
+    // A scan of the unchanged files, and one that finds a new one while a removal is made.
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(names_of(&fixture, Sort::Path, None), before);
+    write_jpeg(
+        &fixture.tmp.path().join("photos").join("new.jpg"),
+        &blob_image(64, 48, 11),
+    );
+    fixture.start().unwrap();
+    let more = ids_named(&fixture, &["img002.jpg"]);
+    let _ = remove_in(&fixture.job, &dirs, &more);
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    let names = names_of(&fixture, Sort::Path, None);
+    assert!(names.contains(&"new.jpg".to_string()));
+    for hidden in ["img001.jpg", "zz-copy-of-img001.jpg", "img002.jpg"] {
+        assert!(!names.contains(&hidden.to_string()), "{hidden}");
+    }
+    assert_eq!(
+        similar_ids(&fixture.job, &dirs).len(),
+        names.len(),
+        "the similarity order follows the end of the scan too"
+    );
+
+    // A reset forgets the removals with the session: a new one starts clean.
+    let last = remove_in(&fixture.job, &dirs, &ids_named(&fixture, &["img000.jpg"])).unwrap();
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
+    assert!(!fixture.session_dir().exists());
+    assert_eq!(
+        error_code(remove_in(&fixture.job, &dirs, &gone)),
+        "image_not_found"
+    );
+    assert_eq!(
+        restore_in(&fixture.job, &dirs, last.removal_id)
+            .unwrap()
+            .restored,
+        0
+    );
+    assert!(!fixture.session_dir().exists(), "nothing was recreated");
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(names_of(&fixture, Sort::Path, None).len(), 7);
+    assert_eq!(similar_ids(&fixture.job, &dirs).len(), 7);
+}
+
+#[test]
+fn removing_takes_the_images_out_of_their_cluster() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(&fixture, &["img000.jpg", "img001.jpg", "img002.jpg"]);
+    let cluster = cluster_create_in(&fixture.job, &dirs, &ids).unwrap();
+    let removed = remove_in(&fixture.job, &dirs, &ids[..1]).unwrap();
+    let members = cluster_members_in(&fixture.job, &dirs, cluster.id).unwrap();
+    assert_eq!(members.cluster.size, 2);
+    assert_eq!(members.images.len(), 2);
+    assert_eq!(
+        clustered(&fixture, Sort::Cluster, None)[0].1,
+        Some(cluster.id)
+    );
+    let in_cluster = clustered(&fixture, Sort::Path, None)
+        .into_iter()
+        .filter(|(_, id)| *id == Some(cluster.id))
+        .count();
+    assert_eq!(in_cluster, 2);
+
+    restore_in(&fixture.job, &dirs, removed.removal_id).unwrap();
+    assert_eq!(
+        cluster_members_in(&fixture.job, &dirs, cluster.id)
+            .unwrap()
+            .images
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn the_removal_commands_wait_for_a_reset_in_progress() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(&fixture, &["img000.jpg"]);
+    let removed = remove_in(&fixture.job, &dirs, &ids).unwrap();
+    let other = ids_named(&fixture, &["img001.jpg"]);
+    let guard = fixture.job.begin_reset(Duration::from_secs(5)).unwrap();
+    thread::scope(|scope| {
+        let remove = scope.spawn(|| remove_in(&fixture.job, &dirs, &other));
+        let restore = scope.spawn(|| restore_in(&fixture.job, &dirs, removed.removal_id));
+        thread::sleep(Duration::from_millis(150));
+        assert!(!remove.is_finished(), "the gate is closed");
+        assert!(!restore.is_finished());
+        drop(guard);
+        // Nothing was deleted in this reset: they both go through (the undo restores the image
+        // only if it ran before the other removal made its own final).
+        remove.join().unwrap().unwrap();
+        assert!(restore.join().unwrap().unwrap().restored <= 1);
+    });
+}
+
+#[test]
+fn a_reset_does_not_deadlock_with_removal_commands_and_they_recreate_nothing() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(
+        &fixture,
+        &["img000.jpg", "img001.jpg", "img002.jpg", "aa-broken.jpg"],
+    );
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..3)
+            .map(|worker| {
+                let (job, dirs, ids, stop) = (&fixture.job, &dirs, &ids, &stop);
+                scope.spawn(move || {
+                    let mut calls = 0u32;
+                    while !stop.load(Ordering::SeqCst) {
+                        match remove_in(job, dirs, &ids[worker..]) {
+                            Ok(removed) => {
+                                let _ = restore_in(job, dirs, removed.removal_id);
+                            }
+                            Err(error) => assert_eq!(error.code(), "image_not_found", "{error}"),
+                        }
+                        let _ = similar_ids(job, dirs);
                         calls += 1;
                     }
                     calls
