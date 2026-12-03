@@ -33,6 +33,8 @@ walkdir = "2"
 rayon = "1"
 sha2 = "0.10"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+# Recycle Bin (`IFileOperation`) for `library_delete`: only the Windows backend, no `freedesktop` or `jiff`.
+trash = { version = "5", default-features = false, features = ["coinit_apartmentthreaded"] }
 
 [target.'cfg(windows)'.dependencies]
 # Physical memory (`GlobalMemoryStatusEx`) for the decode memory budget; already in the tree.
