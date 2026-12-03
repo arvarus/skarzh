@@ -24,6 +24,8 @@ let all = 100;
 let hidden = new Set<number>();
 /** The ids that went to the Recycle Bin (never restorable by an Undo of the session). */
 let purged = new Set<number>();
+/** Ids that are reported as deleted although their row stays (the index write failed). */
+let rowsStay = new Set<number>();
 /** Ids whose file cannot be moved, with the code the backend gives. */
 let cannotMove = new Map<number, string>();
 /** The ids of every `library_delete` call, in order. */
@@ -77,6 +79,7 @@ beforeEach(() => {
   hidden = new Set();
   purged = new Set();
   cannotMove = new Map();
+  rowsStay = new Set();
   deleteCalls = [];
   held = {};
   holding = new Set();
@@ -159,7 +162,7 @@ beforeEach(() => {
           if (code) {
             failed.push({ id, code });
           } else {
-            hidden.add(id);
+            if (!rowsStay.has(id)) hidden.add(id);
             purged.add(id);
             deleted.push(id);
           }
@@ -237,6 +240,23 @@ describe("moving the selection to the Recycle Bin", () => {
     expect(view.total).toBe(97);
     expect(calls("library_list").length).toBeGreaterThan(lists);
     expect(view.pages.get(2)?.id).toBe(5);
+    view.destroy();
+  });
+
+  it("drops the images reported as deleted even when the library still lists them", async () => {
+    // The files moved but the index could not be written: the answer carries the ids, and the
+    // rows stay until the next scan. The selection must not keep (nor get back) these images.
+    const view = await withThree();
+    rowsStay = new Set([2, 3, 4]);
+
+    expect(await view.deleteSelection()).toBe(true);
+    await settle();
+
+    expect(view.deleteOutcome).toMatchObject({ requested: 3, moved: 3 });
+    expect(view.selection.count).toBe(0);
+    expect(view.hasSelection).toBe(false);
+    expect(view.selectedRecord).toBeUndefined();
+    expect(view.total).toBe(100);
     view.destroy();
   });
 

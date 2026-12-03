@@ -18,7 +18,21 @@
 //! 2. the entry itself, looked at without following links, is a regular file: not a symbolic link,
 //!    a junction, a folder (`not_a_regular_file`); a placeholder of a cloud folder (OneDrive) is a
 //!    regular file here, as it is for the scan;
-//! 3. it exists (`file_not_found`).
+//! 3. it exists (`file_not_found`);
+//! 4. no component of its folder, once resolved, is one of the system folders of a drive
+//!    (`$RECYCLE.BIN`, `RECYCLER`, `System Volume Information`, case ignored, see
+//!    [`scan::SYSTEM_FOLDER_NAMES`]): a file already in the Recycle Bin is never handed to the
+//!    shell again, whose behaviour on it is unknown (the scan does not index them either, this is
+//!    the second line of defence for a row written by an older scan). The code is
+//!    `outside_input_folders`: such a folder is not part of the input folders for this purpose.
+//!    The rule looks at the whole resolved path, not only below the input folder, so an input
+//!    folder that lies inside one of these names is refused too (the safe side).
+//!
+//! The checks and the move are **not atomic**: the shell crate resolves the parent folder again
+//! right before it moves the file, so a process that can write in that folder could replace a
+//! folder by a junction between the check and the move. The outcome is still the Recycle Bin (the
+//! application never deletes for good), and such a process already has the rights of the user, so
+//! the window is accepted rather than closed.
 //!
 //! The file may have changed since the scan (the row holds an older size or modification time):
 //! it is moved all the same, the path being the identity the user chose; the row is out of date
@@ -34,6 +48,18 @@
 //! bring it back); then its thumbnail and preview files are removed from the session folders, and
 //! the similarity cache is bumped. An image whose file could not be moved is left exactly as it
 //! was. One failure never stops the others.
+//!
+//! **A file that moved is reported as deleted whatever happens to the index.** If the index
+//! cannot be written after the files moved (a locked or damaged index), the call still answers
+//! `Ok` with those ids in `deleted`: answering an error would hide which files are gone (a retry
+//! would only say `file_not_found`). Their rows then stay, with their cluster membership and
+//! derived files, until the next scan or prune finds the files gone; the front end refreshes the
+//! library after every call and treats the ids as deleted. The similarity cache is bumped all the
+//! same, and the error is reserved for the cases where nothing was moved.
+//!
+//! The thumbnail and preview files are named from the rows read **before** the move (path, size,
+//! time, thumbnail name), not from the rows the purge finds: a scan that already deleted the row
+//! meanwhile must not leave the preview behind until the next reset.
 //!
 //! A scan that runs meanwhile is not stopped: it may still write the row of a file it had read
 //! before the move (an image whose file is in the Recycle Bin, until the next scan deletes the row
@@ -73,7 +99,7 @@ use super::error::LibraryError;
 use super::index::{INDEX_FILE_NAME, ImageRecord, IndexStore, PurgedRow};
 use super::job::LibraryJob;
 use super::recycle_bin::Trash;
-use super::{preview, thumbnail};
+use super::{preview, scan, thumbnail};
 use crate::session::paths;
 
 /// The most images one call takes; more is `invalid_argument`. Each file is a separate trip to
@@ -92,7 +118,8 @@ pub struct DeleteFailure {
 }
 
 /// What [`delete`] answers: the ids that were moved to the Recycle Bin (they are not in the
-/// library any more), and, for each of the others, why not. Both in the order of the ids given
+/// library any more, or, if the index could not be written, their rows stay until the next scan:
+/// see the module doc), and, for each of the others, why not. Both in the order of the ids given
 /// (repeated ids count once).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Deleted {
@@ -122,11 +149,6 @@ impl DeletionError {
             Self::Cancelled => "delete_cancelled",
             Self::Library(error) => error.code(),
         }
-    }
-
-    /// Whether the index may have changed although the call failed.
-    pub fn may_have_changed_rows(&self) -> bool {
-        matches!(self, Self::Library(_))
     }
 }
 
@@ -184,7 +206,7 @@ pub fn delete(
     // 2. No gate: the checks and the moves.
     let inputs: Vec<PathBuf> = inputs.iter().map(|input| paths::resolve(input)).collect();
     let mut answer = Deleted::default();
-    let mut moved: Vec<String> = Vec::new();
+    let mut moved: Vec<PurgedRow> = Vec::new();
     for id in distinct {
         let Some(record) = records.remove(&id) else {
             answer.failed.push(DeleteFailure {
@@ -202,7 +224,12 @@ pub fn delete(
         match outcome {
             Ok(()) => {
                 answer.deleted.push(id);
-                moved.push(record.data.path);
+                moved.push(PurgedRow {
+                    path: record.data.path,
+                    size: record.data.size,
+                    mtime_ns: record.data.mtime_ns,
+                    thumbnail: record.data.thumbnail,
+                });
             }
             Err(code) => answer.failed.push(DeleteFailure { id, code }),
         }
@@ -216,35 +243,34 @@ pub fn delete(
     if cancel.is_cancelled() || !folders.cache.join(INDEX_FILE_NAME).is_file() {
         return Err(DeletionError::Cancelled);
     }
-    let purged = forget(folders.cache, &moved);
+    let paths: Vec<String> = moved.iter().map(|row| row.path.clone()).collect();
+    let forgotten = forget(folders.cache, &paths);
     // Bumped under the gate, after the commit (see `SimilarityCache`): the cached orders hold
-    // ids of images that just went.
-    if purged
-        .as_ref()
-        .map_or_else(DeletionError::may_have_changed_rows, |_| true)
-    {
-        job.similarity().bump();
-    }
-    for row in purged? {
-        remove_derived_files(folders, &row);
+    // ids of images that just went. Also when the write failed: it may have changed rows.
+    job.similarity().bump();
+    // The files are in the Recycle Bin whatever the index says (module doc): a failed write only
+    // leaves the rows (and their derived files) for the next scan.
+    if forgotten.is_ok() {
+        for row in &moved {
+            remove_derived_files(folders, row);
+        }
     }
     Ok(answer)
 }
 
-/// Deletes the rows of the paths in one transaction; `Ok(empty)` when there is no index of the
-/// current schema (nothing to forget).
-fn forget(cache_dir: &Path, paths: &[String]) -> Result<Vec<PurgedRow>, DeletionError> {
+/// Deletes the rows of the paths in one transaction; `Ok` when there is no index of the current
+/// schema (nothing to forget).
+fn forget(cache_dir: &Path, paths: &[String]) -> Result<(), LibraryError> {
     let Some(mut index) = IndexStore::open_for_write(cache_dir)? else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let purged = index.transaction(|store| store.purge_paths(paths))?;
-    index.close()?;
-    Ok(purged)
+    index.transaction(|store| store.purge_paths(paths))?;
+    index.close()
 }
 
 /// The path to move for the file recorded at `recorded`, or the code of the check it failed (see
-/// the module doc). The returned path is the resolved folder plus the file name, so what is moved
-/// is what was checked.
+/// the module doc). The returned path is the resolved folder plus the file name. The shell
+/// resolves the parent again when it moves the file, so check and move are not atomic.
 fn checked_path(recorded: &str, inputs: &[PathBuf]) -> Result<PathBuf, &'static str> {
     let recorded = Path::new(recorded);
     if !recorded.is_absolute() {
@@ -255,6 +281,13 @@ fn checked_path(recorded: &str, inputs: &[PathBuf]) -> Result<PathBuf, &'static 
     };
     let folder = fs::canonicalize(folder).map_err(|error| io_code(&error))?;
     if !inputs.iter().any(|input| paths::is_within(&folder, input)) {
+        return Err("outside_input_folders");
+    }
+    // A file in the Recycle Bin or in a volume metadata folder: never handed to the shell.
+    if folder
+        .components()
+        .any(|part| scan::is_system_folder_name(part.as_os_str()))
+    {
         return Err("outside_input_folders");
     }
     let target = folder.join(name);
@@ -275,7 +308,8 @@ fn io_code(error: &io::Error) -> &'static str {
     }
 }
 
-/// Removes the thumbnail and the preview of a forgotten row. Best effort: a file that stays is
+/// Removes the thumbnail and the preview of a forgotten image (named from the row as it was when
+/// the call read it). Best effort: a file that stays is
 /// only space, and a reset deletes it.
 fn remove_derived_files(folders: &Folders<'_>, row: &PurgedRow) {
     if let Some(name) = &row.thumbnail

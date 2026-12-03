@@ -439,6 +439,68 @@ fn a_path_outside_the_input_folders_is_refused() {
 }
 
 #[test]
+fn files_in_the_recycle_bin_and_system_folders_are_refused_and_never_handed_to_the_shell() {
+    let fixture = Fixture::new(&["a.jpg"]);
+    let mut ids = Vec::new();
+    let mut files = Vec::new();
+    for folder in [
+        "$RECYCLE.BIN/S-1-5-21-1/",
+        "$recycle.bin/",
+        "RECYCLER/",
+        "System Volume Information/",
+        "sub/$Recycle.Bin/",
+    ] {
+        let dir = fixture.photos().join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("$R1234.jpg");
+        write_jpeg(&file, &blob_image(32, 32, 9));
+        ids.push(add_row(&fixture, &file));
+        files.push(file);
+    }
+    // A name that only looks like a system folder is an ordinary folder.
+    let ordinary = fixture.photos().join("$RECYCLE.BIN.old");
+    fs::create_dir_all(&ordinary).unwrap();
+    write_jpeg(&ordinary.join("ok.jpg"), &blob_image(32, 32, 8));
+    let ok = add_row(&fixture, &ordinary.join("ok.jpg"));
+
+    let trash = FakeTrash::default();
+    let mut all = ids.clone();
+    all.push(ok);
+    let answer = fixture.delete(&all, &trash).unwrap();
+
+    assert_eq!(answer.deleted, [ok]);
+    assert_eq!(
+        answer.failed,
+        ids.iter()
+            .map(|id| failure(*id, "outside_input_folders"))
+            .collect::<Vec<_>>()
+    );
+    // Only the ordinary file reached the shell.
+    assert_eq!(trash.called_names(), ["ok.jpg"]);
+    assert!(files.iter().all(|file| file.exists()));
+}
+
+#[test]
+fn an_input_folder_inside_a_system_folder_is_refused_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("$RECYCLE.BIN").join("mine");
+    fs::create_dir_all(&input).unwrap();
+    let file = input.join("a.jpg");
+    write_jpeg(&file, &blob_image(32, 32, 1));
+    let inputs = [paths::resolve(&input)];
+    assert_eq!(
+        checked_path(&file.to_string_lossy(), &inputs),
+        Err("outside_input_folders")
+    );
+    // The same folder under another name is accepted.
+    let plain = tmp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    write_jpeg(&plain.join("a.jpg"), &blob_image(32, 32, 1));
+    let inputs = [paths::resolve(&plain)];
+    assert!(checked_path(&plain.join("a.jpg").to_string_lossy(), &inputs).is_ok());
+}
+
+#[test]
 fn dot_dot_and_another_case_are_resolved_before_the_check() {
     let fixture = Fixture::new(&["a.jpg", "b.jpg"]);
     fs::create_dir_all(fixture.outside()).unwrap();
@@ -646,6 +708,58 @@ fn a_scan_that_already_deleted_the_row_is_not_a_problem() {
     let answer = fixture.delete(&ids, &trash).unwrap();
     assert_eq!(answer.deleted, ids);
     assert!(fixture.names().is_empty());
+}
+
+#[test]
+fn the_preview_goes_even_when_the_scan_already_deleted_the_row() {
+    let fixture = Fixture::new(&["a.jpg", "b.jpg"]);
+    let ids = fixture.ids(&["a.jpg", "b.jpg"]);
+    let preview_a = fixture.preview_of(ids[0]);
+    let preview_b = fixture.preview_of(ids[1]);
+    assert!(preview_a.is_file() && preview_b.is_file());
+    struct ScanningTrash<'a>(&'a Fixture, FakeTrash);
+    impl Trash for ScanningTrash<'_> {
+        fn move_to_trash(&self, path: &Path) -> Result<(), TrashError> {
+            self.1.move_to_trash(path)?;
+            self.0.scan();
+            Ok(())
+        }
+    }
+    let trash = ScanningTrash(&fixture, FakeTrash::default());
+    let answer = fixture.delete(&ids[..1], &trash).unwrap();
+    assert_eq!(answer.deleted, [ids[0]]);
+    // The scan deleted the row before the purge, which found nothing: the preview was named from
+    // the row read before the move.
+    assert!(!preview_a.exists());
+    assert!(preview_b.is_file());
+}
+
+#[test]
+fn a_failing_index_write_after_the_move_still_reports_the_files_as_deleted() {
+    let fixture = Fixture::new(&["a.jpg", "b.jpg"]);
+    let ids = fixture.ids(&["a.jpg", "b.jpg"]);
+    let preview_a = fixture.preview_of(ids[0]);
+    let thumbnails = fixture.thumbnail_files();
+    // The index breaks once the first file has moved (a table of the purge disappears).
+    struct BreakingTrash<'a>(&'a Fixture, FakeTrash);
+    impl Trash for BreakingTrash<'_> {
+        fn move_to_trash(&self, path: &Path) -> Result<(), TrashError> {
+            self.1.move_to_trash(path)?;
+            let conn = Connection::open(index_path(&self.0.cache())).unwrap();
+            conn.execute_batch("DROP TABLE excluded_paths").unwrap();
+            Ok(())
+        }
+    }
+    let trash = BreakingTrash(&fixture, FakeTrash::default());
+    let answer = fixture.delete(&ids[..1], &trash).unwrap();
+
+    assert_eq!(answer.deleted, [ids[0]]);
+    assert!(answer.failed.is_empty());
+    assert!(!fixture.photos().join("a.jpg").exists());
+    // Nothing was written: the row and its derived files stay until the next scan.
+    assert_eq!(fixture.count_rows("SELECT COUNT(*) FROM images"), 2);
+    assert!(preview_a.is_file());
+    assert_eq!(fixture.thumbnail_files(), thumbnails);
 }
 
 #[test]
