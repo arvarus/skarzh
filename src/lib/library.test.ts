@@ -15,6 +15,7 @@ import {
   createCluster,
   DEFAULT_MAX_DISTANCE,
   DEFAULT_SIMILARITY_LEVEL,
+  deleteImages,
   dissolveCluster,
   getClusterMembers,
   getDuplicateGroups,
@@ -25,6 +26,7 @@ import {
   getScanStatus,
   listImageIds,
   listImages,
+  MAX_DELETED_IMAGES,
   MAX_REMOVED_IMAGES,
   onScanFailed,
   onScanFinished,
@@ -301,6 +303,26 @@ describe("command wrappers", () => {
     invokeMock.mockRejectedValue(backendError("invalid_argument"));
     const other = await restoreRemoval(0).catch((e: unknown) => e);
     expect((other as AppFailure).code).toBe("invalid_argument");
+  });
+
+  it("the delete wrapper calls library_delete with ids only and gives the result as it is", async () => {
+    const result = {
+      deleted: [4],
+      failed: [{ id: 5, code: "file_in_use" }],
+    };
+    invokeMock.mockResolvedValue(result);
+    expect(await deleteImages([4, 5])).toEqual(result);
+    expect(invokeMock).toHaveBeenLastCalledWith("library_delete", {
+      ids: [4, 5],
+    });
+    expect(MAX_DELETED_IMAGES).toBe(10_000);
+  });
+
+  it("throws the failure of a delete call as AppFailure with its code", async () => {
+    invokeMock.mockRejectedValue(backendError("delete_cancelled"));
+    const error = await deleteImages([9]).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AppFailure);
+    expect((error as AppFailure).code).toBe("delete_cancelled");
   });
 
   it("the similarity levels are the documented Hamming distances", () => {

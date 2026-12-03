@@ -11,6 +11,8 @@
   import { clusterOf } from "#lib/library-messages.ts";
   import type { Session } from "#lib/session.ts";
   import ClusterActions from "./ClusterActions.svelte";
+  import DeleteActions from "./DeleteActions.svelte";
+  import DeleteNotice from "./DeleteNotice.svelte";
   import ErrorAlert from "./ErrorAlert.svelte";
   import PreviewPanel from "./PreviewPanel.svelte";
   import RemovalNotice from "./RemovalNotice.svelte";
@@ -52,6 +54,20 @@
 
   function dismissNotice(): void {
     view.dismissRemovalNotice();
+    void focusLibrary();
+  }
+
+  // Once files went to the Recycle Bin the panel is gone (or shows the images that stayed): the
+  // keyboard goes back to the library. When nothing moved the selection is as it was and the
+  // dialog gives the focus back to the button that opened it.
+  async function deleteSelected(): Promise<boolean> {
+    const moved = await view.deleteSelection();
+    if (moved) await focusLibrary();
+    return moved;
+  }
+
+  function dismissDeleteNotice(): void {
+    view.dismissDeleteNotice();
     void focusLibrary();
   }
 
@@ -148,7 +164,7 @@
   />
 {/snippet}
 
-<!-- What both side panels offer for the selection: the clusters, then removing it. -->
+<!-- What both side panels offer for the selection: the clusters, removing it, deleting its files. -->
 {#snippet selectionActions(
   cluster: { id: number; name: string | null } | null,
   showSelect: boolean,
@@ -159,6 +175,14 @@
     tooLarge={view.selectionTooLargeToRemove}
     busy={view.commandBusy}
     onRemove={removeSelected}
+  />
+  <DeleteActions
+    count={view.selection.count}
+    steps={view.deleteSteps}
+    progress={view.deleteProgress}
+    busy={view.commandBusy}
+    onDelete={deleteSelected}
+    onStop={() => view.stopDeleting()}
   />
 {/snippet}
 
@@ -245,6 +269,8 @@
     onUndo={() => void undoRemoval()}
     onDismiss={dismissNotice}
   />
+
+  <DeleteNotice outcome={view.deleteOutcome} onDismiss={dismissDeleteNotice} />
 
   {#if total > 0}
     <div class="main">

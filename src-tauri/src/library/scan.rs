@@ -5,8 +5,14 @@
 //! never followed. Other reparse points (OneDrive placeholders for example) are regular files for
 //! this module. A folder or a file that cannot be read is reported as a [`ScanWarning`], never as
 //! an error: the walk goes on.
+//!
+//! The system folders of a drive ([`SYSTEM_FOLDER_NAMES`]: `$RECYCLE.BIN`, `RECYCLER`,
+//! `System Volume Information`, case-insensitive) are never entered below the root, so that an
+//! input folder that is a drive root does not index the files already in the Recycle Bin, and
+//! does not report the folder the user cannot read as a warning.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -19,6 +25,21 @@ use super::CancelToken;
 
 /// Extensions (lower case, without the dot) of the supported formats.
 pub const SUPPORTED_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "tif", "tiff"];
+
+/// Names (compared case-insensitively) of the folders at the root of a drive that belong to the
+/// system: the Recycle Bin (current and old name) and the volume metadata. The scan does not enter
+/// them and `library::deletion` refuses any file below one.
+pub const SYSTEM_FOLDER_NAMES: [&str; 3] =
+    ["$RECYCLE.BIN", "RECYCLER", "System Volume Information"];
+
+/// Tells whether a file or folder name is one of the [`SYSTEM_FOLDER_NAMES`] (case-insensitive).
+pub fn is_system_folder_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        SYSTEM_FOLDER_NAMES
+            .iter()
+            .any(|system| system.eq_ignore_ascii_case(name))
+    })
+}
 
 /// How often (in files found) the walk reports its progress.
 const PROGRESS_EVERY: u64 = 256;
@@ -162,8 +183,13 @@ pub fn scan_inputs(
             .follow_links(false)
             .sort_by_file_name()
             .into_iter()
-            // The root is the user's choice, even when it is a link; below it, links are skipped.
-            .filter_entry(|entry| entry.depth() == 0 || !entry.file_type().is_symlink());
+            // The root is the user's choice, even when it is a link (or named like a system
+            // folder); below it, links and the system folders of a drive are skipped.
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !(entry.file_type().is_symlink()
+                        || entry.file_type().is_dir() && is_system_folder_name(entry.file_name()))
+            });
         for entry in walker {
             if cancel.is_cancelled() {
                 report.cancelled = true;
@@ -352,6 +378,66 @@ mod tests {
         );
         let json = serde_json::to_value(&report.warnings[0]).unwrap();
         assert_eq!(json["code"], "input_missing");
+    }
+
+    #[test]
+    fn the_system_folders_of_a_drive_are_not_entered_but_ordinary_folders_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in [
+            "a.jpg",
+            "Recycle/b.jpg",
+            "$RECYCLE.BIN/S-1-5-21/$R1234.jpg",
+            "$recycle.bin/c.jpg",
+            "RECYCLER/d.jpg",
+            "System Volume Information/e.jpg",
+            "SYSTEM VOLUME INFORMATION/f.jpg",
+            // Below an ordinary folder too.
+            "sub/$RECYCLE.BIN/g.jpg",
+            "sub/h.jpg",
+            // Similar names are ordinary folders.
+            "$RECYCLE.BIN.old/i.jpg",
+            "System Volume/j.jpg",
+        ] {
+            touch(&root.join(name));
+        }
+        // A file that merely has such a name is not a folder: it is not an image anyway, but the
+        // rule is about directories only.
+        touch(&root.join("RECYCLER.jpg"));
+
+        let report = scan(&[root.to_path_buf()]);
+        assert_eq!(
+            names(&report, root),
+            [
+                "$RECYCLE.BIN.old/i.jpg",
+                "RECYCLER.jpg",
+                "Recycle/b.jpg",
+                "System Volume/j.jpg",
+                "a.jpg",
+                "sub/h.jpg"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn an_input_folder_named_like_a_system_folder_is_the_users_choice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("$RECYCLE.BIN");
+        touch(&root.join("a.jpg"));
+        touch(&root.join("sub/b.jpg"));
+        let report = scan(std::slice::from_ref(&root));
+        assert_eq!(names(&report, &root), ["a.jpg", "sub/b.jpg"]);
+    }
+
+    #[test]
+    fn is_system_folder_name_ignores_case() {
+        assert!(is_system_folder_name(OsStr::new("$Recycle.Bin")));
+        assert!(is_system_folder_name(OsStr::new("recycler")));
+        assert!(is_system_folder_name(OsStr::new(
+            "system volume information"
+        )));
+        assert!(!is_system_folder_name(OsStr::new("recycle")));
     }
 
     #[test]

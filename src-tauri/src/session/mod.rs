@@ -22,7 +22,7 @@
 mod config;
 mod error;
 mod fsutil;
-mod paths;
+pub(crate) mod paths;
 mod store;
 pub mod template;
 mod validation;

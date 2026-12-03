@@ -1684,3 +1684,265 @@ fn a_reset_does_not_deadlock_with_removal_commands_and_they_recreate_nothing() {
         "a command recreated the session"
     );
 }
+
+// --- Moving files to the Recycle Bin --------------------------------------------------------
+
+/// A fake Recycle Bin that takes the file away (as a move does) and, when told, holds its first
+/// call until released: a slow disk, a network share, an antivirus.
+struct SlowTrash {
+    reached: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+    moved: Mutex<Vec<PathBuf>>,
+}
+
+impl SlowTrash {
+    /// A trash that blocks on its first call; `reached` says it is there, `release` lets it go.
+    fn holding() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached_tx, reached) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let trash = Self {
+            reached: Mutex::new(Some(reached_tx)),
+            release: Mutex::new(Some(release_rx)),
+            moved: Mutex::new(Vec::new()),
+        };
+        (trash, reached, release)
+    }
+
+    fn instant() -> Self {
+        Self {
+            reached: Mutex::new(None),
+            release: Mutex::new(None),
+            moved: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn moved(&self) -> Vec<PathBuf> {
+        self.moved.lock().unwrap().clone()
+    }
+}
+
+impl Trash for SlowTrash {
+    fn move_to_trash(&self, path: &Path) -> Result<(), crate::library::recycle_bin::TrashError> {
+        if let Some(reached) = self.reached.lock().unwrap().take() {
+            let _ = reached.send(());
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = release.recv();
+            }
+        }
+        self.moved.lock().unwrap().push(path.to_path_buf());
+        fs::remove_file(path)
+            .map_err(|error| crate::library::recycle_bin::TrashError::Failed(error.to_string()))
+    }
+}
+
+fn inputs_of(fixture: &Fixture) -> Vec<PathBuf> {
+    fixture.config().input_folders
+}
+
+#[test]
+fn deleting_moves_the_files_and_every_sort_and_the_similarity_cache_follow() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let inputs = inputs_of(&fixture);
+    assert_eq!(similar_names(&fixture, 0, 100, None), SIMILAR_ORDER);
+    assert_eq!(similar_names(&fixture, 0, 100, Some(0)), SIMILAR_ORDER);
+    let generation = fixture.job.similarity().generation();
+    let epoch = fixture.job.similarity().epoch();
+    let gone = ids_named(&fixture, &["img000.jpg", "aa-broken.jpg"]);
+    // A cluster of one deleted image and one that stays; a preview exists.
+    let pair = ids_named(&fixture, &["img000.jpg", "img001.jpg"]);
+    cluster_create_in(&fixture.job, &dirs, &pair).unwrap();
+    let preview = preview_in(&fixture.job, &dirs, gone[0]).unwrap();
+
+    let trash = SlowTrash::instant();
+    let answer = delete_in(&fixture.job, &dirs, &inputs, &gone, &trash).unwrap();
+
+    assert_eq!(answer.deleted, gone);
+    assert!(answer.failed.is_empty());
+    assert_eq!(trash.moved().len(), 2);
+    assert!(
+        !fixture
+            .tmp
+            .path()
+            .join("photos")
+            .join("img000.jpg")
+            .exists()
+    );
+    assert!(!Path::new(&preview).exists());
+    assert!(fixture.job.similarity().generation() > generation);
+    assert_eq!(fixture.job.similarity().epoch(), epoch);
+
+    // The cached orders do not serve the deleted ids; every other read agrees.
+    let expected = [
+        "img001.jpg",
+        "zz-copy-of-img001.jpg",
+        "copy-of-img000.jpg",
+        "img002.jpg",
+    ];
+    assert_eq!(similar_names(&fixture, 0, 100, None), expected);
+    assert_eq!(similar_names(&fixture, 0, 100, Some(0)), expected);
+    for sort in [Sort::Path, Sort::DateTaken, Sort::Cluster] {
+        assert_eq!(names_of(&fixture, sort, None).len(), 4, "{sort:?}");
+    }
+    assert_eq!(stats_in(&fixture.job, &dirs).unwrap().total, 4);
+    for id in &gone {
+        assert!(get_in(&fixture.job, &dirs, *id).unwrap().is_none());
+        assert_eq!(
+            error_code(preview_in(&fixture.job, &dirs, *id)),
+            "image_not_found"
+        );
+    }
+    // The cluster lives on with the image that stayed.
+    let record = get_in(&fixture.job, &dirs, pair[1])
+        .unwrap()
+        .unwrap()
+        .record;
+    let members = cluster_members_in(&fixture.job, &dirs, record.cluster_id.unwrap()).unwrap();
+    assert_eq!(members.images.len(), 1);
+}
+
+#[test]
+fn an_undo_of_a_removal_does_not_bring_a_deleted_image_back() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let inputs = inputs_of(&fixture);
+    let removed_ids = ids_named(&fixture, &["img000.jpg", "img001.jpg"]);
+    let ids = ids_named(&fixture, &["img001.jpg", "img002.jpg"]);
+    let removed = remove_in(&fixture.job, &dirs, &removed_ids).unwrap();
+    // A removed image can not be deleted (the user does not see it), a visible one can.
+    let trash = SlowTrash::instant();
+    let answer = delete_in(&fixture.job, &dirs, &inputs, &ids, &trash).unwrap();
+    assert_eq!(answer.deleted, [ids[1]]);
+    assert_eq!(answer.failed.len(), 1);
+    assert_eq!(answer.failed[0].code, "image_not_found");
+    assert_eq!(trash.moved().len(), 1);
+
+    let restored = restore_in(&fixture.job, &dirs, removed.removal_id).unwrap();
+    assert_eq!(restored.restored, 2);
+    assert!(
+        !names_of(&fixture, Sort::Path, None).contains(&"img002.jpg".to_string()),
+        "the deleted image stayed deleted"
+    );
+    assert_eq!(names_of(&fixture, Sort::Path, None).len(), 5);
+}
+
+#[test]
+fn deleting_checks_its_arguments_and_a_call_that_moved_nothing_bumps_nothing() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let inputs = inputs_of(&fixture);
+    let trash = SlowTrash::instant();
+    let generation = fixture.job.similarity().generation();
+    assert_eq!(
+        error_code(delete_in(&fixture.job, &dirs, &inputs, &[], &trash)),
+        "invalid_argument"
+    );
+    // Unknown ids are a per-image answer.
+    let answer = delete_in(&fixture.job, &dirs, &inputs, &[9999], &trash).unwrap();
+    assert_eq!(answer.failed[0].code, "image_not_found");
+    assert_eq!(fixture.job.similarity().generation(), generation);
+    assert!(trash.moved().is_empty());
+}
+
+#[test]
+fn a_reset_does_not_wait_for_a_file_that_is_slow_to_move() {
+    let (fixture, ids) = scanned(3);
+    let (trash, reached, release) = SlowTrash::holding();
+    let trash = Arc::new(trash);
+    let (job, dirs, inputs) = (fixture.job.clone(), fixture.dirs(), inputs_of(&fixture));
+    let call = thread::spawn({
+        let trash = trash.clone();
+        let ids = ids.clone();
+        move || delete_in(&job, &dirs, &inputs, &ids, &*trash)
+    });
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // The queries and the reset do not wait for the move that is stuck.
+    let queries = within_five_seconds({
+        let (job, dirs) = (fixture.job.clone(), fixture.dirs());
+        move || {
+            (
+                stats_in(&job, &dirs).map(|counts| counts.total),
+                list_in(&job, &dirs, Sort::Path, 0, 10, None).map(|views| views.len()),
+            )
+        }
+    });
+    let reset = within_five_seconds({
+        let (session, job) = (fixture.session.clone(), fixture.job.clone());
+        move || reset_session(&session, &job, Duration::from_secs(10))
+    });
+    // Let it go in any case, so that a failure does not leave a thread stuck.
+    release.send(()).unwrap();
+
+    let queries = queries.expect("a query waited for the file that was moving");
+    assert_eq!(queries.0, Ok(3));
+    assert_eq!(queries.1, Ok(3));
+    assert_eq!(
+        reset.expect("the reset waited for the file that was moving"),
+        Ok(())
+    );
+    // The call ends as cancelled: no file is started after the reset, nothing is recreated.
+    assert_eq!(error_code(call.join().unwrap()), "delete_cancelled");
+    assert_eq!(trash.moved().len(), 1);
+    assert!(!fixture.session_dir().exists(), "nothing was recreated");
+}
+
+#[test]
+fn a_call_that_ends_after_a_reset_and_a_new_session_leaves_the_new_one_alone() {
+    let (fixture, ids) = scanned(2);
+    let (trash, reached, release) = SlowTrash::holding();
+    let trash = Arc::new(trash);
+    let (job, dirs, inputs) = (fixture.job.clone(), fixture.dirs(), inputs_of(&fixture));
+    let call = thread::spawn({
+        let trash = trash.clone();
+        let first = ids[..1].to_vec();
+        move || delete_in(&job, &dirs, &inputs, &first, &*trash)
+    });
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(10)).unwrap();
+    // A new session over the folder is already scanned when the old call ends.
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    let dirs = fixture.dirs();
+    let listed = |fixture: &Fixture, dirs: &Dirs| -> Vec<i64> {
+        list_in(&fixture.job, dirs, Sort::Path, 0, 100, None)
+            .unwrap()
+            .iter()
+            .map(|view| view.record.id)
+            .collect()
+    };
+    let before = listed(&fixture, &dirs);
+    let files_before = fs::read_dir(&dirs.thumbnails).unwrap().count();
+    release.send(()).unwrap();
+
+    assert_eq!(error_code(call.join().unwrap()), "delete_cancelled");
+    // The file the old call moved is in the (fake) bin, and the new index and its files stand.
+    assert_eq!(trash.moved().len(), 1);
+    let after = listed(&fixture, &dirs);
+    assert_eq!(after, before);
+    assert_eq!(
+        fs::read_dir(&dirs.thumbnails).unwrap().count(),
+        files_before
+    );
+    assert!(!dirs.previews.exists());
+}
+
+#[test]
+fn deleting_next_to_a_scan_and_after_a_reset_creates_nothing() {
+    let (fixture, ids) = scanned(6);
+    let trash = SlowTrash::instant();
+    let inputs = inputs_of(&fixture);
+    // A scan runs while the call works (an unchanged library: it only reads).
+    fixture.start().unwrap();
+    let answer = delete_in(&fixture.job, &fixture.dirs(), &inputs, &ids[..3], &trash).unwrap();
+    assert_eq!(answer.deleted.len() + answer.failed.len(), 3);
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(10)).unwrap();
+    assert!(!fixture.session_dir().exists());
+    // After a reset the same call finds no image and creates nothing.
+    let answer = delete_in(&fixture.job, &fixture.dirs(), &inputs, &ids[3..], &trash).unwrap();
+    assert!(answer.deleted.is_empty());
+    assert!(!fixture.session_dir().exists());
+}

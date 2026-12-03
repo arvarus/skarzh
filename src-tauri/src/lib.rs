@@ -120,6 +120,7 @@ pub fn run() {
             library_commands::cluster_members,
             library_commands::library_remove,
             library_commands::library_restore,
+            library_commands::library_delete,
             library_commands::duplicate_groups
         ])
         .run(tauri::generate_context!())

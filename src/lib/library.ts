@@ -128,6 +128,12 @@ export const MAX_CLUSTER_NAME_LENGTH = 80;
 export const MAX_REMOVED_IMAGES = 100_000;
 
 /**
+ * The most images one `library_delete` call takes (each file is a trip to the shell): a bigger
+ * selection is sent in several calls, one after the other (`LibraryView.deleteSelection`).
+ */
+export const MAX_DELETED_IMAGES = 10_000;
+
+/**
  * Order of {@link listImages}: by path, by date taken (oldest first, undated last), by
  * similarity (near-duplicate images next to each other, see {@link SimilarityLevel}), or by
  * cluster (the clusters in the order they were made, their images by path, then the images that
@@ -350,6 +356,33 @@ export function restoreRemoval(
   return invokeCommand<{ restored: number }>("library_restore", {
     removalId,
   });
+}
+
+/** An image `library_delete` left untouched, and why (an error code of the README). */
+export interface DeleteFailure {
+  id: number;
+  /** `image_not_found`, `file_not_found`, `outside_input_folders`, `not_a_regular_file`, ... */
+  code: string;
+}
+
+/** What `library_delete` answers, both lists in the order of the ids given (each id once). */
+export interface DeleteResult {
+  /** The images whose file is in the Recycle Bin: they are no longer in the library. */
+  deleted: number[];
+  /** The images that stayed exactly as they were. */
+  failed: DeleteFailure[];
+}
+
+/**
+ * Moves the files of these images to the **Windows Recycle Bin** (`MAX_DELETED_IMAGES` at most
+ * per call, none or more fails with `invalid_argument`) and removes the images from the library.
+ * Never a permanent delete, and the only call that changes a user file. An image that could not
+ * be moved is in `failed` and untouched; the call itself fails only as a whole (`no_session`, an
+ * index code, `delete_cancelled` when a session reset began meanwhile: the files already moved
+ * are in the bin). It takes a while (one trip to the shell per file).
+ */
+export function deleteImages(ids: number[]): Promise<DeleteResult> {
+  return invokeCommand<DeleteResult>("library_delete", { ids });
 }
 
 /**
