@@ -14,6 +14,7 @@
   import DeleteActions from "./DeleteActions.svelte";
   import DeleteNotice from "./DeleteNotice.svelte";
   import ErrorAlert from "./ErrorAlert.svelte";
+  import IdenticalImages from "./IdenticalImages.svelte";
   import PreviewPanel from "./PreviewPanel.svelte";
   import RemovalNotice from "./RemovalNotice.svelte";
   import RemoveActions from "./RemoveActions.svelte";
@@ -81,6 +82,9 @@
 
   // The large preview follows the selected image (once its record is loaded).
   $effect(() => view.preview.follow(view.previewTarget));
+
+  // So do the images that are byte for byte the same file (single selection only).
+  $effect(() => view.identical.follow(view.identicalTarget));
 
   // The neighbours of the image in the full screen view are preloaded (the viewer decides which).
   $effect(() => viewer.syncPreload());
@@ -314,6 +318,7 @@
           onRetry={() => view.preview.retry()}
         >
           {#if view.selectedRecord}
+            <IdenticalImages identical={view.identical.state} />
             {@render selectionActions(clusterOf(view.selectedRecord), true)}
           {/if}
         </PreviewPanel>

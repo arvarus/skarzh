@@ -20,6 +20,7 @@ import {
   getClusterMembers,
   getDuplicateGroups,
   getImage,
+  getIdenticalImages,
   getImagePosition,
   getLibraryStats,
   getPreview,
@@ -27,6 +28,7 @@ import {
   listImageIds,
   listImages,
   MAX_DELETED_IMAGES,
+  MAX_IDENTICAL_IMAGES,
   MAX_REMOVED_IMAGES,
   onScanFailed,
   onScanFinished,
@@ -196,6 +198,23 @@ describe("command wrappers", () => {
     });
     invokeMock.mockResolvedValue(null);
     expect(await getImagePosition(8)).toBeNull();
+  });
+
+  it("getIdenticalImages asks for the other images with the same bytes", async () => {
+    const copies = [{ id: 8, path: "C:\\photos\\copy.jpg" }];
+    invokeMock.mockResolvedValue(copies);
+    expect(await getIdenticalImages(7)).toEqual(copies);
+    expect(invokeMock).toHaveBeenLastCalledWith("library_identical", { id: 7 });
+    invokeMock.mockResolvedValue([]);
+    expect(await getIdenticalImages(9)).toEqual([]);
+    expect(MAX_IDENTICAL_IMAGES).toBe(100);
+  });
+
+  it("getIdenticalImages throws the failure of the backend as an AppFailure", async () => {
+    invokeMock.mockRejectedValue({ code: "index_database", message: "raw" });
+    await expect(getIdenticalImages(7)).rejects.toMatchObject({
+      code: "index_database",
+    });
   });
 
   it("listImageIds asks for a range of the order, with the distance for the similarity sort only", async () => {
