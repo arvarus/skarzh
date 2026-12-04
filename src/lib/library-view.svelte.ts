@@ -62,6 +62,15 @@ export interface DeleteOutcome {
   notTried: number;
 }
 
+/** Whether a deletion left something to explain: images that could not be moved, or a failed call. */
+export function deleteOutcomeHasProblem(
+  outcome: DeleteOutcome | null,
+): outcome is DeleteOutcome {
+  return (
+    outcome !== null && (outcome.failed.length > 0 || outcome.error !== null)
+  );
+}
+
 /** The image the full screen view moves on to when the one shown goes to the Recycle Bin. */
 interface ViewedNeighbour {
   /** Its position in the order once the shown image is gone. */
@@ -675,7 +684,9 @@ export class LibraryView {
     if (this.commandBusy) return Promise.resolve(false);
     const ids = this.#selection.ids();
     if (ids.length === 0) return Promise.resolve(false);
-    return this.#deleteIds(ids, (deleted) => this.#dropRemoved(deleted));
+    return this.#deleteIds(ids, {
+      drop: (deleted) => this.#dropRemoved(deleted),
+    });
   }
 
   /**
@@ -723,18 +734,31 @@ export class LibraryView {
       return Promise.resolve(false);
     }
     const target = this.#neighbourOf(id);
-    return this.#deleteIds(
-      [id],
-      (deleted) => this.#dropViewed(id, target, deleted),
-      true,
-    );
+    return this.#deleteIds([id], {
+      drop: (deleted) => this.#dropViewed(id, target, deleted),
+      // After the library was read again (which forgot what was read of the clusters): is the
+      // image now shown a whole cluster?
+      settled: () => this.#probeWhole(),
+      fromViewer: true,
+    });
   }
 
-  /** What `deleteSelection` and `deleteViewedImage` share; `drop` takes the moved images out. */
+  /**
+   * What `deleteSelection` and `deleteViewedImage` share: `drop` takes the moved images out of
+   * the selection, `settled` (optional) runs once the library was read again after a call that
+   * moved something.
+   */
   async #deleteIds(
     ids: number[],
-    drop: (deleted: number[]) => void,
-    fromViewer = false,
+    {
+      drop,
+      settled,
+      fromViewer = false,
+    }: {
+      drop: (deleted: number[]) => void;
+      settled?: () => void;
+      fromViewer?: boolean;
+    },
   ): Promise<boolean> {
     // Numbers the action: a range read asked before it is not applied after it.
     this.#touch();
@@ -779,6 +803,7 @@ export class LibraryView {
         this.#forgetClusters();
         await this.refreshStats(true);
         if (this.#destroyed) return false;
+        if (result.deleted.length > 0) settled?.();
       }
       const outcome: DeleteOutcome = {
         requested: ids.length,
@@ -924,6 +949,8 @@ export class LibraryView {
    * selection is no longer a cluster as such and the failure of a cluster command is forgotten.
    */
   #touch(): number {
+    // What a deletion from the full screen view said belongs to the image shown then.
+    this.#viewerOutcome = null;
     this.#wholeCluster = null;
     this.clusterError = null;
     this.removalFailure = null;
@@ -994,7 +1021,11 @@ export class LibraryView {
     // The position is the one the neighbour has once `id` is gone; the pages say where it is
     // until they are read again.
     this.#setFocus(target.position, target.record);
-    this.#probeWhole();
+    // The pages still hold the list from before the move, in which the neighbour is one place too
+    // far (or, for the previous image, right): outdated, they stop telling where it is, so the
+    // position it has now (`#knownPosition`) is the one shown at once, and the pages are read
+    // again (the old ones keep being served meanwhile: no skeleton).
+    this.pages.invalidate();
   }
 
   /**

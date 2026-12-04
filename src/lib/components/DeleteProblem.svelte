@@ -1,7 +1,10 @@
 <script lang="ts">
   import { errorMessage } from "#lib/errors.ts";
   import { t, tn } from "#lib/i18n/index.ts";
-  import type { DeleteOutcome } from "#lib/library-view.svelte.ts";
+  import {
+    deleteOutcomeHasProblem,
+    type DeleteOutcome,
+  } from "#lib/library-view.svelte.ts";
 
   let { outcome }: { outcome: DeleteOutcome | null } = $props();
 
@@ -13,10 +16,9 @@
   const missingFiles = $derived(
     outcome?.failed.some((reason) => reason.code === "file_not_found") ?? false,
   );
-  const hasProblem = $derived(failedTotal > 0 || outcome?.error != null);
 </script>
 
-{#if outcome && hasProblem}
+{#if deleteOutcomeHasProblem(outcome)}
   <div class="alert" role="alert">
     {#if outcome.error}
       <strong>{t("delete.error.title")}</strong>
@@ -44,8 +46,11 @@
 {/if}
 
 <style>
+  /* The whole width of its container: a line of its own in the wrapping row of the notice, the
+     width of the footer in the column of the full screen view. */
   .alert {
-    flex: 1 0 100%;
+    box-sizing: border-box;
+    width: 100%;
     display: flex;
     flex-direction: column;
     gap: 2px;

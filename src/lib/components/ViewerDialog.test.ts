@@ -346,14 +346,33 @@ describe("moving the image to the Recycle Bin", () => {
     await waitFor(() => expect(dialog()).toHaveFocus());
   });
 
-  it("keeps the focus on the button when nothing was moved", async () => {
+  it("puts the focus on the view itself, not on a button, when nothing was moved", async () => {
     renderViewer({ onDelete: async () => false });
-    deleteButton().focus();
+    // The opener is a control a held Enter would press.
+    const close = screen.getByRole("button", {
+      name: "Close the full screen view",
+    });
+    close.focus();
     await fireEvent.click(deleteButton());
     await fireEvent.click(confirmButton());
 
     await waitFor(() => expect(question()).toBeNull());
-    expect(deleteButton()).toHaveFocus();
+    await waitFor(() => expect(dialog()).toHaveFocus());
+    expect(close).not.toHaveFocus();
+  });
+
+  it("asks the backend once even when confirmed twice in a row", async () => {
+    let finish: (moved: boolean) => void = () => {};
+    const { onDelete } = renderViewer({
+      onDelete: () => new Promise((resolve) => (finish = resolve)),
+    });
+    await fireEvent.click(deleteButton());
+    const confirm = confirmButton();
+    await fireEvent.click(confirm);
+    await fireEvent.click(confirm);
+    expect(onDelete).toHaveBeenCalledOnce();
+    finish(true);
+    await waitFor(() => expect(question()).toBeNull());
   });
 
   it("disables the confirmation while the move runs", async () => {
@@ -425,6 +444,22 @@ describe("moving the image to the Recycle Bin", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(onDismissDelete).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the keyboard in the view when the alert is dismissed (its button goes away)", async () => {
+    const { onDismissDelete, rerender } = renderViewer({
+      deleteOutcome: outcome({ failed: [{ code: "file_in_use", count: 1 }] }),
+    });
+    const dismiss = screen.getByRole("button", { name: "Dismiss" });
+    dismiss.focus();
+
+    await fireEvent.click(dismiss);
+    expect(onDismissDelete).toHaveBeenCalledOnce();
+    // The owner forgets the outcome: the button leaves the page.
+    await rerender({ deleteOutcome: null });
+
+    expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
+    await waitFor(() => expect(dialog()).toHaveFocus());
   });
 
   it("shows a failed call by its code, never the backend text", () => {

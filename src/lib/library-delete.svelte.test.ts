@@ -41,8 +41,12 @@ let failCall: { index: number; code: string; movedBefore: number } | null =
 /** The removals of the session by number, as the backend keeps them for the Undo. */
 let removals = new Map<number, number[]>();
 let nextRemoval = 1;
+/** The cluster of an image (by id), as the fake backend reports it. */
+let clustered = new Map<number, number>();
 
 const sizeOf = (id: number) => 1000 + id;
+const recordOf = (id: number) =>
+  imageRecord(id, { size: sizeOf(id), clusterId: clustered.get(id) ?? null });
 const visible = () => {
   const ids: number[] = [];
   for (let id = 0; id < all; id++) if (!hidden.has(id)) ids.push(id);
@@ -87,25 +91,25 @@ beforeEach(() => {
   failCall = null;
   removals = new Map();
   nextRemoval = 1;
+  clustered = new Map();
   routeInvoke(invokeMock, {
     scan_status: () => ({ state: "idle" }),
     scan_start: () => undefined,
-    library_stats: () => ({
-      total: visible().length,
-      failed: 0,
-      hashed: visible().length,
-    }),
+    library_stats: () =>
+      maybeHeld("library_stats", () => ({
+        total: visible().length,
+        failed: 0,
+        hashed: visible().length,
+      })),
     library_list: (args) => {
       const { offset, limit } = args as { offset: number; limit: number };
       return visible()
         .slice(offset, offset + limit)
-        .map((id) => imageRecord(id, { size: sizeOf(id) }));
+        .map((id) => recordOf(id));
     },
     library_get: (args) => {
       const { id } = args as { id: number };
-      return visible().includes(id)
-        ? imageRecord(id, { size: sizeOf(id) })
-        : null;
+      return visible().includes(id) ? recordOf(id) : null;
     },
     library_position: (args) => {
       const { id } = args as { id: number };
@@ -172,8 +176,13 @@ beforeEach(() => {
       });
     },
     cluster_create: () => ({ id: 1, name: null, size: 2 }),
-    cluster_members: () => {
-      throw backendError("cluster_not_found");
+    cluster_members: (args) => {
+      const { id } = args as { id: number };
+      const images = visible()
+        .filter((image) => clustered.get(image) === id)
+        .map((image) => ({ id: image, size: sizeOf(image) }));
+      if (images.length === 0) throw backendError("cluster_not_found");
+      return { cluster: { id, name: null, size: images.length }, images };
     },
   });
 });
@@ -981,6 +990,72 @@ describe("moving the image of the full screen view to the Recycle Bin", () => {
     expect(view.selectedRecord?.id).toBe(7);
     expect(view.selectedIndex).toBe(6);
     expect(view.viewer.open).toBe(true);
+    view.destroy();
+  });
+
+  it("does not mark the selection as a cluster when the image it moves on to is only part of one", async () => {
+    clustered.set(7, 5);
+    clustered.set(8, 5);
+    const view = await viewing(6);
+    expect(view.selectionCluster).toBeNull();
+
+    expect(await view.deleteViewedImage(6)).toBe(true);
+    await settle();
+
+    expect(view.selectedRecord?.id).toBe(7);
+    // Image 7 is one of the two images of cluster 5: not the whole cluster.
+    expect(view.selectionCluster).toBeNull();
+  });
+
+  it("marks the selection as a cluster when the image it moves on to is all of one", async () => {
+    clustered.set(7, 5);
+    const view = await viewing(6);
+
+    expect(await view.deleteViewedImage(6)).toBe(true);
+    await settle();
+
+    expect(view.selectedRecord?.id).toBe(7);
+    expect(view.selectionCluster).toMatchObject({ id: 5, size: 1 });
+    view.destroy();
+  });
+
+  it("shows the right position at once, before the library is read again", async () => {
+    const view = await viewing(6);
+    holding.add("library_stats");
+    const deleting = view.deleteViewedImage(6);
+    await settle();
+    // The files moved, the count is still the old one: the next image is already at 7 of 100.
+    expect(view.total).toBe(100);
+    expect(view.selectedRecord?.id).toBe(7);
+    expect(view.selectedIndex).toBe(6);
+    expect(view.viewer.position).toBe(7);
+    expect(view.viewer.open).toBe(true);
+
+    release("library_stats");
+    expect(await deleting).toBe(true);
+    await settle();
+    expect(view.selectedIndex).toBe(6);
+    expect(view.viewer.position).toBe(7);
+    expect(view.total).toBe(99);
+    view.destroy();
+  });
+
+  it("does not show the outcome again when the view comes back to the image it was about", async () => {
+    cannotMove.set(6, "file_not_found");
+    const view = await viewing(6);
+    await view.deleteViewedImage(6);
+    await settle();
+    expect(view.viewerDeleteOutcome).not.toBeNull();
+
+    view.viewer.next();
+    await settle();
+    view.viewer.previous();
+    await settle();
+
+    expect(view.selectedRecord?.id).toBe(6);
+    expect(view.viewerDeleteOutcome).toBeNull();
+    // The screen's notice is unchanged.
+    expect(view.deleteOutcome).toMatchObject({ moved: 0 });
     view.destroy();
   });
 

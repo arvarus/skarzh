@@ -3,7 +3,10 @@
   import { t, tn } from "#lib/i18n/index.ts";
   import type { PreviewState } from "#lib/image-preview.svelte.ts";
   import type { ImageRecord } from "#lib/library.ts";
-  import type { DeleteOutcome } from "#lib/library-view.svelte.ts";
+  import {
+    deleteOutcomeHasProblem,
+    type DeleteOutcome,
+  } from "#lib/library-view.svelte.ts";
   import {
     fileName,
     imageErrorKey,
@@ -67,10 +70,7 @@
   let askedBy = $state<"key" | "button">("button");
 
   const name = $derived(record ? fileName(record.path) : "");
-  const deleteProblem = $derived(
-    deleteOutcome !== null &&
-      (deleteOutcome.failed.length > 0 || deleteOutcome.error !== null),
-  );
+  const deleteProblem = $derived(deleteOutcomeHasProblem(deleteOutcome));
 
   // What the browser did with the URLs: an image shows once loaded, a failed one is given up.
   let loadedUrl = $state<string | null>(null);
@@ -152,21 +152,31 @@
     confirming = true;
   }
 
+  // The keyboard goes back to this dialog, not to a button (the confirmation's cleanup gives it
+  // to the opener, which may be Close or Next): a held Enter must press nothing.
+  async function focusDialog(): Promise<void> {
+    await tick();
+    if (dialog?.isConnected && dialog.open) dialog.focus();
+  }
+
   async function confirmDelete(): Promise<void> {
+    if (deleting) return;
     deleting = true;
-    let moved: boolean;
     try {
-      moved = await onDelete(askedId);
+      await onDelete(askedId);
     } finally {
       deleting = false;
       confirming = false;
     }
-    // Another image is shown (this view stays): the keyboard stays here, on the dialog and not on
-    // a button, so that a held key presses nothing. When the view closed, the screen moves it.
-    if (moved) {
-      await tick();
-      if (dialog?.isConnected && dialog.open) dialog.focus();
-    }
+    // Moved (another image is shown) or not (it failed, or was refused): the view stays, and so
+    // does its keyboard. When the view closed, the screen moves the focus.
+    await focusDialog();
+  }
+
+  // The button goes away with the alert: the keyboard stays in the view.
+  function dismissDelete(): void {
+    onDismissDelete();
+    void focusDialog();
   }
 
   // The ends are marked `aria-disabled`, not `disabled`, so that a button that has the focus keeps it.
@@ -316,7 +326,7 @@
     </div>
     {#if deleteProblem}
       <DeleteProblem outcome={deleteOutcome} />
-      <button type="button" onclick={onDismissDelete}>
+      <button type="button" onclick={dismissDelete}>
         {t("delete.dismiss")}
       </button>
     {/if}
