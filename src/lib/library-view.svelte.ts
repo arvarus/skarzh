@@ -1,4 +1,8 @@
 import { ImagePages, type ImagePagesOptions } from "./image-pages.svelte";
+import {
+  IdenticalImages,
+  type IdenticalImagesOptions,
+} from "./identical-images.svelte";
 import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
 import { ImageSelection, type SelectedImages } from "./image-selection.svelte";
 import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
@@ -92,6 +96,7 @@ type RangeRead =
 export interface LibraryViewOptions {
   pages?: ImagePagesOptions;
   preview?: ImagePreviewOptions;
+  identical?: IdenticalImagesOptions;
   viewer?: ImageViewerOptions;
   /** Minimum time between two readings of the number of images while a scan runs. */
   statsRefreshMs?: number;
@@ -205,6 +210,12 @@ function refOf(record: ImageRecord): ImageRef {
  * `dismissDeleteNotice()` or the next deletion. The Undo of a removal is not touched: the backend
  * simply restores fewer images when some were deleted since.
  *
+ * **Identical images**: `identical` (`IdenticalImages`, which the screen keeps pointed at
+ * `identicalTarget`, the single selected image) holds the other images with exactly the same
+ * bytes. It is read again whenever the library is (`refreshStats` with a changed count or
+ * `force`: the end of a scan, which fills the hashes, a removal, a deletion, an undo), so a
+ * removed copy leaves the list and a restored one comes back.
+ *
  * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
  * level is kept for the life of the screen. Changing the sort, or the level while the sort is
  * `similarity`, drops the pages, the selection and the scroll position.
@@ -213,6 +224,7 @@ export class LibraryView {
   readonly scan: ScanState;
   readonly pages: ImagePages;
   readonly preview: ImagePreview;
+  readonly identical: IdenticalImages;
   readonly viewer: ImageViewer;
 
   stats = $state.raw<LibraryStats | null>(null);
@@ -319,6 +331,7 @@ export class LibraryView {
   constructor(options: LibraryViewOptions = {}) {
     this.pages = new ImagePages(options.pages);
     this.preview = new ImagePreview(options.preview);
+    this.identical = new IdenticalImages(options.identical);
     this.viewer = new ImageViewer(
       {
         total: () => this.total,
@@ -438,6 +451,16 @@ export class LibraryView {
     if (this.isMultiple) return null;
     const record = this.selectedRecord;
     return record && !record.error ? record.id : null;
+  }
+
+  /**
+   * The id of the image whose identical copies are wanted: the selected one, unless several
+   * images are selected or its record is not loaded yet. Unlike `previewTarget` an image the scan
+   * could not process counts: the copies are found by the bytes of the file.
+   */
+  get identicalTarget(): number | null {
+    if (this.isMultiple) return null;
+    return this.selectedRecord?.id ?? null;
   }
 
   /**
@@ -872,6 +895,7 @@ export class LibraryView {
     this.#refreshStatsThrottled.cancel();
     this.scan.destroy();
     this.preview.destroy();
+    this.identical.destroy();
     this.viewer.destroy();
   }
 
@@ -903,6 +927,8 @@ export class LibraryView {
         this.pages.invalidate();
         this.#forgetClusters();
         this.#wantLookup();
+        // The copies of the selected image may have come or gone, or just been hashed.
+        this.identical.refresh();
         // Images only leave the index at the end of a scan; a smaller library says it too.
         if (force || stats.total < before) this.#wantPrune();
       } else if (this.#pruneGaveUp) {

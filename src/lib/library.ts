@@ -285,6 +285,26 @@ export function getImagePosition(
   });
 }
 
+/** The most images `library_identical` lists: the backend cuts the answer there, silently. */
+export const MAX_IDENTICAL_IMAGES = 100;
+
+/** An image that is byte for byte the same file content as another (`library_identical`). */
+export interface IdenticalImage {
+  id: number;
+  /** Path of the file. */
+  path: string;
+}
+
+/**
+ * The other images of the library whose file holds exactly the same bytes as image `id`, ordered
+ * by path (at most {@link MAX_IDENTICAL_IMAGES}, cut without a sign). Empty when there is none,
+ * when the image is unknown or removed, and while its content has not been hashed yet (the scan
+ * does it, an index from an older version gets its hashes at the next scan).
+ */
+export function getIdenticalImages(id: number): Promise<IdenticalImage[]> {
+  return invokeCommand<IdenticalImage[]>("library_identical", { id });
+}
+
 /**
  * Makes one new cluster of the images with these ids (`MAX_CLUSTER_IMAGES` at most): images that
  * were in another cluster move, and a cluster left without images disappears. Ids the library no

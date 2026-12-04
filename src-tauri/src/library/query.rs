@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::LibraryError;
 use super::hash::{self, DEFAULT_MAX_DISTANCE};
-use super::index::{Counts, ImageRecord, IndexStore, SortKey};
+use super::index::{self, Counts, ImageRecord, IndexStore, SortKey};
 use super::thumbnail;
 
 /// The most images a page may hold; a bigger `limit` is lowered to this.
@@ -112,6 +112,26 @@ impl From<(i64, u64)> for ImageRef {
     }
 }
 
+/// The most copies [`identical`] (and so `library_identical`) returns: an image that has more
+/// byte-identical copies than this is shown the first ones, by path.
+pub const MAX_IDENTICAL: u64 = index::MAX_IDENTICAL;
+
+/// Another image whose file is byte for byte the same as the one asked about: what the panel needs
+/// to name it, `{ id, path }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdenticalImage {
+    pub id: i64,
+    /// The path as the index recorded it.
+    pub path: String,
+}
+
+impl From<(i64, String)> for IdenticalImage {
+    fn from((id, path): (i64, String)) -> Self {
+        Self { id, path }
+    }
+}
+
 pub(super) fn view(record: ImageRecord, thumbnails_dir: &Path) -> ImageView {
     let thumbnail_path = thumbnail_path(thumbnails_dir, record.thumbnail.as_deref());
     let modified_ms = record.mtime_ns.div_euclid(1_000_000);
@@ -189,6 +209,21 @@ pub fn position(cache_dir: &Path, sort: SortKey, id: i64) -> Result<Option<u64>,
         Some(index) => index.position(sort, id),
         None => Ok(None),
     }
+}
+
+/// The **other** visible images that are byte for byte the same file as the image `id` (same
+/// content hash, see [`content_hash`](super::content_hash)), by path then id, at most
+/// [`MAX_IDENTICAL`]. Empty when the image is unknown, removed from the session, has no content
+/// hash yet (a scan has not reached it, or could not read it), or when there is no index.
+pub fn identical(cache_dir: &Path, id: i64) -> Result<Vec<IdenticalImage>, LibraryError> {
+    let Some(index) = IndexStore::open_read_only(cache_dir)? else {
+        return Ok(Vec::new());
+    };
+    Ok(index
+        .identical_to(id, MAX_IDENTICAL)?
+        .into_iter()
+        .map(IdenticalImage::from)
+        .collect())
 }
 
 /// A Hamming distance given by the front end: [`DEFAULT_MAX_DISTANCE`] when absent, 0 to

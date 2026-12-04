@@ -1997,3 +1997,110 @@ describe("moving images to the Recycle Bin", () => {
     });
   });
 });
+
+describe("identical images in the panel", () => {
+  /** The other images with the same bytes, by id. */
+  let copies: Map<number, number[]>;
+  let identicalFailure: unknown;
+  let bus: ReturnType<typeof routeEvents>;
+
+  beforeEach(() => {
+    copies = new Map([
+      [2, [7, 9]],
+      [7, [2, 9]],
+      [3, [4]],
+    ]);
+    identicalFailure = null;
+    bus = routeEvents(listenMock);
+    const backend = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      (command: string, args?: Record<string, unknown>) => {
+        if (command !== "library_identical") return backend(command, args);
+        if (identicalFailure) throw identicalFailure;
+        const { id } = args as { id: number };
+        return (copies.get(id) ?? []).map((other) => ({
+          id: other,
+          path: `C:\\photos\\2024\\img-${other}.jpg`,
+        }));
+      },
+    );
+  });
+
+  const section = () =>
+    screen.queryByRole("region", { name: "Identical images" });
+
+  it("lists the identical images of the selected image, and nothing for one without", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    const region = await screen.findByRole("region", {
+      name: "Identical images",
+    });
+    expect(region).toHaveTextContent("Identical to 2 other images");
+    expect(region).toHaveTextContent("C:\\photos\\2024\\img-7.jpg");
+    expect(region).toHaveTextContent("C:\\photos\\2024\\img-9.jpg");
+    // It is in the side panel, and offers no action.
+    expect(screen.getByRole("complementary")).toContainElement(region);
+    expect(within(region).queryByRole("button")).toBeNull();
+
+    await fireEvent.click(cell(5));
+    await large("img-5.jpg");
+    await waitFor(() => expect(section()).toBeNull());
+  });
+
+  it("follows the selection, and shows nothing for several images", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(3));
+    expect(
+      await screen.findByRole("region", { name: "Identical images" }),
+    ).toHaveTextContent("Identical to 1 other image");
+
+    await fireEvent.click(cell(2));
+    await waitFor(() => expect(section()).toHaveTextContent("2 other images"));
+
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("complementary", { name: "Selected images" });
+    expect(section()).toBeNull();
+    expect(
+      invokeMock.mock.calls.filter(([c]) => c === "library_identical"),
+    ).toHaveLength(2);
+  });
+
+  it("reads the copies again when a scan ends", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await large("img-5.jpg");
+    expect(section()).toBeNull();
+
+    // The scan filled the hashes: the image has a copy now.
+    copies.set(5, [8]);
+    bus.emit("scan://finished", {
+      found: TOTAL,
+      new: 0,
+      updated: 0,
+      unchanged: TOTAL,
+      removed: 0,
+      failed: 0,
+      cancelled: false,
+      thumbnailsWritten: 0,
+      warnings: [],
+    });
+    expect(
+      await screen.findByRole("region", { name: "Identical images" }),
+    ).toHaveTextContent("Identical to 1 other image");
+  });
+
+  it("is quiet when the copies cannot be read: no alert, the panel is as without the feature", async () => {
+    identicalFailure = backendError("index_database", "raw text");
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await large("img-2.jpg");
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.some(([c]) => c === "library_identical"),
+      ).toBe(true),
+    );
+    expect(section()).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("complementary")).not.toHaveTextContent("raw text");
+  });
+});

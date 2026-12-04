@@ -203,6 +203,16 @@ export const en = {
     "The preview could not be created. Check that the photo is still there and that the application data folder is accessible.",
   "panel.details": "Image details",
 
+  // Images with exactly the same bytes as the selected one (information only)
+  "identical.section": "Identical images",
+  "identical.summary": {
+    one: "Identical to {count} other image",
+    other: "Identical to {count} other images",
+  },
+  "identical.summary.atLeast": "Identical to at least {count} other images",
+  "identical.hint":
+    "These files hold exactly the same bytes, whatever their name or folder.",
+
   // Several images selected: summary in the side panel, announcement of the grid
   "selection.count": {
     one: "{count} image selected",

@@ -22,6 +22,12 @@
 //! The only reads that see them are the ones of the scan pipeline ([`IndexStore::existing`],
 //! [`IndexStore::thumbnail_names`]) and the writes.
 //!
+//! Since schema version 4 every row may carry the SHA-256 of the bytes of its file, `content_hash`
+//! (see [`content_hash`](super::content_hash)): a nullable column, filled by the scan, that
+//! [`IndexStore::identical_to`] reads to find the visible copies that are byte for byte identical.
+//! It is not part of [`ImageData`]: the pipeline writes it with
+//! [`IndexStore::upsert_with_content_hash`] or [`IndexStore::set_content_hash`], and no list needs it.
+//!
 //! An image whose file was moved to the Recycle Bin (see [`deletion`](super::deletion)) is forgotten
 //! for good by [`IndexStore::purge_paths`] (see [`purge`]): its row, its cluster membership and its
 //! exclusion all go, by path.
@@ -47,12 +53,12 @@ pub use exclusions::Removal;
 pub use purge::PurgedRow;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 /// Name of the database file inside the session cache directory.
 pub const INDEX_FILE_NAME: &str = "index.db";
 
 /// Migration `n` upgrades a database from version `n` to version `n + 1`.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     "
     CREATE TABLE images (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,7 +100,15 @@ const MIGRATIONS: [&str; 3] = [
     ) WITHOUT ROWID;
     CREATE INDEX excluded_paths_removal ON excluded_paths (removal);
 ",
+    "
+    ALTER TABLE images ADD COLUMN content_hash TEXT;
+    CREATE INDEX images_content_hash ON images (content_hash);
+",
 ];
+
+/// The most copies [`IndexStore::identical_to`] (and so `library_identical`) returns; a bigger
+/// `limit` is lowered to this.
+pub const MAX_IDENTICAL: u64 = 100;
 
 /// How many ids [`IndexStore::get_many`] puts in one `IN (...)` (far under the SQLite limit of
 /// bound parameters).
@@ -245,6 +259,8 @@ pub struct ExistingRow {
     pub size: u64,
     pub mtime_ns: i64,
     pub thumbnail: Option<String>,
+    /// The row has a content hash (the hash itself is not needed to decide).
+    pub has_content_hash: bool,
 }
 
 /// The index database.
@@ -384,23 +400,25 @@ impl IndexStore {
         }
     }
 
-    /// Inserts the image, or replaces the row with the same path (keeping its id). Returns the id.
+    /// Inserts the image, or replaces the row with the same path (keeping its id), with no content
+    /// hash (see [`upsert_with_content_hash`](Self::upsert_with_content_hash)). Returns the id.
     pub fn upsert(&self, image: &ImageData) -> Result<i64, LibraryError> {
+        self.upsert_with_content_hash(image, None)
+    }
+
+    /// [`upsert`](Self::upsert) with the content hash of the file (64 lower-case hexadecimal
+    /// characters, see [`content_hash`](super::content_hash)): a replaced row **takes** it, `None`
+    /// included, since a row that is recomputed describes another version of the file.
+    pub fn upsert_with_content_hash(
+        &self,
+        image: &ImageData,
+        content_hash: Option<&str>,
+    ) -> Result<i64, LibraryError> {
         let scanned_at = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_default();
         let mut statement = self.conn.prepare_cached(
-            "INSERT INTO images (path, size, mtime_ns, width, height, format, date_taken, \
-                 camera_make, camera_model, orientation, thumbnail, dhash, error, scanned_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
-             ON CONFLICT(path) DO UPDATE SET \
-                 size = excluded.size, mtime_ns = excluded.mtime_ns, width = excluded.width, \
-                 height = excluded.height, format = excluded.format, \
-                 date_taken = excluded.date_taken, camera_make = excluded.camera_make, \
-                 camera_model = excluded.camera_model, orientation = excluded.orientation, \
-                 thumbnail = excluded.thumbnail, dhash = excluded.dhash, \
-                 error = excluded.error, scanned_at = excluded.scanned_at \
-             RETURNING id",
+            "INSERT INTO images (path, size, mtime_ns, width, height, format, date_taken,                  camera_make, camera_model, orientation, thumbnail, dhash, error, scanned_at,                  content_hash)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)              ON CONFLICT(path) DO UPDATE SET                  size = excluded.size, mtime_ns = excluded.mtime_ns, width = excluded.width,                  height = excluded.height, format = excluded.format,                  date_taken = excluded.date_taken, camera_make = excluded.camera_make,                  camera_model = excluded.camera_model, orientation = excluded.orientation,                  thumbnail = excluded.thumbnail, dhash = excluded.dhash,                  error = excluded.error, scanned_at = excluded.scanned_at,                  content_hash = excluded.content_hash              RETURNING id",
         )?;
         let id = statement.query_row(
             params![
@@ -418,10 +436,58 @@ impl IndexStore {
                 image.dhash.map(|hash| hash as i64),
                 image.error,
                 scanned_at,
+                content_hash,
             ],
             |row| row.get(0),
         )?;
         Ok(id)
+    }
+
+    /// Records the content hash of the row at `path`, **only if** that row still has this `size`
+    /// and `mtime_ns` (the file the hash was computed from): the scan uses it to give a hash to a
+    /// row it otherwise keeps as it is. Returns whether a row was updated.
+    pub fn set_content_hash(
+        &self,
+        path: &str,
+        size: u64,
+        mtime_ns: i64,
+        content_hash: &str,
+    ) -> Result<bool, LibraryError> {
+        let mut statement = self.conn.prepare_cached(
+            "UPDATE images SET content_hash = ?1 WHERE path = ?2 AND size = ?3 AND mtime_ns = ?4",
+        )?;
+        Ok(statement.execute(params![content_hash, path, size as i64, mtime_ns])? > 0)
+    }
+
+    /// The `(id, path)` of the **other** visible images whose file has the same content hash as
+    /// the image `id`, by path (case-insensitive) then id, at most `limit` (lowered to
+    /// [`MAX_IDENTICAL`]). Empty when the image is unknown, removed from the session, or has no
+    /// content hash yet; the image itself is never in the answer.
+    ///
+    /// One statement, so one snapshot; both sides read [`VISIBLE_IMAGES`], so a removed copy is
+    /// not counted (and counts again after an undo); the lookup goes through `images_content_hash`.
+    pub fn identical_to(&self, id: i64, limit: u64) -> Result<Vec<(i64, String)>, LibraryError> {
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT i.id, i.path              FROM {VISIBLE_IMAGES} AS t              JOIN {VISIBLE_IMAGES} AS i ON i.content_hash = t.content_hash AND i.id <> t.id              WHERE t.id = ?1 AND t.content_hash IS NOT NULL              ORDER BY {PATH_ORDER} LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                id,
+                i64::try_from(limit.min(MAX_IDENTICAL)).unwrap_or(i64::MAX)
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The content hash of the row at `path`, hidden or not (what the tests of the scan compare).
+    #[cfg(test)]
+    pub(crate) fn content_hash_of(&self, path: &str) -> Result<Option<String>, LibraryError> {
+        Ok(self.conn.query_row(
+            "SELECT content_hash FROM images WHERE path = ?1",
+            [path],
+            |row| row.get(0),
+        )?)
     }
 
     /// The row with this id.
@@ -596,9 +662,9 @@ impl IndexStore {
     /// images included**: the scan keeps working on them (a row that is not seen would be deleted,
     /// and an undo would find nothing to bring back).
     pub fn existing(&self) -> Result<HashMap<String, ExistingRow>, LibraryError> {
-        let mut statement = self
-            .conn
-            .prepare_cached("SELECT path, id, size, mtime_ns, thumbnail FROM images")?;
+        let mut statement = self.conn.prepare_cached(
+            "SELECT path, id, size, mtime_ns, thumbnail, content_hash IS NOT NULL FROM images",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -607,6 +673,7 @@ impl IndexStore {
                     size: row.get::<_, i64>(2)? as u64,
                     mtime_ns: row.get(3)?,
                     thumbnail: row.get(4)?,
+                    has_content_hash: row.get(5)?,
                 },
             ))
         })?;
@@ -1137,6 +1204,276 @@ mod tests {
                 "{order:?}: {plan}"
             );
         }
+    }
+
+    // --- Content hash and identical images --------------------------------------------------
+
+    /// A content hash that is easy to tell apart.
+    fn digest(n: u8) -> String {
+        format!("{n:064x}")
+    }
+
+    fn hashed(store: &IndexStore, path: &str, hash: Option<&str>) -> i64 {
+        store.upsert_with_content_hash(&image(path), hash).unwrap()
+    }
+
+    fn identical(store: &IndexStore, id: i64) -> Vec<String> {
+        store
+            .identical_to(id, MAX_IDENTICAL)
+            .unwrap()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    #[test]
+    fn two_copies_flag_each_other_and_three_copies_flag_two() {
+        let (_tmp, store) = open_temp();
+        let a = hashed(&store, "a.jpg", Some(&digest(1)));
+        let b = hashed(&store, "b.jpg", Some(&digest(1)));
+        let other = hashed(&store, "other.jpg", Some(&digest(2)));
+        assert_eq!(identical(&store, a), ["b.jpg"]);
+        assert_eq!(identical(&store, b), ["a.jpg"]);
+        assert!(identical(&store, other).is_empty());
+
+        let c = hashed(&store, "C.jpg", Some(&digest(1)));
+        assert_eq!(identical(&store, a), ["b.jpg", "C.jpg"]);
+        assert_eq!(identical(&store, b), ["a.jpg", "C.jpg"]);
+        assert_eq!(identical(&store, c), ["a.jpg", "b.jpg"]);
+    }
+
+    #[test]
+    fn identical_images_come_by_path_ignoring_case_then_by_id_and_never_include_the_image() {
+        let (_tmp, store) = open_temp();
+        let ids: Vec<i64> = ["d.jpg", "B.jpg", "a.jpg", "c.jpg"]
+            .iter()
+            .map(|path| hashed(&store, path, Some(&digest(1))))
+            .collect();
+        let found: Vec<i64> = store
+            .identical_to(ids[0], 10)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        // a, B, c: by path without regard to case; the image asked about (d) is not there.
+        assert_eq!(found, [ids[2], ids[1], ids[3]]);
+    }
+
+    #[test]
+    fn an_image_without_a_hash_an_unknown_id_and_a_hash_shared_by_nobody_have_no_copies() {
+        let (_tmp, store) = open_temp();
+        let a = hashed(&store, "a.jpg", None);
+        hashed(&store, "b.jpg", None);
+        let c = hashed(&store, "c.jpg", Some(&digest(3)));
+        // Two rows without a hash are not "the same": NULL never matches NULL.
+        assert!(identical(&store, a).is_empty());
+        assert!(identical(&store, c).is_empty());
+        assert!(identical(&store, a + 1000).is_empty());
+    }
+
+    #[test]
+    fn the_copies_are_capped() {
+        let (_tmp, mut store) = open_temp();
+        let first = store
+            .transaction(|store| {
+                let first =
+                    store.upsert_with_content_hash(&image("first.jpg"), Some(&digest(1)))?;
+                for n in 0..(MAX_IDENTICAL + 5) {
+                    store.upsert_with_content_hash(
+                        &image(&format!("copy{n:04}.jpg")),
+                        Some(&digest(1)),
+                    )?;
+                }
+                Ok(first)
+            })
+            .unwrap();
+        let all = store.identical_to(first, u64::MAX).unwrap();
+        assert_eq!(all.len() as u64, MAX_IDENTICAL);
+        assert_eq!(all[0].1, "copy0000.jpg");
+        assert_eq!(store.identical_to(first, 3).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_removed_copy_is_not_counted_and_counts_again_after_an_undo() {
+        let (_tmp, mut store) = open_temp();
+        let a = hashed(&store, "a.jpg", Some(&digest(1)));
+        let b = hashed(&store, "b.jpg", Some(&digest(1)));
+        let c = hashed(&store, "c.jpg", Some(&digest(1)));
+        let removal = store
+            .transaction(|store| store.exclude_images(&[b]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(identical(&store, a), ["c.jpg"]);
+        // The removed image itself has no copies to show: it is not in the library.
+        assert!(identical(&store, b).is_empty());
+        assert_eq!(removal.removed, 1);
+        let second = store
+            .transaction(|store| store.exclude_images(&[c]))
+            .unwrap()
+            .unwrap();
+        assert!(identical(&store, a).is_empty());
+
+        // Only the last removal can be undone: `c` is back, `b` stays removed.
+        store
+            .transaction(|store| store.restore_removal(second.id))
+            .unwrap();
+        assert_eq!(identical(&store, a), ["c.jpg"]);
+        store
+            .transaction(|store| store.restore_removal(removal.id))
+            .unwrap();
+        assert_eq!(identical(&store, a), ["c.jpg"]);
+    }
+
+    #[test]
+    fn a_forgotten_path_is_not_a_copy_any_more() {
+        let (_tmp, mut store) = open_temp();
+        let a = hashed(&store, "a.jpg", Some(&digest(1)));
+        hashed(&store, "b.jpg", Some(&digest(1)));
+        store
+            .transaction(|store| store.purge_paths(&["b.jpg".to_string()]))
+            .unwrap();
+        assert!(identical(&store, a).is_empty());
+        // A file that comes back at that path is a plain new row, with its own hash.
+        hashed(&store, "b.jpg", Some(&digest(2)));
+        assert!(identical(&store, a).is_empty());
+    }
+
+    #[test]
+    fn a_replaced_row_takes_the_new_hash_and_a_plain_upsert_clears_it() {
+        let (_tmp, store) = open_temp();
+        let a = hashed(&store, "a.jpg", Some(&digest(1)));
+        hashed(&store, "b.jpg", Some(&digest(1)));
+        assert_eq!(identical(&store, a), ["b.jpg"]);
+        // The file changed: another hash, so it is not the copy it was.
+        hashed(&store, "a.jpg", Some(&digest(9)));
+        assert!(identical(&store, a).is_empty());
+        // `upsert` knows no hash: the row has none until the scan gives it one.
+        hashed(&store, "a.jpg", Some(&digest(1)));
+        assert_eq!(identical(&store, a), ["b.jpg"]);
+        store.upsert(&image("a.jpg")).unwrap();
+        assert!(identical(&store, a).is_empty());
+        assert!(store.content_hash_of("a.jpg").unwrap().is_none());
+    }
+
+    #[test]
+    fn set_content_hash_only_writes_for_the_file_it_was_computed_from() {
+        let (_tmp, store) = open_temp();
+        let a = hashed(&store, "a.jpg", None);
+        let (size, mtime) = (image("a.jpg").size, image("a.jpg").mtime_ns);
+        assert!(
+            !store
+                .set_content_hash("a.jpg", size + 1, mtime, &digest(1))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_content_hash("a.jpg", size, mtime + 1, &digest(1))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_content_hash("nope.jpg", size, mtime, &digest(1))
+                .unwrap()
+        );
+        assert_eq!(store.content_hash_of("a.jpg").unwrap(), None);
+        assert!(
+            store
+                .set_content_hash("a.jpg", size, mtime, &digest(1))
+                .unwrap()
+        );
+        assert_eq!(
+            store.content_hash_of("a.jpg").unwrap().as_deref(),
+            Some(digest(1).as_str())
+        );
+        // Nothing else of the row moved.
+        assert_eq!(store.get(a).unwrap().unwrap().data, image("a.jpg"));
+        assert!(store.existing().unwrap()["a.jpg"].has_content_hash);
+    }
+
+    #[test]
+    fn the_lookup_of_the_copies_goes_through_the_index_of_the_hashes() {
+        let (_tmp, store) = open_temp();
+        let mut statement = store
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT i.id, i.path FROM {VISIBLE_IMAGES} AS t \
+                 JOIN {VISIBLE_IMAGES} AS i ON i.content_hash = t.content_hash AND i.id <> t.id \
+                 WHERE t.id = ?1 AND t.content_hash IS NOT NULL ORDER BY {PATH_ORDER} LIMIT ?2"
+            ))
+            .unwrap();
+        let plan = statement
+            .query_map(params![1, 100], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plan.contains("images_content_hash"), "{plan}");
+        assert!(!plan.contains("SCAN i"), "{plan}");
+    }
+
+    #[test]
+    fn a_version_3_index_is_migrated_to_version_4_without_losing_a_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.db");
+        // Build a version 3 database from the first three migrations, with data in every table.
+        {
+            let conn = Connection::open(&path).unwrap();
+            for migration in &MIGRATIONS[..3] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO images (path, size, mtime_ns, dhash, thumbnail, scanned_at) \
+                     VALUES ('a.jpg', 10, 1, 5, 't.jpg', '2024-01-01T00:00:00Z'), \
+                            ('b.jpg', 10, 1, 5, NULL, '2024-01-01T00:00:00Z'); \
+                 INSERT INTO clusters (name) VALUES ('mine'); \
+                 INSERT INTO cluster_members (path, cluster_id) VALUES ('a.jpg', 1); \
+                 INSERT INTO removals DEFAULT VALUES; \
+                 INSERT INTO excluded_paths (path, removal) VALUES ('b.jpg', 1); \
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        // Until a scan migrates it, the queries read it as empty and never touch it.
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::copy(&path, index_path(&cache)).unwrap();
+        assert!(IndexStore::open_read_only(&cache).unwrap().is_none());
+        assert!(IndexStore::open_for_write(&cache).unwrap().is_none());
+        assert_eq!(
+            Connection::open(index_path(&cache))
+                .unwrap()
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+
+        let store = IndexStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 4);
+        let a = store.get_by_path("a.jpg").unwrap().unwrap();
+        assert_eq!(a.thumbnail.as_deref(), Some("t.jpg"));
+        assert_eq!(a.dhash, Some(5));
+        assert_eq!(a.cluster_name.as_deref(), Some("mine"));
+        // `b.jpg` is still removed from the session, and no row has a hash yet.
+        assert!(store.get_by_path("b.jpg").unwrap().is_none());
+        assert_eq!(store.count().unwrap(), 1);
+        assert_eq!(store.content_hash_of("a.jpg").unwrap(), None);
+        assert_eq!(store.content_hash_of("b.jpg").unwrap(), None);
+        assert!(!store.existing().unwrap()["a.jpg"].has_content_hash);
+        assert!(identical(&store, a.id).is_empty());
+        // The index of the hashes exists.
+        let indexes: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'images_content_hash'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 1);
+        // And it reads and writes as a current index now.
+        store.close().unwrap();
+        fs::copy(&path, index_path(&cache)).unwrap();
+        assert!(IndexStore::open_read_only(&cache).unwrap().is_some());
     }
 
     #[test]
