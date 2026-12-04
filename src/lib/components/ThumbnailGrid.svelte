@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { t, tn } from "#lib/i18n/index.ts";
   import type { ImageRecord } from "#lib/library.ts";
   import {
+    anchorItem,
     computeLayout,
     DEFAULT_GRID_CONFIG,
     isNavigationKey,
@@ -11,6 +12,7 @@
     pageRows,
     rowItems,
     rowTop,
+    scrollTopToKeepAnchor,
     scrollTopToReveal,
     visibleRange,
     type GridConfig,
@@ -43,10 +45,10 @@
     resetKey?: number;
     /**
      * The image the side panel shows (`null` without panel). While there is one, moving with the
-     * keyboard selects the image the move lands on, starting from it, and it is kept in view when
-     * the grid is resized (the panel opening or closing changes the width). The keyboard cursor
-     * follows it, silently: when the image moves (images inserted before it, a new order) the
-     * grid neither scrolls nor loses its cursor.
+     * keyboard selects the image the move lands on, starting from it, and it is the anchor of a
+     * resize that changes the columns (the panel opening or closing) while it is on screen. The
+     * keyboard cursor follows it, silently: when the image moves (images inserted before it, a new
+     * order) the grid neither scrolls nor loses its cursor.
      */
     selected?: number | null;
     /**
@@ -92,7 +94,6 @@
   // Primitives: they only change when the rendered rows do, not at every scroll event.
   const firstRow = $derived(range.firstRow);
   const endRow = $derived(range.endRow);
-  const columns = $derived(layout.columns);
   const start = $derived(range.start);
   const end = $derived(range.end);
   const rows = $derived(
@@ -107,8 +108,11 @@
     const element = scroller;
     if (!element) return;
     const measure = (): void => {
-      width = element.clientWidth;
-      height = element.clientHeight;
+      const nextWidth = element.clientWidth;
+      const nextHeight = element.clientHeight;
+      keepAnchor(nextWidth, nextHeight, element);
+      width = nextWidth;
+      height = nextHeight;
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -164,14 +168,35 @@
     });
   });
 
-  // The panel opening or closing resizes the grid: keep the selected image on screen when the
-  // number of columns changes.
-  $effect(() => {
-    void columns;
-    untrack(() => {
-      if (selected !== null && selected < count) reveal(selected);
+  // The panel opening or closing resizes the grid and changes the number of columns, which
+  // reflows the rows: the image the user is looking at (the selected one when it is on screen,
+  // else the first of the first visible row) stays where it is on screen. This runs before the new
+  // width is taken into account, with the layout and the scroll position of the moment. The first
+  // measure (no width yet) and a resize that keeps the columns change nothing.
+  function keepAnchor(
+    nextWidth: number,
+    nextHeight: number,
+    element: HTMLDivElement,
+  ): void {
+    if (width <= 0 || nextWidth <= 0) return;
+    const next = computeLayout(config, nextWidth, count);
+    if (next.columns === layout.columns) return;
+    const anchor = anchorItem(layout, scrollTop, height, selected);
+    if (anchor === null) return;
+    const top = scrollTopToKeepAnchor(
+      layout,
+      next,
+      scrollTop,
+      nextHeight,
+      anchor,
+    );
+    scrollTop = top;
+    // The scroll height only changes once the rows are rendered: until then the browser would
+    // clamp the position to the old content.
+    void tick().then(() => {
+      if (scroller === element) element.scrollTop = top;
     });
-  });
+  }
 
   function indicesOf(items: { start: number; end: number }): number[] {
     return Array.from(
