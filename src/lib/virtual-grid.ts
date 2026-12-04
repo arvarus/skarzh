@@ -265,3 +265,56 @@ export function scrollTopToReveal(
   if (bottom > current + height) return clamp(bottom - height, 0, max);
   return current;
 }
+
+/**
+ * The item to keep in place when the layout is about to change (the number of columns):
+ * `selected` when it is in the viewport (at least partly), otherwise the first item of the first
+ * row that intersects the viewport (the overscan rows do not count). `null` without items or
+ * height.
+ */
+export function anchorItem(
+  layout: GridLayout,
+  scrollTop: number,
+  height: number,
+  selected: number | null,
+): number | null {
+  if (layout.count === 0 || height <= 0) return null;
+  const top = clamp(scrollTop, 0, maxScrollTop(layout, height));
+  if (
+    selected !== null &&
+    Number.isInteger(selected) &&
+    selected >= 0 &&
+    selected < layout.count
+  ) {
+    const { y } = itemPosition(layout, selected);
+    if (y < top + height && y + layout.cellSize > top) return selected;
+  }
+  const { padding, cellSize, pitch } = layout;
+  // First row whose bottom edge is below the top of the viewport (as in `visibleRange`).
+  const row = clamp(
+    Math.floor((top - padding - cellSize) / pitch) + 1,
+    0,
+    layout.rows - 1,
+  );
+  return row * layout.columns;
+}
+
+/**
+ * The scroll position, in `newLayout`, that puts item `anchor` at the same distance from the top of
+ * the viewport as it is in `oldLayout` at `scrollTop` (negative when it is partly above). The
+ * layouts hold the same items; `height` is the viewport of the new layout. Clamped to the content,
+ * 0 without items or height.
+ */
+export function scrollTopToKeepAnchor(
+  oldLayout: GridLayout,
+  newLayout: GridLayout,
+  scrollTop: number,
+  height: number,
+  anchor: number,
+): number {
+  if (oldLayout.count === 0 || newLayout.count === 0 || height <= 0) return 0;
+  const oldTop = clamp(scrollTop, 0, maxScrollTop(oldLayout, height));
+  const oldY = itemPosition(oldLayout, clamp(anchor, 0, oldLayout.count - 1)).y;
+  const newY = itemPosition(newLayout, clamp(anchor, 0, newLayout.count - 1)).y;
+  return clamp(newY - (oldY - oldTop), 0, maxScrollTop(newLayout, height));
+}

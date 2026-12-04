@@ -475,18 +475,6 @@ describe("selection", () => {
     expect(marked[0]).toHaveClass("selected");
   });
 
-  it("keeps the selected cell in view when a resize changes the columns", async () => {
-    renderGrid({ selected: 400 });
-    await viewport.scrollTo(grid(), 0);
-    expect(cells().map(indexOf)).not.toContain(400);
-    // The panel opens: the grid gets narrower, so it has fewer columns and more rows.
-    await viewport.resize(400, 600);
-    const layout = computeLayout(DEFAULT_GRID_CONFIG, 400, COUNT);
-    expect(layout.columns).toBe(2);
-    expect(grid().scrollTop).toBeGreaterThan(0);
-    expect(cells().map(indexOf)).toContain(400);
-  });
-
   it("follows a selection made elsewhere: the keyboard cursor goes to it and it is brought into view", async () => {
     const { rerender } = renderGrid({ selected: 0 });
     await rerender({ selected: 400, revealKey: 1 });
@@ -497,17 +485,122 @@ describe("selection", () => {
     );
   });
 
-  it("does not move the scroll position on a resize without selection", async () => {
-    renderGrid();
-    await viewport.scrollTo(grid(), 20_000);
-    await viewport.resize(400, 600);
-    expect(grid().scrollTop).toBe(20_000);
-  });
-
   it("gives the focus to the grid", () => {
     const { component } = renderGrid();
     (component as unknown as { focus: () => void }).focus();
     expect(grid()).toHaveFocus();
+  });
+});
+
+describe("anchoring on a resize", () => {
+  // Distance between the top of a rendered cell and the top of the viewport.
+  const offsetOf = (index: number): number => {
+    const cell = cells().find((candidate) => indexOf(candidate) === index);
+    expect(cell, `cell ${index} is rendered`).toBeDefined();
+    const row = cell!.parentElement as HTMLElement;
+    return parseFloat(row.style.top) - grid().scrollTop;
+  };
+  const config = DEFAULT_GRID_CONFIG;
+
+  it("keeps the selected image where it is when the panel narrows the grid", async () => {
+    renderGrid({ selected: 462 });
+    await viewport.scrollTo(grid(), 20_000);
+    const before = offsetOf(462);
+    expect(before).toBeGreaterThan(0);
+    expect(before).toBeLessThan(600);
+
+    await viewport.resize(400, 600);
+
+    expect(grid()).toHaveAttribute("aria-colcount", "2");
+    expect(grid().scrollTop).not.toBe(20_000);
+    expect(offsetOf(462)).toBe(before);
+  });
+
+  it("keeps the selected image where it is when the grid widens again", async () => {
+    renderGrid({ selected: 462 });
+    await viewport.resize(400, 600);
+    await viewport.scrollTo(grid(), 40_000);
+    // The image is at the top of the content of 2 columns: bring it in with a reveal.
+    const layout = computeLayout(config, 400, COUNT);
+    const y = 12 + Math.floor(462 / layout.columns) * layout.pitch;
+    await viewport.scrollTo(grid(), y - 150);
+    const before = offsetOf(462);
+    expect(before).toBe(150);
+
+    await viewport.resize(1200, 600);
+
+    expect(grid()).toHaveAttribute("aria-colcount", "6");
+    expect(offsetOf(462)).toBe(150);
+  });
+
+  it("keeps the first image of the first visible row without a selection", async () => {
+    renderGrid();
+    await viewport.scrollTo(grid(), 20_000);
+    // 4 columns: the row 113 (y 19 900) is the first one on screen, 100 px above the top.
+    expect(offsetOf(452)).toBe(-100);
+
+    await viewport.resize(400, 600);
+    expect(grid()).toHaveAttribute("aria-colcount", "2");
+    expect(offsetOf(452)).toBe(-100);
+
+    // Back to 4 columns: the first image of the first row is the anchor again.
+    await viewport.resize(800, 600);
+    expect(grid()).toHaveAttribute("aria-colcount", "4");
+    expect(offsetOf(452)).toBe(-100);
+  });
+
+  it("anchors on the first visible row when the selected image is off screen, and does not scroll to it", async () => {
+    renderGrid({ selected: 5000 });
+    await viewport.scrollTo(grid(), 20_000);
+    expect(cells().map(indexOf)).not.toContain(5000);
+
+    await viewport.resize(400, 600);
+
+    expect(offsetOf(452)).toBe(-100);
+    expect(cells().map(indexOf)).not.toContain(5000);
+    expect(grid().scrollTop).toBeGreaterThan(20_000);
+  });
+
+  it("stays at the top when it was at the top", async () => {
+    const { rerender } = renderGrid();
+    await rerender({ selected: 5000 }); // no reveal: the key did not change
+    await viewport.resize(400, 600);
+    expect(grid().scrollTop).toBe(0);
+    await viewport.resize(800, 600);
+    expect(grid().scrollTop).toBe(0);
+    expect(cells().map(indexOf)).toContain(0);
+  });
+
+  it("does not move when the width changes but not the number of columns", async () => {
+    renderGrid({ selected: 462 });
+    await viewport.scrollTo(grid(), 20_000);
+    await viewport.resize(850, 600);
+    expect(grid()).toHaveAttribute("aria-colcount", "4");
+    expect(grid().scrollTop).toBe(20_000);
+  });
+
+  it("does not anchor anything at the first measure: the grid starts at the top", () => {
+    renderGrid();
+    expect(grid().scrollTop).toBe(0);
+    expect(cells().map(indexOf)).toContain(0);
+  });
+
+  it("keeps the keyboard cursor on the selected image", async () => {
+    renderGrid({ selected: 462 });
+    await viewport.scrollTo(grid(), 20_000);
+    await viewport.resize(400, 600);
+    expect(grid().getAttribute("aria-activedescendant")).toBe(
+      cells().find((cell) => indexOf(cell) === 462)!.id,
+    );
+  });
+
+  it("does not disturb the reset key", async () => {
+    const { rerender } = renderGrid({ selected: 462 });
+    await viewport.scrollTo(grid(), 20_000);
+    await viewport.resize(400, 600);
+    await rerender({ resetKey: 1 });
+    expect(grid().scrollTop).toBe(0);
+    expect(cells().map(indexOf)).toContain(0);
   });
 });
 

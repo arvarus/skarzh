@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  anchorItem,
   computeLayout,
   DEFAULT_GRID_CONFIG,
   indexAt,
@@ -10,6 +11,7 @@ import {
   pageRows,
   rowItems,
   rowTop,
+  scrollTopToKeepAnchor,
   scrollTopToReveal,
   visibleRange,
   type GridConfig,
@@ -323,5 +325,116 @@ describe("scrollTopToReveal", () => {
       0,
     );
     expect(scrollTopToReveal(layout, 10, 40, 0)).toBe(0);
+  });
+});
+
+describe("anchorItem", () => {
+  // 4 columns, 25 rows: rows are 10, 110, 210... (pitch 100, cell 90).
+  const layout = computeLayout(config, 420, 100);
+  const height = 250;
+
+  it("is the selected item when it is in the viewport, even partly", () => {
+    expect(anchorItem(layout, 500, height, 25)).toBe(25); // row 6, y 610
+    expect(anchorItem(layout, 500, height, 20)).toBe(20); // row 5, y 510
+    expect(anchorItem(layout, 560, height, 20)).toBe(20); // 50 px above the top
+  });
+
+  it("is the first item of the first visible row when the selection is out of the viewport", () => {
+    // Row 5 (510..600) is the first one below the top 500; row 4 ends at exactly 500.
+    expect(anchorItem(layout, 500, height, 0)).toBe(20);
+    expect(anchorItem(layout, 500, height, 99)).toBe(20);
+    expect(anchorItem(layout, 500, height, null)).toBe(20);
+    // A partly hidden first row counts.
+    expect(anchorItem(layout, 560, height, null)).toBe(20);
+  });
+
+  it("is the first item at the top, and ignores an invalid selection", () => {
+    expect(anchorItem(layout, 0, height, null)).toBe(0);
+    expect(anchorItem(layout, 0, height, 100)).toBe(0);
+    expect(anchorItem(layout, 0, height, -1)).toBe(0);
+  });
+
+  it("clamps the scroll position to the content", () => {
+    expect(anchorItem(layout, 99_999, height, null)).toBe(88); // row 22 is the first one at the end
+    expect(anchorItem(layout, -50, height, null)).toBe(0);
+  });
+
+  it("is null without items or height", () => {
+    expect(
+      anchorItem(computeLayout(config, 420, 0), 0, height, null),
+    ).toBeNull();
+    expect(anchorItem(layout, 0, 0, 3)).toBeNull();
+  });
+});
+
+describe("scrollTopToKeepAnchor", () => {
+  const wide = computeLayout(config, 420, 100); // 4 columns, 25 rows, 2510 px
+  const narrow = computeLayout(config, 220, 100); // 2 columns, 50 rows, 5010 px
+  const height = 250;
+
+  it("keeps the offset of the anchor when the columns go down", () => {
+    // Item 20: row 5 (y 510) at scrollTop 500, 10 px under the top; row 10 (y 1010) afterwards.
+    expect(scrollTopToKeepAnchor(wide, narrow, 500, height, 20)).toBe(1000);
+    // A selected item further down the viewport keeps its 110 px.
+    expect(scrollTopToKeepAnchor(wide, narrow, 500, height, 24)).toBe(
+      itemPosition(narrow, 24).y - 110,
+    );
+  });
+
+  it("keeps the offset of the anchor when the columns go up", () => {
+    // Item 20: row 10 (y 1010) at scrollTop 1000, 10 px under the top; row 5 (y 510) afterwards.
+    expect(scrollTopToKeepAnchor(narrow, wide, 1000, height, 20)).toBe(500);
+  });
+
+  it("keeps an anchor that is partly above the viewport", () => {
+    // Item 20 at y 510, scrollTop 560: 50 px above the top.
+    expect(scrollTopToKeepAnchor(wide, narrow, 560, height, 20)).toBe(1060);
+  });
+
+  it("returns the same position when the layout does not change", () => {
+    expect(scrollTopToKeepAnchor(wide, wide, 730, height, 30)).toBe(730);
+    expect(scrollTopToKeepAnchor(wide, wide, 0, height, 0)).toBe(0);
+  });
+
+  it("stays at the top near the top", () => {
+    expect(scrollTopToKeepAnchor(wide, narrow, 0, height, 0)).toBe(0);
+    expect(scrollTopToKeepAnchor(narrow, wide, 0, height, 0)).toBe(0);
+    // Item 4 is 210 px under the top with 2 columns, and only 110 with 4: 100 px short of the top.
+    expect(scrollTopToKeepAnchor(narrow, wide, 0, height, 4)).toBe(0);
+  });
+
+  it("stops at the end of the content near the bottom", () => {
+    // Anchor far above the viewport (its offset is -4750), the new content is shorter.
+    expect(scrollTopToKeepAnchor(narrow, wide, 4760, height, 0)).toBe(
+      maxScrollTop(wide, height),
+    );
+    expect(scrollTopToKeepAnchor(wide, narrow, 2260, height, 99)).toBe(
+      maxScrollTop(narrow, height),
+    );
+  });
+
+  it("copes with a short last row", () => {
+    const wide98 = computeLayout(config, 420, 98); // 25 rows, the last one holds 2 items
+    const narrow98 = computeLayout(config, 220, 98); // 49 rows
+    const bottom = maxScrollTop(wide98, height); // 2260
+    // Item 97 is in the last row (y 2410, 150 px under the top); row 48 (y 4810) afterwards.
+    expect(scrollTopToKeepAnchor(wide98, narrow98, bottom, height, 97)).toBe(
+      4810 - 150,
+    );
+    expect(scrollTopToKeepAnchor(narrow98, wide98, 4660, height, 97)).toBe(
+      bottom,
+    );
+  });
+
+  it("is 0 without items or height", () => {
+    const empty = computeLayout(config, 420, 0);
+    expect(scrollTopToKeepAnchor(empty, empty, 40, height, 0)).toBe(0);
+    expect(scrollTopToKeepAnchor(wide, narrow, 500, 0, 20)).toBe(0);
+  });
+
+  it("clamps an anchor that is out of range", () => {
+    expect(scrollTopToKeepAnchor(wide, narrow, 500, height, 9999)).toBe(
+      scrollTopToKeepAnchor(wide, narrow, 500, height, 99),
+    );
   });
 });
