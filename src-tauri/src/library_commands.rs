@@ -28,7 +28,7 @@ use crate::library::job::{
     EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
 };
 use crate::library::preview::{self, PreviewError};
-use crate::library::query::{self, ImageRef, ImageView, QueryError, Sort};
+use crate::library::query::{self, IdenticalImage, ImageRef, ImageView, QueryError, Sort};
 use crate::library::recycle_bin::{RecycleBin, Trash};
 use crate::library::removal::{self, RemovalError, Removed, Restored};
 use crate::library::similarity;
@@ -233,6 +233,20 @@ pub fn position_in(
     };
     let _access = job.read_access();
     Ok(query::position(&dirs.cache, key, id)?)
+}
+
+/// The other visible images whose file is byte for byte the same as the image `id` (same SHA-256 of
+/// the content, see [`query::identical`]): `{ id, path }`, by path then id, at most
+/// [`query::MAX_IDENTICAL`]. Empty (not an error) for an image that is unknown, removed from the
+/// session, or has no content hash yet, and without an index. Holds the read side of the gate for
+/// the whole read, like [`get_in`]; the hash itself is computed by the scan, never here.
+pub fn identical_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    id: i64,
+) -> Result<Vec<IdenticalImage>, CommandError> {
+    let _access = job.read_access();
+    Ok(query::identical(&dirs.cache, id)?)
 }
 
 /// The ids and sizes of a range of the order of [`list_in`]: `limit` (at most
@@ -555,6 +569,20 @@ pub async fn library_ids(
         )
     })
     .await
+}
+
+/// The other images of the library whose file is byte for byte the same as the image `id`:
+/// `[{ id, path }]` by path then id, at most 100, `[]` when there is none (also for an unknown or
+/// removed image, or one the scan has not hashed yet). Read only.
+#[tauri::command]
+pub async fn library_identical(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    id: i64,
+) -> Result<Vec<IdenticalImage>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || identical_in(&job, &dirs, id)).await
 }
 
 /// The larger preview (1600 px at most, orientation applied) of an image, made on demand and

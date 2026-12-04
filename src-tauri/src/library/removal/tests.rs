@@ -591,7 +591,7 @@ fn an_index_of_schema_2_reads_as_empty_until_a_scan_migrates_it_without_losing_a
 
     let store = fixture.store();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
     let records = store.list(SortKey::Cluster, 0, 10).unwrap();
     assert_eq!(records.len(), 2);
     assert!(

@@ -1946,3 +1946,193 @@ fn deleting_next_to_a_scan_and_after_a_reset_creates_nothing() {
     assert!(answer.deleted.is_empty());
     assert!(!fixture.session_dir().exists());
 }
+
+// --- Identical images -----------------------------------------------------------------------
+
+/// Five photos: `img000.jpg` with two byte-identical copies (`copy-a.jpg`, `copy-b.jpg`), `img001.jpg`
+/// with a copy that has the same size and one byte different (`tweak-of-img001.jpg`), and `img002.jpg`
+/// alone; scanned.
+fn copies_fixture() -> Fixture {
+    let fixture = Fixture::new(3);
+    let photos = fixture.tmp.path().join("photos");
+    fs::copy(photos.join("img000.jpg"), photos.join("copy-a.jpg")).unwrap();
+    fs::copy(photos.join("img000.jpg"), photos.join("copy-b.jpg")).unwrap();
+    let mut bytes = fs::read(photos.join("img001.jpg")).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    fs::write(photos.join("tweak-of-img001.jpg"), bytes).unwrap();
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    fixture
+}
+
+/// The file names of the copies of the image with this file name, as `library_identical` gives
+/// them (in its order).
+fn copies_of(fixture: &Fixture, name: &str) -> Vec<String> {
+    let id = ids_named(fixture, &[name])[0];
+    identical_in(&fixture.job, &fixture.dirs(), id)
+        .unwrap()
+        .into_iter()
+        .map(|copy| {
+            Path::new(&copy.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn identical_copies_flag_each_other_and_a_modified_copy_or_a_different_image_is_not_one() {
+    let fixture = copies_fixture();
+    assert_eq!(
+        copies_of(&fixture, "img000.jpg"),
+        ["copy-a.jpg", "copy-b.jpg"]
+    );
+    assert_eq!(
+        copies_of(&fixture, "copy-a.jpg"),
+        ["copy-b.jpg", "img000.jpg"]
+    );
+    assert_eq!(
+        copies_of(&fixture, "copy-b.jpg"),
+        ["copy-a.jpg", "img000.jpg"]
+    );
+    // Same size, one byte apart: not the same file.
+    assert!(copies_of(&fixture, "img001.jpg").is_empty());
+    assert!(copies_of(&fixture, "tweak-of-img001.jpg").is_empty());
+    assert!(copies_of(&fixture, "img002.jpg").is_empty());
+}
+
+#[test]
+fn the_answer_is_a_list_of_id_and_path() {
+    let fixture = copies_fixture();
+    let dirs = fixture.dirs();
+    let ids = ids_named(&fixture, &["img000.jpg", "copy-a.jpg", "copy-b.jpg"]);
+    let json = serde_json::to_value(identical_in(&fixture.job, &dirs, ids[0]).unwrap()).unwrap();
+    let path = |name: &str| {
+        fixture
+            .tmp
+            .path()
+            .join("photos")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(
+        json,
+        serde_json::json!([
+            { "id": ids[1], "path": path("copy-a.jpg") },
+            { "id": ids[2], "path": path("copy-b.jpg") },
+        ])
+    );
+}
+
+#[test]
+fn an_unknown_image_and_a_session_without_an_index_have_no_copies() {
+    let fixture = copies_fixture();
+    assert!(
+        identical_in(&fixture.job, &fixture.dirs(), 9999)
+            .unwrap()
+            .is_empty()
+    );
+    let empty = Fixture::new(2);
+    empty.create();
+    assert!(
+        identical_in(&empty.job, &empty.dirs(), 1)
+            .unwrap()
+            .is_empty()
+    );
+    // Reading never creates the index.
+    assert!(!empty.dirs().cache.join("index.db").exists());
+}
+
+#[test]
+fn a_removed_copy_is_not_counted_and_is_counted_again_after_the_undo() {
+    let fixture = copies_fixture();
+    let dirs = fixture.dirs();
+    let gone = ids_named(&fixture, &["copy-a.jpg"]);
+    let removed = remove_in(&fixture.job, &dirs, &gone).unwrap();
+    assert_eq!(copies_of(&fixture, "img000.jpg"), ["copy-b.jpg"]);
+    assert_eq!(copies_of(&fixture, "copy-b.jpg"), ["img000.jpg"]);
+    // The removed image is not in the library: it has no copies to show.
+    assert!(
+        identical_in(&fixture.job, &dirs, gone[0])
+            .unwrap()
+            .is_empty()
+    );
+    // A scan meanwhile keeps working on the hidden row and changes nothing for the reads.
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(copies_of(&fixture, "img000.jpg"), ["copy-b.jpg"]);
+
+    assert_eq!(
+        restore_in(&fixture.job, &dirs, removed.removal_id)
+            .unwrap()
+            .restored,
+        1
+    );
+    assert_eq!(
+        copies_of(&fixture, "img000.jpg"),
+        ["copy-a.jpg", "copy-b.jpg"]
+    );
+    assert_eq!(
+        copies_of(&fixture, "copy-a.jpg"),
+        ["copy-b.jpg", "img000.jpg"]
+    );
+}
+
+#[test]
+fn a_copy_moved_to_the_recycle_bin_is_no_stale_match() {
+    let fixture = copies_fixture();
+    let dirs = fixture.dirs();
+    let inputs = inputs_of(&fixture);
+    let moved = ids_named(&fixture, &["copy-b.jpg"]);
+    let trash = SlowTrash::instant();
+    let answer = delete_in(&fixture.job, &dirs, &inputs, &moved, &trash).unwrap();
+    assert_eq!(answer.deleted, moved);
+    assert_eq!(copies_of(&fixture, "img000.jpg"), ["copy-a.jpg"]);
+    assert_eq!(copies_of(&fixture, "copy-a.jpg"), ["img000.jpg"]);
+
+    // A rescan after the move leaves things as they are (the file is not there any more).
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(copies_of(&fixture, "img000.jpg"), ["copy-a.jpg"]);
+
+    // The last copy goes too: the image is alone.
+    let other = ids_named(&fixture, &["copy-a.jpg"]);
+    delete_in(&fixture.job, &dirs, &inputs, &other, &trash).unwrap();
+    assert!(copies_of(&fixture, "img000.jpg").is_empty());
+}
+
+#[test]
+fn a_rescan_keeps_the_copies_and_follows_a_file_deleted_or_changed_outside() {
+    let fixture = copies_fixture();
+    let photos = fixture.tmp.path().join("photos");
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(
+        copies_of(&fixture, "img000.jpg"),
+        ["copy-a.jpg", "copy-b.jpg"]
+    );
+
+    // A file deleted outside the application: its row goes with the next scan.
+    fs::remove_file(photos.join("copy-a.jpg")).unwrap();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert_eq!(copies_of(&fixture, "img000.jpg"), ["copy-b.jpg"]);
+
+    // A copy that is modified (here: another picture, newer) is not a copy any more.
+    write_jpeg(&photos.join("copy-b.jpg"), &blob_image(64, 48, 40));
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    fs::File::options()
+        .write(true)
+        .open(photos.join("copy-b.jpg"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    assert!(copies_of(&fixture, "img000.jpg").is_empty());
+}

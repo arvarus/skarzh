@@ -753,3 +753,300 @@ fn perf_smoke_3000_images() {
         groups.len()
     );
 }
+
+// --- The content hash -------------------------------------------------------------------------
+
+/// The SHA-256 of a file, computed here with the crate directly (not through `content_hash`).
+fn sha256_of(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
+fn path_of(fixture: &Fixture, name: &str) -> String {
+    name.split('/')
+        .fold(fixture.inputs.clone(), |path, part| path.join(part))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The stored content hash of a file of the inputs, `None` when the row has none.
+fn stored_hash(fixture: &Fixture, name: &str) -> Option<String> {
+    fixture
+        .open_index()
+        .content_hash_of(&path_of(fixture, name))
+        .unwrap()
+}
+
+/// The names of `populate`, the broken ones included.
+const POPULATED: [&str; 6] = [
+    "a.jpg",
+    "sub/b.jpg",
+    "sub/c.PNG",
+    "sub/deeper/d.jpeg",
+    "corrupt.jpg",
+    "truncated.png",
+];
+
+fn stored_hashes(fixture: &Fixture) -> Vec<Option<String>> {
+    POPULATED
+        .iter()
+        .map(|name| stored_hash(fixture, name))
+        .collect()
+}
+
+/// Turns an index of the current schema into what a version 3 index looked like: no column, no
+/// index of the hashes, `user_version = 3` (what an older application left on the disk).
+fn downgrade_to_version_3(fixture: &Fixture) {
+    let conn = rusqlite::Connection::open(fixture.paths.cache_dir().join("index.db")).unwrap();
+    conn.execute_batch(
+        "DROP INDEX images_content_hash; \
+         ALTER TABLE images DROP COLUMN content_hash; \
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn every_file_gets_the_hash_of_its_bytes_the_broken_ones_too() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    for name in POPULATED {
+        let path = path_of(&fixture, name);
+        assert_eq!(
+            stored_hash(&fixture, name).as_deref(),
+            Some(sha256_of(Path::new(&path)).as_str()),
+            "{name}"
+        );
+    }
+    // The files that failed to decode are indexed with an error and still have their hash.
+    assert!(fixture.record("corrupt.jpg").error.is_some());
+}
+
+#[test]
+fn identical_files_share_a_hash_and_a_modified_copy_does_not() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let original = fixture.inputs.join("a.jpg");
+    fs::copy(&original, fixture.inputs.join("copy.jpg")).unwrap();
+    // Same size, one byte different.
+    let mut bytes = fs::read(&original).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    fs::write(fixture.inputs.join("tweak.jpg"), &bytes).unwrap();
+    fixture.run(&CancelToken::new());
+
+    let (a, copy, tweak) = (
+        stored_hash(&fixture, "a.jpg"),
+        stored_hash(&fixture, "copy.jpg"),
+        stored_hash(&fixture, "tweak.jpg"),
+    );
+    assert!(a.is_some());
+    assert_eq!(a, copy);
+    assert_ne!(a, tweak);
+    assert!(tweak.is_some());
+    assert_eq!(
+        fixture.record("a.jpg").size,
+        fixture.record("tweak.jpg").size
+    );
+}
+
+#[test]
+fn a_second_run_keeps_the_hashes_and_writes_nothing() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let hashes = stored_hashes(&fixture);
+    let rows = fixture.open_index().list(SortKey::Path, 0, 100).unwrap();
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!((summary.unchanged, summary.new, summary.updated), (6, 0, 0));
+    assert_eq!(summary.thumbnails_written, 0);
+    assert_eq!(hashes, stored_hashes(&fixture));
+    // Not a row was written: the scan times are the ones of the first run.
+    assert_eq!(
+        rows,
+        fixture.open_index().list(SortKey::Path, 0, 100).unwrap()
+    );
+}
+
+#[test]
+fn a_modified_file_gets_its_new_hash() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let before = stored_hash(&fixture, "sub/c.PNG");
+
+    let path = fixture.inputs.join("sub").join("c.PNG");
+    write_png(&path, &blob_image(300, 200, 77));
+    set_mtime(&path, in_a_minute());
+    fixture.run(&CancelToken::new());
+
+    let after = stored_hash(&fixture, "sub/c.PNG");
+    assert_ne!(before, after);
+    assert_eq!(after.as_deref(), Some(sha256_of(&path).as_str()));
+}
+
+#[test]
+fn a_version_3_index_gets_its_hashes_without_decoding_or_rewriting_a_row() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    let hashes = stored_hashes(&fixture);
+    let rows = fixture.open_index().list(SortKey::Path, 0, 100).unwrap();
+    let thumbnails = snapshot(&fixture.thumbnails());
+    downgrade_to_version_3(&fixture);
+
+    // The queries read it as empty until the scan migrates it.
+    assert!(
+        IndexStore::open_read_only(&fixture.paths.cache_dir())
+            .unwrap()
+            .is_none()
+    );
+
+    let mut done = Vec::new();
+    let summary = fixture.run_with(&CancelToken::new(), &mut |progress| {
+        if progress.phase == Phase::Indexing {
+            done.push(progress.done);
+        }
+    });
+    // Every row was kept as it is: counted unchanged, nothing decoded or written but the hash.
+    assert_eq!(
+        summary,
+        Summary {
+            found: 6,
+            unchanged: 6,
+            ..Summary::default()
+        }
+    );
+    assert_eq!(done.first(), Some(&0));
+    assert_eq!(done.last(), Some(&6));
+    assert!(done.windows(2).all(|pair| pair[0] <= pair[1]), "{done:?}");
+
+    let after = stored_hashes(&fixture);
+    assert_eq!(after, hashes);
+    assert!(after.iter().all(Option::is_some));
+    assert_eq!(
+        rows,
+        fixture.open_index().list(SortKey::Path, 0, 100).unwrap()
+    );
+    assert_eq!(thumbnails, snapshot(&fixture.thumbnails()));
+    assert!(
+        IndexStore::open_read_only(&fixture.paths.cache_dir())
+            .unwrap()
+            .is_some()
+    );
+
+    // And the next run has nothing left to do.
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!(summary.unchanged, 6);
+}
+
+#[test]
+fn cancelling_the_hashing_of_an_older_index_writes_no_partial_hash() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.run(&CancelToken::new());
+    downgrade_to_version_3(&fixture);
+
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let summary = fixture.run_with(&cancel, &mut |progress| {
+        if progress.phase == Phase::Indexing {
+            token.cancel();
+        }
+    });
+    assert!(summary.cancelled);
+    assert_eq!(summary.removed, 0);
+    // The rows are all there, none has a hash (not even a part of one).
+    assert_eq!(fixture.open_index().count().unwrap(), 6);
+    assert!(stored_hashes(&fixture).iter().all(Option::is_none));
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!((summary.unchanged, summary.cancelled), (6, false));
+    for name in POPULATED {
+        let path = path_of(&fixture, name);
+        assert_eq!(
+            stored_hash(&fixture, name).as_deref(),
+            Some(sha256_of(Path::new(&path)).as_str())
+        );
+    }
+}
+
+#[test]
+fn cancelling_a_first_run_leaves_no_row_and_so_no_hash() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    fixture.run_with(&cancel, &mut |progress| {
+        if progress.phase == Phase::Indexing {
+            token.cancel();
+        }
+    });
+    assert_eq!(fixture.open_index().count().unwrap(), 0);
+    fixture.run(&CancelToken::new());
+    assert!(stored_hash(&fixture, "a.jpg").is_some());
+}
+
+#[test]
+fn a_file_that_cannot_be_read_gets_no_hash_and_a_stopped_read_gives_nothing() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let missing = ScannedFile {
+        path: path_of(&fixture, "missing.jpg"),
+        size: 1,
+        mtime_ns: 1,
+    };
+    // Unreadable: no hash, but not a stop.
+    assert_eq!(hash_content(&missing, &|| false), Some(None));
+    let real = ScannedFile {
+        path: path_of(&fixture, "a.jpg"),
+        size: 1,
+        mtime_ns: 1,
+    };
+    // Stopped: nothing to record at all.
+    assert_eq!(hash_content(&real, &|| true), None);
+    assert_eq!(
+        hash_content(&real, &|| false),
+        Some(Some(sha256_of(Path::new(&real.path))))
+    );
+}
+
+/// A file another process holds open without sharing (Windows): the scan lists it, can neither
+/// decode nor hash it, records the image with its error and no hash, and the next run, once the
+/// file is free again, only hashes it.
+#[cfg(windows)]
+#[test]
+fn a_locked_file_does_not_stop_the_run_and_is_hashed_once_free() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new();
+    fixture.populate();
+    let locked_path = fixture.inputs.join("a.jpg");
+    let lock = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&locked_path)
+        .unwrap();
+
+    let summary = fixture.run(&CancelToken::new());
+    assert_eq!(
+        (summary.found, summary.new, summary.cancelled),
+        (6, 6, false)
+    );
+    let record = fixture.record("a.jpg");
+    assert!(record.error.as_deref().unwrap().starts_with("io:"));
+    assert_eq!(stored_hash(&fixture, "a.jpg"), None);
+    assert!(stored_hash(&fixture, "sub/b.jpg").is_some());
+
+    drop(lock);
+    let summary = fixture.run(&CancelToken::new());
+    // The row (with its error) is unchanged: only its hash is read.
+    assert_eq!((summary.unchanged, summary.new, summary.updated), (6, 0, 0));
+    assert_eq!(
+        stored_hash(&fixture, "a.jpg").as_deref(),
+        Some(sha256_of(&locked_path).as_str())
+    );
+    assert!(fixture.record("a.jpg").error.is_some());
+}

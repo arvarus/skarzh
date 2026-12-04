@@ -3,8 +3,8 @@
 //! For every supported image (JPEG, PNG, WebP, TIFF; extensions `.jpg .jpeg .png .webp .tif
 //! .tiff`, case-insensitive) the [`pipeline`] records in an index database: size, modification
 //! time, pixel size, format, EXIF fields (date taken, camera make and model, orientation), the
-//! thumbnail file name, a 64-bit perceptual hash and, when the file could not be processed, an
-//! error text. Duplicates are found by grouping images whose hashes are close
+//! thumbnail file name, a 64-bit perceptual hash, a SHA-256 of the file's bytes and, when the file
+//! could not be processed, an error text. Duplicates are found by grouping images whose hashes are close
 //! ([`hash::group_duplicates`]).
 //!
 //! Everything is plain Rust, independent of Tauri, and takes directory paths as parameters:
@@ -17,6 +17,8 @@
 //! - [`preview`]: the larger image (1600 px) of the side panel, made on demand and stored in the
 //!   session `previews/` folder.
 //! - [`hash`]: dHash (gradient, 8x8) as a `u64`, Hamming distance and duplicate grouping.
+//! - [`content_hash`]: SHA-256 of the bytes of a file, to find the copies that are byte for byte
+//!   identical (another thing than the perceptual hash).
 //! - [`index`]: the SQLite store, `<session>/cache/index.db`.
 //! - [`pipeline`]: orchestrates all of it incrementally, in parallel, with cancellation and
 //!   progress reporting.
@@ -42,12 +44,14 @@
 //! # Incremental rules
 //!
 //! A row whose path, size and modification time are unchanged is reused as is (no decoding, no
-//! hashing), provided its thumbnail file still exists. A changed file is recomputed. A row whose
+//! perceptual hashing), provided its thumbnail file still exists; if it has no [`content_hash`]
+//! yet, the file is read once to give it one and nothing else changes. A changed file is recomputed. A row whose
 //! file is no longer found is deleted together with its thumbnail, except below an input folder
 //! or sub folder that could not be read this time. A file that cannot be processed gets an
 //! `error` recorded and never aborts the run.
 
 pub mod cluster;
+pub mod content_hash;
 pub mod decode;
 pub mod deletion;
 pub mod error;

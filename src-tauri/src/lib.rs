@@ -113,6 +113,7 @@ pub fn run() {
             library_commands::library_get,
             library_commands::library_position,
             library_commands::library_ids,
+            library_commands::library_identical,
             library_commands::library_preview,
             library_commands::cluster_create,
             library_commands::cluster_rename,

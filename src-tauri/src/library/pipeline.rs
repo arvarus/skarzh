@@ -6,9 +6,14 @@
 //! 1. **Scanning**: [`scan::scan_inputs`] lists the supported files with their size and
 //!    modification time.
 //! 2. **Indexing**: a file whose row has the same path, size and modification time (and whose
-//!    thumbnail file still exists) is *unchanged* and not read at all. The others are decoded one
+//!    thumbnail file still exists) is *unchanged* and not decoded. The others are decoded one
 //!    image at a time per worker of a bounded `rayon` pool (cores - 1, at least 1): EXIF,
-//!    orientation, thumbnail, perceptual hash. The workers share a memory budget
+//!    orientation, thumbnail, perceptual hash, and the SHA-256 of the bytes of the file (the
+//!    [`content_hash`], streamed, which every file gets whether it decodes or not). An unchanged
+//!    row that has no content hash yet (an index of an older schema, or a hash that could not be
+//!    read last time) is only **hashed**: no decode, no thumbnail, the row keeps its scan time and
+//!    is still counted as unchanged. A file that cannot be hashed keeps a `NULL` hash (the image
+//!    is not failed, nothing is shown) and is tried again by the next run. The workers share a memory budget
 //!    ([`MemoryLimiter`]): a worker asks for the estimated cost of its image once the header is
 //!    read, waits when the decodes already running use up the budget, and gives it back as soon
 //!    as the full-size pixels are dropped, so the memory of a run does not grow with the number
@@ -38,7 +43,7 @@ use super::exif::ExifInfo;
 use super::index::{ExistingRow, ImageData, IndexStore};
 use super::memory::{self, MemoryLimiter};
 use super::scan::{self, ScanWarning, ScannedFile, is_under};
-use super::{CancelToken, Phase, Progress, decode, hash, thumbnail};
+use super::{CancelToken, Phase, Progress, content_hash, decode, hash, thumbnail};
 
 /// Results are written to the index at least this often...
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
@@ -192,10 +197,22 @@ fn run_with_limiter(
     let mut jobs = Vec::new();
     for file in &report.files {
         match existing.get(&file.path) {
-            Some(row) if is_unchanged(file, row, thumbnails_dir) => summary.unchanged += 1,
+            Some(row) if is_unchanged(file, row, thumbnails_dir) => {
+                if row.has_content_hash {
+                    summary.unchanged += 1;
+                } else {
+                    // Counted as unchanged once its hash is written, see `write_batch`.
+                    jobs.push(Job {
+                        file,
+                        previous: Some(row),
+                        kind: JobKind::HashOnly,
+                    });
+                }
+            }
             row => jobs.push(Job {
                 file,
                 previous: row,
+                kind: JobKind::Full,
             }),
         }
     }
@@ -253,18 +270,43 @@ fn run_with_limiter(
     Ok(summary)
 }
 
+/// What a job does with its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    /// A new or changed file: decode, thumbnail, hashes.
+    Full,
+    /// An unchanged file whose row has no content hash: read it once for the hash, nothing else.
+    HashOnly,
+}
+
 /// A file to process, with the row it replaces if any.
 struct Job<'a> {
     file: &'a ScannedFile,
     previous: Option<&'a ExistingRow>,
+    kind: JobKind,
 }
 
 /// The result of processing one file.
-struct Outcome {
+enum Outcome {
+    /// A row to write (inserted or replaced).
+    Analyzed(Box<Analyzed>),
+    /// The content hash of an unchanged row; `None` when the file could not be read.
+    Hashed(Hashed),
+}
+
+struct Analyzed {
     data: ImageData,
+    content_hash: Option<String>,
     thumbnail_written: bool,
     was_known: bool,
     previous_thumbnail: Option<String>,
+}
+
+struct Hashed {
+    path: String,
+    size: u64,
+    mtime_ns: i64,
+    content_hash: Option<String>,
 }
 
 fn is_unchanged(file: &ScannedFile, row: &ExistingRow, thumbnails_dir: &Path) -> bool {
@@ -296,6 +338,9 @@ fn process_jobs(
         .map_err(|error| LibraryError::Io(format!("cannot start the worker pool: {error}")))?;
     let abort = std::sync::atomic::AtomicBool::new(false);
     let (sender, receiver) = mpsc::channel::<Outcome>();
+    // What is done before the jobs: the unchanged rows that need nothing. The hash-only jobs are
+    // counted in `processed`, and in `summary.unchanged` only when they are written.
+    let base = summary.unchanged;
 
     let mut processed = 0usize;
     let mut failure = None;
@@ -337,7 +382,7 @@ fn process_jobs(
                         processed += batch.len();
                         batch.clear();
                         last_flush = Instant::now();
-                        on_done(summary.unchanged + processed as u64);
+                        on_done(base + processed as u64);
                     }
                     Err(error) => {
                         failure = Some(error);
@@ -369,24 +414,48 @@ fn write_batch(
 ) -> Result<(), LibraryError> {
     index.transaction(|store| {
         for outcome in batch {
-            store.upsert(&outcome.data)?;
+            match outcome {
+                Outcome::Analyzed(analyzed) => {
+                    store.upsert_with_content_hash(
+                        &analyzed.data,
+                        analyzed.content_hash.as_deref(),
+                    )?;
+                }
+                Outcome::Hashed(Hashed {
+                    path,
+                    size,
+                    mtime_ns,
+                    content_hash: Some(hash),
+                }) => {
+                    store.set_content_hash(path, *size, *mtime_ns, hash)?;
+                }
+                // Nothing to write: the row keeps no hash and the next run tries again.
+                Outcome::Hashed(_) => {}
+            }
         }
         Ok(())
     })?;
     for outcome in batch {
-        if outcome.was_known {
+        let analyzed = match outcome {
+            Outcome::Analyzed(analyzed) => analyzed,
+            Outcome::Hashed(_) => {
+                summary.unchanged += 1;
+                continue;
+            }
+        };
+        if analyzed.was_known {
             summary.updated += 1;
         } else {
             summary.new += 1;
         }
-        if outcome.data.error.is_some() {
+        if analyzed.data.error.is_some() {
             summary.failed += 1;
         }
-        if outcome.thumbnail_written {
+        if analyzed.thumbnail_written {
             summary.thumbnails_written += 1;
         }
-        if let Some(previous) = &outcome.previous_thumbnail
-            && outcome.data.thumbnail.as_ref() != Some(previous)
+        if let Some(previous) = &analyzed.previous_thumbnail
+            && analyzed.data.thumbnail.as_ref() != Some(previous)
         {
             remove_thumbnail(thumbnails_dir, previous);
         }
@@ -400,13 +469,35 @@ fn process_one(
     limiter: &MemoryLimiter,
     stop: &dyn Fn() -> bool,
 ) -> Option<Outcome> {
+    // `None` from `hash_content`: stopped while reading the file, there is nothing to record.
+    let content_hash = hash_content(job.file, stop)?;
+    if job.kind == JobKind::HashOnly {
+        return Some(Outcome::Hashed(Hashed {
+            path: job.file.path.clone(),
+            size: job.file.size,
+            mtime_ns: job.file.mtime_ns,
+            content_hash,
+        }));
+    }
     let (data, thumbnail_written) = analyze(job.file, thumbnails_dir, limiter, stop)?;
-    Some(Outcome {
+    Some(Outcome::Analyzed(Box::new(Analyzed {
         data,
+        content_hash,
         thumbnail_written,
         was_known: job.previous.is_some(),
         previous_thumbnail: job.previous.and_then(|row| row.thumbnail.clone()),
-    })
+    })))
+}
+
+/// The content hash of a file, streamed (no memory permit: the file is never held whole):
+/// `Some(None)` when it could not be read (the row gets no hash and the image is not failed for
+/// it), `None` when `stop()` interrupted the read.
+fn hash_content(file: &ScannedFile, stop: &dyn Fn() -> bool) -> Option<Option<String>> {
+    match content_hash::hash_file(Path::new(&file.path), stop) {
+        Ok(Some(hash)) => Some(Some(hash)),
+        Ok(None) => None,
+        Err(_) => Some(None),
+    }
 }
 
 /// What is derived from the pixels of one image.
