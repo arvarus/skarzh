@@ -62,6 +62,22 @@ export interface DeleteOutcome {
   notTried: number;
 }
 
+/** Whether a deletion left something to explain: images that could not be moved, or a failed call. */
+export function deleteOutcomeHasProblem(
+  outcome: DeleteOutcome | null,
+): outcome is DeleteOutcome {
+  return (
+    outcome !== null && (outcome.failed.length > 0 || outcome.error !== null)
+  );
+}
+
+/** The image the full screen view moves on to when the one shown goes to the Recycle Bin. */
+interface ViewedNeighbour {
+  /** Its position in the order once the shown image is gone. */
+  position: number;
+  record: ImageRecord;
+}
+
 /** How many times a read of a range of ids is repeated when its answer does not hold. */
 const MAX_READ_ATTEMPTS = 3;
 
@@ -234,6 +250,12 @@ export class LibraryView {
   deleteOutcome = $state.raw<DeleteOutcome | null>(null);
   /** The user asked to end the running deletion after the call in progress. */
   #stopDelete = false;
+  /**
+   * The outcome of the last deletion when it was started from the full screen view, with the
+   * image the view showed when it ended (the one it is about).
+   */
+  #viewerOutcome: { outcome: DeleteOutcome; id: number | null } | null =
+    $state.raw(null);
   /** The cluster whose images are exactly the selection, `null` when the selection is another. */
   #wholeCluster = $state.raw<Cluster | null>(null);
   /** The clusters read to tell whether the selection is one (by id), forgotten at every change. */
@@ -658,10 +680,86 @@ export class LibraryView {
    * moves the keyboard), `false` otherwise. Does nothing without a selection or while a command
    * runs.
    */
-  async deleteSelection(): Promise<boolean> {
-    if (this.commandBusy) return false;
+  deleteSelection(): Promise<boolean> {
+    if (this.commandBusy) return Promise.resolve(false);
     const ids = this.#selection.ids();
-    if (ids.length === 0) return false;
+    if (ids.length === 0) return Promise.resolve(false);
+    return this.#deleteIds(ids, {
+      drop: (deleted) => this.#dropRemoved(deleted),
+    });
+  }
+
+  /**
+   * The id of the image the full screen view shows when a deletion from it is possible: the view
+   * is open, exactly that one image is selected and its record is known. `null` otherwise.
+   */
+  get viewedImageId(): number | null {
+    if (!this.viewer.open || this.#selection.count !== 1) return null;
+    const id = this.#selectedId;
+    return id !== null && this.#selection.has(id) && this.selectedRecord
+      ? id
+      : null;
+  }
+
+  /**
+   * What the last deletion started from the full screen view did, for the view to say (the notice
+   * of the screen is hidden behind it): until it is dismissed, another deletion replaces it, or
+   * the view moves to another image than the one it ended on.
+   */
+  get viewerDeleteOutcome(): DeleteOutcome | null {
+    const own = this.#viewerOutcome;
+    return own !== null &&
+      own.outcome === this.deleteOutcome &&
+      own.id === this.#selectedId
+      ? own.outcome
+      : null;
+  }
+
+  /**
+   * Moves the file of the image shown by the full screen view to the Recycle Bin (the
+   * confirmation is the view's job; `id` is the image it asked about). It never moves anything
+   * else: it does nothing unless `id` is the image shown and exactly that image is selected
+   * (`viewedImageId`), and while a command runs. The neighbour to show next is picked **before**
+   * the call (the next image in the order, the previous one when it was the last) from the loaded
+   * records, and selected **right after it**, in the same step that takes the moved image out of
+   * the selection, so the view never closes in between and never shows a hole. The same rules as
+   * `deleteSelection` otherwise (`deleteOutcome`, the library is read again). The view closes
+   * (the selection is emptied, as for a panel) when there is no neighbour (the last image of the
+   * library), when its record is not loaded, or when the selection changed during the call.
+   * Nothing moved (any failure): the view stays on the same image, the selection as it was.
+   * Resolves with `true` when the file was moved.
+   */
+  deleteViewedImage(id: number): Promise<boolean> {
+    if (this.commandBusy || this.viewedImageId !== id) {
+      return Promise.resolve(false);
+    }
+    const target = this.#neighbourOf(id);
+    return this.#deleteIds([id], {
+      drop: (deleted) => this.#dropViewed(id, target, deleted),
+      // After the library was read again (which forgot what was read of the clusters): is the
+      // image now shown a whole cluster?
+      settled: () => this.#probeWhole(),
+      fromViewer: true,
+    });
+  }
+
+  /**
+   * What `deleteSelection` and `deleteViewedImage` share: `drop` takes the moved images out of
+   * the selection, `settled` (optional) runs once the library was read again after a call that
+   * moved something.
+   */
+  async #deleteIds(
+    ids: number[],
+    {
+      drop,
+      settled,
+      fromViewer = false,
+    }: {
+      drop: (deleted: number[]) => void;
+      settled?: () => void;
+      fromViewer?: boolean;
+    },
+  ): Promise<boolean> {
     // Numbers the action: a range read asked before it is not applied after it.
     this.#touch();
     this.deleteBusy = true;
@@ -701,12 +799,13 @@ export class LibraryView {
         }
         this.deleteProgress = { done: handled, total: ids.length };
         // The selection follows the image: what went to the Recycle Bin is no longer selected.
-        if (result.deleted.length > 0) this.#dropRemoved(result.deleted);
+        if (result.deleted.length > 0) drop(result.deleted);
         this.#forgetClusters();
         await this.refreshStats(true);
         if (this.#destroyed) return false;
+        if (result.deleted.length > 0) settled?.();
       }
-      this.deleteOutcome = {
+      const outcome: DeleteOutcome = {
         requested: ids.length,
         moved,
         failed: [...reasons].map(([code, count]) => ({ code, count })),
@@ -714,6 +813,10 @@ export class LibraryView {
         stopped,
         notTried: ids.length - handled,
       };
+      this.deleteOutcome = outcome;
+      this.#viewerOutcome = fromViewer
+        ? { outcome, id: this.#selectedId }
+        : null;
       return moved > 0;
     } finally {
       this.deleteBusy = false;
@@ -846,6 +949,8 @@ export class LibraryView {
    * selection is no longer a cluster as such and the failure of a cluster command is forgotten.
    */
   #touch(): number {
+    // What a deletion from the full screen view said belongs to the image shown then.
+    this.#viewerOutcome = null;
     this.#wholeCluster = null;
     this.clusterError = null;
     this.removalFailure = null;
@@ -871,6 +976,56 @@ export class LibraryView {
     if (this.#selection.count === 0) this.clearSelection();
     else if (focusRemoved) this.#dropFocus();
     else this.#reconcile();
+  }
+
+  /**
+   * The image to show once `id`, the one shown, is gone: the next one in the order (it takes the
+   * position of `id`), the previous one when `id` is the last. Only from fresh loaded records, and
+   * only when `id` itself is in a fresh page at the position the view shows; `null` otherwise (no
+   * neighbour, or one that cannot be told for sure).
+   */
+  #neighbourOf(id: number): ViewedNeighbour | null {
+    const index = this.selectedIndex;
+    if (index === null || this.pages.getFresh(index)?.id !== id) return null;
+    const next = index + 1 < this.total;
+    const position = next ? index : index - 1;
+    if (position < 0) return null;
+    const record = this.pages.getFresh(next ? index + 1 : index - 1);
+    return record && record.id !== id ? { position, record } : null;
+  }
+
+  /**
+   * The moved image of the full screen view leaves the selection and, in the same step, its
+   * neighbour becomes the selection and the focus, so the view stays open on it (a refresh then
+   * finds where it is, like for any selected image). When that cannot be done (no neighbour, the
+   * selection is no longer that image, the view closed) it is a plain removal from the selection.
+   */
+  #dropViewed(
+    id: number,
+    target: ViewedNeighbour | null,
+    deleted: number[],
+  ): void {
+    const stillViewed =
+      target !== null &&
+      deleted.length === 1 &&
+      deleted[0] === id &&
+      this.viewedImageId === id;
+    if (!stillViewed) {
+      this.#dropRemoved(deleted);
+      return;
+    }
+    this.#touch();
+    this.#selection.replace([refOf(target.record)]);
+    this.#seen.clear();
+    this.#seen.set(target.record.id, target.record);
+    // The position is the one the neighbour has once `id` is gone; the pages say where it is
+    // until they are read again.
+    this.#setFocus(target.position, target.record);
+    // The pages still hold the list from before the move, in which the neighbour is one place too
+    // far (or, for the previous image, right): outdated, they stop telling where it is, so the
+    // position it has now (`#knownPosition`) is the one shown at once, and the pages are read
+    // again (the old ones keep being served meanwhile: no skeleton).
+    this.pages.invalidate();
   }
 
   /**

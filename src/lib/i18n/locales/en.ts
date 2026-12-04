@@ -347,6 +347,7 @@ export const en = {
   "viewer.close": "Close the full screen view",
   "viewer.previous": "Previous image",
   "viewer.next": "Next image",
+  "viewer.delete": "Move this image to the Recycle Bin",
   "viewer.loadingImage": "Loading the image…",
   "viewer.position": "{position} / {total}",
   "viewer.preview.loading": "Loading the preview…",
