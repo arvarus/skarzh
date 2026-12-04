@@ -66,6 +66,14 @@
     return moved;
   }
 
+  // From the full screen view: it moves on to the next image by itself. Only when it closed (the
+  // last image, or one that could not be followed) the keyboard goes to the library.
+  async function deleteViewed(id: number): Promise<boolean> {
+    const moved = await view.deleteViewedImage(id);
+    if (moved && !viewer.open) await focusLibrary();
+    return moved;
+  }
+
   function dismissDeleteNotice(): void {
     view.dismissDeleteNotice();
     void focusLibrary();
@@ -335,6 +343,10 @@
     onNext={() => viewer.next()}
     onClose={() => viewer.close()}
     onRetry={() => view.preview.retry()}
+    canDelete={!view.commandBusy && view.viewedImageId !== null}
+    deleteOutcome={view.viewerDeleteOutcome}
+    onDelete={deleteViewed}
+    onDismissDelete={() => view.dismissDeleteNotice()}
   />
 {/if}
 

@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -1805,5 +1806,194 @@ describe("moving images to the Recycle Bin", () => {
       screen.getByText("1 image removed from the session."),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+  });
+
+  describe("from the full screen view", () => {
+    /** The full screen view, open on the image at `index`. */
+    async function openViewer(index: number, name = `img-${index}.jpg`) {
+      await openLibrary();
+      await fireEvent.click(cell(index));
+      await fireEvent.dblClick(cell(index));
+      return screen.findByRole("dialog", { name });
+    }
+    const deleteInViewer = (dialog: HTMLElement) =>
+      within(dialog).getByRole("button", {
+        name: "Move this image to the Recycle Bin",
+      });
+
+    it("moves the image on the Delete key and Enter, and shows the next one, keeping the view and its focus", async () => {
+      const dialog = await openViewer(2);
+
+      await fireEvent.keyDown(dialog, { key: "Delete" });
+      const question = await screen.findByRole("alertdialog", {
+        name: "Move this image to the Recycle Bin?",
+      });
+      // Enter answers: the focus starts on the confirm button. Nothing moved yet.
+      expect(inDialog("Move to the Recycle Bin")).toHaveFocus();
+      expect(calls("library_delete")).toHaveLength(0);
+      expect(dialog).toContainElement(question);
+
+      await userEvent.keyboard("{Enter}");
+
+      await screen.findByRole("dialog", { name: "img-3.jpg" });
+      expect(calls("library_delete")).toHaveLength(1);
+      expect(calls("library_delete")[0]?.[1]).toEqual({ ids: [2] });
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(viewer()).toBeInTheDocument();
+      await waitFor(() => expect(viewer()).toHaveTextContent("3 / 49"));
+      expect(within(viewer()!).getByRole("status")).toHaveTextContent(
+        "1 image moved to the Recycle Bin.",
+      );
+      // The view keeps the keyboard (on the dialog, never on a button), and the selection and the
+      // panel behind follow the image shown.
+      await waitFor(() => expect(viewer()).toHaveFocus());
+      expect(panel()).toHaveTextContent("img-3.jpg");
+      expect(cell(2)).toHaveAttribute("aria-selected", "true");
+      await fireEvent.keyDown(viewer()!, { key: "ArrowRight" });
+      await screen.findByRole("dialog", { name: "img-4.jpg" });
+    });
+
+    it("moves the image with the button, whose question starts on Cancel", async () => {
+      const dialog = await openViewer(2);
+      const open = deleteInViewer(dialog);
+      open.focus();
+      await fireEvent.click(open);
+      await screen.findByRole("alertdialog");
+      expect(inDialog("Cancel")).toHaveFocus();
+
+      await fireEvent.click(inDialog("Move to the Recycle Bin"));
+
+      await screen.findByRole("dialog", { name: "img-3.jpg" });
+      expect(calls("library_delete")[0]?.[1]).toEqual({ ids: [2] });
+    });
+
+    it("Escape closes only the question: the view, the selection and the panel stay, nothing moves, and the keys work again", async () => {
+      const dialog = await openViewer(2);
+      await fireEvent.keyDown(dialog, { key: "Delete" });
+      await screen.findByRole("alertdialog");
+
+      await fireEvent.keyDown(inDialog("Cancel"), { key: "Escape" });
+
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(viewer()).toBe(dialog);
+      expect(dialog).toHaveFocus();
+      expect(panel()).not.toBeNull();
+      expect(cell(2)).toHaveAttribute("aria-selected", "true");
+      expect(calls("library_delete")).toHaveLength(0);
+
+      await fireEvent.keyDown(dialog, { key: "ArrowRight" });
+      await screen.findByRole("dialog", { name: "img-3.jpg" });
+      await fireEvent.keyDown(viewer()!, { key: "Escape" });
+      await waitFor(() => expect(viewer()).toBeNull());
+      await waitFor(() => expect(grid()).toHaveFocus());
+      expect(panel()).not.toBeNull();
+    });
+
+    it("Cancel gives the focus back to the button in the view, not to the grid", async () => {
+      const dialog = await openViewer(2);
+      const open = deleteInViewer(dialog);
+      open.focus();
+      await fireEvent.click(open);
+      await fireEvent.click(inDialog("Cancel"));
+
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(viewer()).toBe(dialog);
+      expect(open).toHaveFocus();
+      expect(calls("library_delete")).toHaveLength(0);
+    });
+
+    it("shows the previous image when the last one is moved", async () => {
+      const dialog = await openViewer(2);
+      // Go to the last image of the library.
+      for (let i = 2; i < TOTAL - 1; i++) {
+        await fireEvent.keyDown(viewer()!, { key: "ArrowRight" });
+      }
+      await screen.findByRole("dialog", { name: `img-${TOTAL - 1}.jpg` });
+      expect(dialog).toBe(viewer());
+      await waitFor(() => expect(previewCalls()).toContain(TOTAL - 1));
+
+      await fireEvent.keyDown(viewer()!, { key: "Delete" });
+      await userEvent.keyboard("{Enter}");
+
+      await screen.findByRole("dialog", { name: `img-${TOTAL - 2}.jpg` });
+      expect(calls("library_delete")[0]?.[1]).toEqual({ ids: [TOTAL - 1] });
+      await waitFor(() =>
+        expect(viewer()).toHaveTextContent(`${TOTAL - 1} / ${TOTAL - 1}`),
+      );
+    });
+
+    it("closes the view when no image is left, and gives the keyboard to the library", async () => {
+      // A library of one image.
+      for (let i = 1; i < TOTAL; i++) gone.add(i);
+      await openLibrary();
+      await fireEvent.click(cell(0));
+      await fireEvent.dblClick(cell(0));
+      const dialog = await screen.findByRole("dialog", { name: "img-0.jpg" });
+
+      await fireEvent.keyDown(dialog, { key: "Delete" });
+      await userEvent.keyboard("{Enter}");
+
+      await waitFor(() => expect(viewer()).toBeNull());
+      expect(calls("library_delete")[0]?.[1]).toEqual({ ids: [0] });
+      expect(panel()).toBeNull();
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      // Nothing is left to show: the empty library, the keyboard on its title.
+      await screen.findByText("1 image moved to the Recycle Bin.");
+      await waitFor(() =>
+        expect(screen.getByRole("heading", { name: "Library" })).toHaveFocus(),
+      );
+    });
+
+    it("keeps the view on the same image and says why when the file cannot be moved", async () => {
+      cannotMove.set(2, "file_in_use");
+      const dialog = await openViewer(2);
+      await fireEvent.keyDown(dialog, { key: "Delete" });
+      await userEvent.keyboard("{Enter}");
+
+      const alert = await within(dialog).findByRole("alert");
+      expect(alert).toHaveTextContent("1 image could not be moved");
+      expect(alert).toHaveTextContent(
+        "Another program is using this file. Close it, then try again.",
+      );
+      expect(viewer()).toBe(dialog);
+      expect(dialog).toHaveAccessibleName("img-2.jpg");
+      expect(dialog).toHaveTextContent("3 / 50");
+      expect(cell(2)).toHaveAttribute("aria-selected", "true");
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+
+      await fireEvent.click(
+        within(dialog).getByRole("button", { name: "Dismiss" }),
+      );
+      await waitFor(() =>
+        expect(within(dialog).queryByRole("alert")).toBeNull(),
+      );
+    });
+
+    it("keeps the view on the same image when the call fails", async () => {
+      deleteFailure = backendError("delete_cancelled", "raw text");
+      const dialog = await openViewer(2);
+      await fireEvent.keyDown(dialog, { key: "Delete" });
+      await userEvent.keyboard("{Enter}");
+
+      const alert = await within(dialog).findByRole("alert");
+      expect(alert).toHaveTextContent("The session was reset");
+      expect(alert).not.toHaveTextContent("raw text");
+      expect(viewer()).toBe(dialog);
+      expect(dialog).toHaveAccessibleName("img-2.jpg");
+    });
+
+    it("has no Delete shortcut in the grid or the panel", async () => {
+      await openLibrary();
+      await fireEvent.click(cell(2));
+      const side = await screen.findByRole("complementary", {
+        name: "Selected image",
+      });
+      await fireEvent.keyDown(grid(), { key: "Delete" });
+      await fireEvent.keyDown(side, { key: "Delete" });
+      await fireEvent.keyDown(window, { key: "Delete" });
+
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(calls("library_delete")).toHaveLength(0);
+    });
   });
 });

@@ -12,6 +12,7 @@ function renderDialog(
     steps: number;
     progress: { done: number; total: number } | null;
     pending: boolean;
+    initialFocus: "cancel" | "confirm";
   }> = {},
 ) {
   const onConfirm = vi.fn();
@@ -79,6 +80,50 @@ describe("ConfirmDeleteDialog", () => {
   it("puts the focus on Cancel, the harmless choice", () => {
     renderDialog();
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+  });
+
+  it("puts the focus on the confirm button when the owner asks for it", () => {
+    renderDialog({ initialFocus: "confirm" });
+    expect(
+      screen.getByRole("button", { name: "Move to the Recycle Bin" }),
+    ).toHaveFocus();
+  });
+
+  it("still cancels on Escape and with Cancel when the focus starts on confirm", async () => {
+    const user = userEvent.setup();
+    const { onConfirm, onCancel } = renderDialog({ initialFocus: "confirm" });
+    const behind = vi.fn();
+    window.addEventListener("keydown", behind);
+
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    window.removeEventListener("keydown", behind);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(behind).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onCancel).toHaveBeenCalledTimes(2);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("confirms with Enter on the confirm button, and ignores the repeats of a held Enter or Space", async () => {
+    const user = userEvent.setup();
+    const { onConfirm } = renderDialog({ initialFocus: "confirm" });
+    const confirm = screen.getByRole("button", {
+      name: "Move to the Recycle Bin",
+    });
+
+    // The browser would press the button for these: the dialog cancels them.
+    expect(
+      await fireEvent.keyDown(confirm, { key: "Enter", repeat: true }),
+    ).toBe(false);
+    expect(await fireEvent.keyDown(confirm, { key: " ", repeat: true })).toBe(
+      false,
+    );
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    // One deliberate press answers.
+    await user.keyboard("{Enter}");
+    expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 
   it("cancels with the button and with the cancel request, without confirming", async () => {

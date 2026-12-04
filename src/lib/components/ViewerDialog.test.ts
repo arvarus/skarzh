@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -8,6 +16,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import type { PreviewState } from "#lib/image-preview.svelte.ts";
 import type { ImageRecord } from "#lib/library.ts";
+import type { DeleteOutcome } from "#lib/library-view.svelte.ts";
 import { backendError } from "../../test/backend";
 import { imageRecord } from "../../test/records";
 import ViewerDialog from "./ViewerDialog.svelte";
@@ -22,12 +31,17 @@ function renderViewer(
     total?: number;
     hasPrevious?: boolean;
     hasNext?: boolean;
+    canDelete?: boolean;
+    deleteOutcome?: DeleteOutcome | null;
+    onDelete?: (id: number) => Promise<boolean>;
   } = {},
 ) {
   const onPrevious = vi.fn();
   const onNext = vi.fn();
   const onClose = vi.fn();
   const onRetry = vi.fn();
+  const onDelete = vi.fn(props.onDelete ?? (async () => true));
+  const onDismissDelete = vi.fn();
   const result = render(ViewerDialog, {
     record: "record" in props ? props.record : imageRecord(3),
     preview: props.preview ?? { kind: "idle" },
@@ -39,8 +53,20 @@ function renderViewer(
     onNext,
     onClose,
     onRetry,
+    canDelete: props.canDelete ?? true,
+    deleteOutcome: props.deleteOutcome ?? null,
+    onDelete,
+    onDismissDelete,
   });
-  return { ...result, onPrevious, onNext, onClose, onRetry };
+  return {
+    ...result,
+    onPrevious,
+    onNext,
+    onClose,
+    onRetry,
+    onDelete,
+    onDismissDelete,
+  };
 }
 
 const dialog = () => document.querySelector("dialog")!;
@@ -164,6 +190,253 @@ describe("navigation", () => {
     await fireEvent.click(next());
     await fireEvent.keyDown(dialog(), { key: "ArrowRight" });
     expect(onNext).not.toHaveBeenCalled();
+  });
+});
+
+const outcome = (patch: Partial<DeleteOutcome> = {}): DeleteOutcome => ({
+  requested: 1,
+  moved: 0,
+  failed: [],
+  error: null,
+  stopped: false,
+  notTried: 0,
+  ...patch,
+});
+const deleteButton = () =>
+  screen.getByRole("button", { name: "Move this image to the Recycle Bin" });
+const question = () => screen.queryByRole("alertdialog");
+const confirmButton = () =>
+  within(screen.getByRole("alertdialog")).getByRole("button", {
+    name: "Move to the Recycle Bin",
+  });
+const cancelButton = () =>
+  within(screen.getByRole("alertdialog")).getByRole("button", {
+    name: "Cancel",
+  });
+
+describe("moving the image to the Recycle Bin", () => {
+  it("has a button in the bar, with its shortcut, that only asks", async () => {
+    const { onDelete } = renderViewer();
+    expect(deleteButton()).toHaveAttribute("aria-keyshortcuts", "Delete");
+    expect(deleteButton()).not.toHaveAttribute("aria-disabled");
+    expect(deleteButton().closest("header")).not.toBeNull();
+
+    await fireEvent.click(deleteButton());
+
+    expect(
+      screen.getByRole("alertdialog", {
+        name: "Move this image to the Recycle Bin?",
+      }),
+    ).toBeInTheDocument();
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it("asks with the Delete key, with the focus on the confirm button, and nothing moves yet", async () => {
+    const { onDelete } = renderViewer();
+    expect(await fireEvent.keyDown(dialog(), { key: "Delete" })).toBe(false);
+
+    expect(question()).not.toBeNull();
+    expect(confirmButton()).toHaveFocus();
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it("keeps the focus on Cancel when the question comes from the button", async () => {
+    renderViewer();
+    await fireEvent.click(deleteButton());
+    expect(cancelButton()).toHaveFocus();
+  });
+
+  it("asks once: the repeats of a held Delete, Shift+Delete and other modifiers do nothing", async () => {
+    renderViewer();
+    await fireEvent.keyDown(dialog(), { key: "Delete", repeat: true });
+    await fireEvent.keyDown(dialog(), { key: "Delete", shiftKey: true });
+    await fireEvent.keyDown(dialog(), { key: "Delete", ctrlKey: true });
+    expect(question()).toBeNull();
+
+    await fireEvent.keyDown(dialog(), { key: "Delete" });
+    expect(question()).not.toBeNull();
+    // The repeats that follow land on the question: they open nothing more and press nothing.
+    await fireEvent.keyDown(confirmButton(), { key: "Delete", repeat: true });
+    expect(screen.getAllByRole("alertdialog")).toHaveLength(1);
+  });
+
+  it("moves the image the question was about when confirmed with Enter", async () => {
+    const user = userEvent.setup();
+    const { onDelete } = renderViewer({ record: imageRecord(7) });
+    await fireEvent.keyDown(dialog(), { key: "Delete" });
+
+    await user.keyboard("{Enter}");
+
+    expect(onDelete).toHaveBeenCalledExactlyOnceWith(7);
+    await waitFor(() => expect(question()).toBeNull());
+  });
+
+  it("does not move anything on a held Enter, nor on Space repeats", async () => {
+    const { onDelete } = renderViewer();
+    await fireEvent.keyDown(dialog(), { key: "Delete" });
+    await fireEvent.keyDown(confirmButton(), { key: "Enter", repeat: true });
+    await fireEvent.keyDown(confirmButton(), { key: " ", repeat: true });
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(question()).not.toBeNull();
+  });
+
+  it("Escape closes only the question: the view stays open and does not hear the key", async () => {
+    const { onClose, onDelete } = renderViewer();
+    await fireEvent.keyDown(dialog(), { key: "Delete" });
+    const behind = vi.fn();
+    window.addEventListener("keydown", behind);
+
+    const notPrevented = await fireEvent.keyDown(confirmButton(), {
+      key: "Escape",
+    });
+    window.removeEventListener("keydown", behind);
+
+    expect(notPrevented).toBe(false);
+    expect(question()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(behind).not.toHaveBeenCalled();
+    expect(dialog()).toHaveAttribute("open");
+  });
+
+  it("ignores the other keys of the view while the question is open", async () => {
+    const { onPrevious, onNext, onClose } = renderViewer();
+    await fireEvent.keyDown(dialog(), { key: "Delete" });
+
+    await fireEvent.keyDown(confirmButton(), { key: "ArrowLeft" });
+    await fireEvent.keyDown(confirmButton(), { key: "ArrowRight" });
+    await fireEvent.keyDown(dialog(), { key: "Escape" });
+    const cancel = new Event("cancel", { cancelable: true });
+    await fireEvent(dialog(), cancel);
+
+    expect(onPrevious).not.toHaveBeenCalled();
+    expect(onNext).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(cancel.defaultPrevented).toBe(true);
+  });
+
+  it("gives the focus back to the view when the question is cancelled, and its keys work again", async () => {
+    const { onNext, onClose } = renderViewer();
+    await fireEvent.keyDown(dialog(), { key: "Delete" });
+    await fireEvent.keyDown(confirmButton(), { key: "Escape" });
+
+    expect(dialog()).toHaveFocus();
+    await fireEvent.keyDown(dialog(), { key: "ArrowRight" });
+    expect(onNext).toHaveBeenCalledOnce();
+    await fireEvent.keyDown(dialog(), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("gives the focus back to the button that asked when Cancel is pressed", async () => {
+    renderViewer();
+    deleteButton().focus();
+    await fireEvent.click(deleteButton());
+    await fireEvent.click(cancelButton());
+    expect(question()).toBeNull();
+    expect(deleteButton()).toHaveFocus();
+  });
+
+  it("keeps the focus on the view itself once the image was moved and another one is shown", async () => {
+    renderViewer();
+    deleteButton().focus();
+    await fireEvent.click(deleteButton());
+    await fireEvent.click(confirmButton());
+
+    await waitFor(() => expect(question()).toBeNull());
+    await waitFor(() => expect(dialog()).toHaveFocus());
+  });
+
+  it("keeps the focus on the button when nothing was moved", async () => {
+    renderViewer({ onDelete: async () => false });
+    deleteButton().focus();
+    await fireEvent.click(deleteButton());
+    await fireEvent.click(confirmButton());
+
+    await waitFor(() => expect(question()).toBeNull());
+    expect(deleteButton()).toHaveFocus();
+  });
+
+  it("disables the confirmation while the move runs", async () => {
+    let finish: (moved: boolean) => void = () => {};
+    const { onDelete } = renderViewer({
+      onDelete: () => new Promise((resolve) => (finish = resolve)),
+    });
+    await fireEvent.click(deleteButton());
+    await fireEvent.click(confirmButton());
+
+    expect(screen.getByRole("button", { name: "Moving…" })).toBeDisabled();
+    expect(onDelete).toHaveBeenCalledOnce();
+    finish(true);
+    await waitFor(() => expect(question()).toBeNull());
+  });
+
+  it("does nothing while it cannot (a command runs, or no image is known), and keeps the focus where it is", async () => {
+    const { onDelete } = renderViewer({ canDelete: false });
+    expect(deleteButton()).toHaveAttribute("aria-disabled", "true");
+    expect(deleteButton()).not.toBeDisabled();
+    deleteButton().focus();
+
+    await fireEvent.click(deleteButton());
+    expect(await fireEvent.keyDown(dialog(), { key: "Delete" })).toBe(false);
+
+    expect(question()).toBeNull();
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(deleteButton()).toHaveFocus();
+  });
+
+  it("does nothing while the image is not loaded", async () => {
+    renderViewer({ record: undefined });
+    await fireEvent.keyDown(dialog(), { key: "Delete" });
+    await fireEvent.click(deleteButton());
+    expect(question()).toBeNull();
+  });
+
+  it("keeps the Tab cycle through the controls (delete, close, previous, next)", () => {
+    renderViewer();
+    const order = [...dialog().querySelectorAll("button")].map(
+      (button) => button.getAttribute("aria-label") ?? button.textContent,
+    );
+    expect(order).toEqual([
+      "Move this image to the Recycle Bin",
+      "Close the full screen view",
+      "Previous image",
+      "Next image",
+    ]);
+  });
+
+  it("says what was moved in the status line, with no alert", () => {
+    renderViewer({ deleteOutcome: outcome({ moved: 1 }) });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "1 image moved to the Recycle Bin.",
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
+  });
+
+  it("shows why the image could not be moved, by code, and can be dismissed", async () => {
+    const { onDismissDelete } = renderViewer({
+      deleteOutcome: outcome({ failed: [{ code: "file_in_use", count: 1 }] }),
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("1 image could not be moved");
+    expect(alert).toHaveTextContent(
+      "Another program is using this file. Close it, then try again.",
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(onDismissDelete).toHaveBeenCalledOnce();
+  });
+
+  it("shows a failed call by its code, never the backend text", () => {
+    renderViewer({
+      deleteOutcome: outcome({
+        error: backendError("delete_cancelled", "raw text"),
+        notTried: 1,
+      }),
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("The session was reset");
+    expect(alert).not.toHaveTextContent("raw text");
   });
 });
 

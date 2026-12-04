@@ -695,3 +695,309 @@ describe("a selection of more images than one call takes", () => {
     view.destroy();
   });
 });
+
+describe("moving the image of the full screen view to the Recycle Bin", () => {
+  /** The viewer open on the image at `index` (the window around it loaded). */
+  async function viewing(index: number) {
+    const view = await opened();
+    view.pages.setWindow(Math.max(0, index - 10), Math.min(all, index + 10));
+    await settle();
+    view.viewer.openAt(index);
+    await settle();
+    expect(view.viewer.open).toBe(true);
+    expect(view.selectedRecord?.id).toBe(index);
+    return view;
+  }
+
+  it("moves on to the next image, which is selected, without ever closing the view", async () => {
+    const view = await viewing(6);
+    const seen: boolean[] = [];
+    const stop = $effect.root(() => {
+      $effect(() => {
+        seen.push(view.viewer.open);
+      });
+    });
+
+    expect(await view.deleteViewedImage(6)).toBe(true);
+    await settle();
+    stop();
+
+    expect(deleteCalls).toEqual([[6]]);
+    expect(seen.every(Boolean)).toBe(true);
+    expect(view.viewer.open).toBe(true);
+    expect(ids(view)).toEqual([7]);
+    expect(view.selectedRecord?.id).toBe(7);
+    expect(view.selectedIndex).toBe(6);
+    expect(view.viewer.position).toBe(7);
+    expect(view.total).toBe(99);
+    expect(view.pages.get(6)?.id).toBe(7);
+    // The preview follows the image now shown.
+    expect(view.previewTarget).toBe(7);
+    expect(view.deleteOutcome).toMatchObject({ requested: 1, moved: 1 });
+    expect(view.viewerDeleteOutcome).toBe(view.deleteOutcome);
+    expect(view.lastRemoval).toBeNull();
+    view.destroy();
+  });
+
+  it("shows the previous image when the one deleted was the last of the library", async () => {
+    const view = await viewing(99);
+    expect(view.viewer.hasNext).toBe(false);
+
+    expect(await view.deleteViewedImage(99)).toBe(true);
+    await settle();
+
+    expect(view.viewer.open).toBe(true);
+    expect(ids(view)).toEqual([98]);
+    expect(view.selectedRecord?.id).toBe(98);
+    expect(view.selectedIndex).toBe(98);
+    expect(view.viewer.position).toBe(99);
+    expect(view.viewer.total).toBe(99);
+    expect(view.viewer.hasNext).toBe(false);
+    view.destroy();
+  });
+
+  it("closes the view and empties the selection when no image is left", async () => {
+    all = 1;
+    const view = await viewing(0);
+
+    expect(await view.deleteViewedImage(0)).toBe(true);
+    await settle();
+
+    expect(view.viewer.open).toBe(false);
+    expect(view.hasSelection).toBe(false);
+    expect(view.selection.count).toBe(0);
+    expect(view.total).toBe(0);
+    expect(view.deleteOutcome).toMatchObject({ moved: 1 });
+    view.destroy();
+  });
+
+  it("closes the view, as a panel would, when no fresh page tells where the neighbour is", async () => {
+    const view = await viewing(6);
+    // The grid scrolled away and the library was read again: the pages around image 6 are
+    // outdated, so the neighbour cannot be told for sure.
+    view.pages.setWindow(60, 80);
+    await settle();
+    view.pages.invalidate();
+    await settle();
+    expect(view.pages.getFresh(7)).toBeUndefined();
+    expect(view.viewedImageId).toBe(6);
+
+    expect(await view.deleteViewedImage(6)).toBe(true);
+    await settle();
+
+    expect(deleteCalls).toEqual([[6]]);
+    expect(view.viewer.open).toBe(false);
+    expect(view.hasSelection).toBe(false);
+    expect(view.total).toBe(99);
+    view.destroy();
+  });
+
+  it("keeps the view on the same image, the selection and the order when the file cannot be moved", async () => {
+    cannotMove.set(6, "file_in_use");
+    const view = await viewing(6);
+
+    expect(await view.deleteViewedImage(6)).toBe(false);
+    await settle();
+
+    expect(deleteCalls).toEqual([[6]]);
+    expect(view.viewer.open).toBe(true);
+    expect(ids(view)).toEqual([6]);
+    expect(view.selectedRecord?.id).toBe(6);
+    expect(view.selectedIndex).toBe(6);
+    expect(view.total).toBe(100);
+    expect(view.deleteOutcome).toMatchObject({
+      moved: 0,
+      failed: [{ code: "file_in_use", count: 1 }],
+    });
+    expect(view.viewerDeleteOutcome).toBe(view.deleteOutcome);
+    expect(view.deleteBusy).toBe(false);
+    view.destroy();
+  });
+
+  it("keeps the view on the same image when the call fails as a whole", async () => {
+    failing.library_delete = backendError("delete_cancelled", "raw");
+    const view = await viewing(6);
+
+    expect(await view.deleteViewedImage(6)).toBe(false);
+    await settle();
+
+    expect(view.viewer.open).toBe(true);
+    expect(ids(view)).toEqual([6]);
+    expect(view.deleteOutcome?.error).toMatchObject({
+      code: "delete_cancelled",
+    });
+    expect(view.viewerDeleteOutcome).toBe(view.deleteOutcome);
+    view.destroy();
+  });
+
+  it("tells about the outcome only on the image it is about: moving on hides it, the notice of the screen stays", async () => {
+    cannotMove.set(6, "file_not_found");
+    const view = await viewing(6);
+    await view.deleteViewedImage(6);
+    await settle();
+    expect(view.viewerDeleteOutcome).not.toBeNull();
+
+    view.viewer.next();
+    await settle();
+
+    expect(view.viewerDeleteOutcome).toBeNull();
+    expect(view.deleteOutcome).not.toBeNull();
+    view.destroy();
+  });
+
+  it("does not show in the view what a deletion from the panel did", async () => {
+    const view = await withThree();
+    await view.deleteSelection();
+    await settle();
+    view.viewer.openAt(10);
+    await settle();
+
+    expect(view.deleteOutcome).not.toBeNull();
+    expect(view.viewerDeleteOutcome).toBeNull();
+    view.destroy();
+  });
+
+  it("is forgotten on dismiss and replaced by the next deletion", async () => {
+    const view = await viewing(6);
+    await view.deleteViewedImage(6);
+    await settle();
+    expect(view.viewerDeleteOutcome).not.toBeNull();
+    view.dismissDeleteNotice();
+    expect(view.viewerDeleteOutcome).toBeNull();
+
+    await view.deleteViewedImage(7);
+    await settle();
+    expect(view.viewerDeleteOutcome).toMatchObject({ requested: 1, moved: 1 });
+    expect(deleteCalls).toEqual([[6], [7]]);
+    expect(view.selectedRecord?.id).toBe(8);
+    view.destroy();
+  });
+
+  it("never moves anything but the image shown: another id, no view, several images selected", async () => {
+    const view = await viewing(6);
+    expect(view.viewedImageId).toBe(6);
+    expect(await view.deleteViewedImage(7)).toBe(false);
+    expect(await view.deleteViewedImage(-1)).toBe(false);
+
+    view.viewer.close();
+    expect(view.viewedImageId).toBeNull();
+    expect(await view.deleteViewedImage(6)).toBe(false);
+    view.destroy();
+
+    const several = await withThree();
+    several.viewer.openAt(3);
+    await settle();
+    several.selectRange(5);
+    await settle();
+    expect(several.selection.count).toBeGreaterThan(1);
+    expect(several.viewedImageId).toBeNull();
+    expect(await several.deleteViewedImage(3)).toBe(false);
+    expect(deleteCalls).toHaveLength(0);
+    several.destroy();
+  });
+
+  it("does nothing while another command runs, and blocks the others while it runs", async () => {
+    const view = await viewing(6);
+    holding.add("library_delete");
+    const first = view.deleteViewedImage(6);
+    expect(view.deleteBusy).toBe(true);
+    expect(view.commandBusy).toBe(true);
+    expect(await view.deleteViewedImage(6)).toBe(false);
+    expect(await view.deleteSelection()).toBe(false);
+    expect(await view.removeSelection()).toBe(false);
+    expect(await view.createCluster()).toBe(false);
+    release("library_delete");
+    expect(await first).toBe(true);
+    await settle();
+
+    expect(deleteCalls).toEqual([[6]]);
+    expect(calls("library_remove")).toHaveLength(0);
+    expect(view.selectedRecord?.id).toBe(7);
+    view.destroy();
+  });
+
+  it("is refused while a removal runs", async () => {
+    const view = await viewing(6);
+    const removing = view.removeSelection();
+    expect(await view.deleteViewedImage(6)).toBe(false);
+    await removing;
+    expect(deleteCalls).toHaveLength(0);
+    view.destroy();
+  });
+
+  it("follows the viewer when it moved on during the call: the image shown stays the one selected", async () => {
+    const view = await viewing(6);
+    holding.add("library_delete");
+    const deleting = view.deleteViewedImage(6);
+    // The view is modal on screen, but the state must hold whatever calls it meanwhile.
+    view.viewer.next();
+    expect(view.selectedRecord?.id).toBe(7);
+    release("library_delete");
+    expect(await deleting).toBe(true);
+    await settle();
+
+    expect(view.viewer.open).toBe(true);
+    expect(ids(view)).toEqual([7]);
+    expect(view.selectedRecord?.id).toBe(7);
+    expect(view.selectedIndex).toBe(6);
+    view.destroy();
+  });
+
+  it("is not changed by a range read asked before it", async () => {
+    const view = await viewing(6);
+    holding.add("library_ids");
+    // A range that is not loaded: read by the backend, the answer held back.
+    view.selectRange(60);
+    holding.delete("library_ids");
+
+    expect(await view.deleteViewedImage(6)).toBe(true);
+    await settle();
+    release("library_ids");
+    await settle();
+
+    expect(ids(view)).toEqual([7]);
+    expect(view.viewer.open).toBe(true);
+    view.destroy();
+  });
+
+  it("is not changed by a position lookup of the deleted image that was asked before", async () => {
+    const view = await viewing(6);
+    // A refresh asks where image 6 is: the answer (6) is held back.
+    view.pages.setWindow(60, 80);
+    await settle();
+    holding.add("library_position");
+    void view.refreshStats(true);
+    await settle();
+    view.pages.setWindow(0, 20);
+    await settle();
+    holding.delete("library_position");
+
+    expect(await view.deleteViewedImage(6)).toBe(true);
+    await settle();
+    release("library_position");
+    await settle();
+
+    expect(ids(view)).toEqual([7]);
+    expect(view.selectedRecord?.id).toBe(7);
+    expect(view.selectedIndex).toBe(6);
+    expect(view.viewer.open).toBe(true);
+    view.destroy();
+  });
+
+  it("leaves the Undo of an earlier removal as it was", async () => {
+    const view = await viewing(6);
+    view.select(2);
+    await view.removeSelection();
+    await settle();
+    const removal = view.lastRemoval;
+    expect(removal).not.toBeNull();
+    view.viewer.openAt(8);
+    await settle();
+
+    await view.deleteViewedImage(8);
+    await settle();
+
+    expect(view.lastRemoval).toEqual(removal);
+    view.destroy();
+  });
+});

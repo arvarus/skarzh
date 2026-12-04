@@ -1,13 +1,17 @@
 <script lang="ts">
-  import { t } from "#lib/i18n/index.ts";
+  import { tick } from "svelte";
+  import { t, tn } from "#lib/i18n/index.ts";
   import type { PreviewState } from "#lib/image-preview.svelte.ts";
   import type { ImageRecord } from "#lib/library.ts";
+  import type { DeleteOutcome } from "#lib/library-view.svelte.ts";
   import {
     fileName,
     imageErrorKey,
     previewErrorKey,
   } from "#lib/library-messages.ts";
   import { previewDisplay } from "#lib/preview-display.ts";
+  import ConfirmDeleteDialog from "./ConfirmDeleteDialog.svelte";
+  import DeleteProblem from "./DeleteProblem.svelte";
 
   let {
     record,
@@ -20,6 +24,10 @@
     onNext,
     onClose,
     onRetry,
+    canDelete,
+    deleteOutcome,
+    onDelete,
+    onDismissDelete,
   }: {
     /** The image shown; `undefined` while its page of the grid is not loaded yet. */
     record: ImageRecord | undefined;
@@ -34,13 +42,35 @@
     onNext: () => void;
     onClose: () => void;
     onRetry: () => void;
+    /** The image shown can be moved to the Recycle Bin now (no command is running). */
+    canDelete: boolean;
+    /** What the last move started from this view did, `null` when there is nothing to say. */
+    deleteOutcome: DeleteOutcome | null;
+    /**
+     * Moves the file of the image `id`, the one the question was asked about, to the Recycle Bin;
+     * resolves with `true` when it was moved (the view then shows another image, or closes).
+     */
+    onDelete: (id: number) => Promise<boolean>;
+    onDismissDelete: () => void;
   } = $props();
 
   const titleId = $props.id();
 
   let dialog: HTMLDialogElement;
 
+  // The confirmation of the move to the Recycle Bin, a modal dialog over this one. It is about
+  // the image that was shown when it was asked, and only that one is ever sent.
+  let confirming = $state(false);
+  let deleting = $state(false);
+  let askedId = $state(0);
+  /** By the key, Enter answers (the focus starts on the confirm button); by the button, Cancel. */
+  let askedBy = $state<"key" | "button">("button");
+
   const name = $derived(record ? fileName(record.path) : "");
+  const deleteProblem = $derived(
+    deleteOutcome !== null &&
+      (deleteOutcome.failed.length > 0 || deleteOutcome.error !== null),
+  );
 
   // What the browser did with the URLs: an image shows once loaded, a failed one is given up.
   let loadedUrl = $state<string | null>(null);
@@ -58,6 +88,18 @@
     pending,
   } = $derived(display);
 
+  // What the status line says: the preview is loading, and the image that was just moved.
+  const status = $derived(
+    [
+      pending ? t("viewer.preview.loading") : "",
+      deleteOutcome && deleteOutcome.moved > 0
+        ? tn("delete.done", deleteOutcome.moved)
+        : "",
+    ]
+      .filter((part) => part !== "")
+      .join(" "),
+  );
+
   // A native modal dialog: the rest of the page is inert and Tab stays inside. The focus starts on
   // the dialog itself (not on a button, so that a key held down to open it does not press one) and
   // goes back to the element that had it, the grid.
@@ -73,7 +115,15 @@
 
   function onkeydown(event: KeyboardEvent): void {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === "Escape") {
+    // The confirmation has the keyboard (its own Escape stops there, and the keys that bubble up
+    // from it, Enter or a repeated Delete, are not for this view).
+    if (confirming) return;
+    if (event.key === "Delete") {
+      // Never repeated (a held key opens the question once at most) and never with Shift, which
+      // means a permanent delete in Windows and does not exist here.
+      event.preventDefault();
+      if (!event.repeat && !event.shiftKey) askDelete("key");
+    } else if (event.key === "Escape") {
       // Closing is ours: the browser must not close the dialog by itself, and the screen's own
       // Escape handler (which closes the side panel) must not see this key.
       event.preventDefault();
@@ -91,7 +141,32 @@
   // The browser asks to close by another way than the key handled above: the state decides.
   function oncancel(event: Event): void {
     event.preventDefault();
-    onClose();
+    if (!confirming) onClose();
+  }
+
+  // Asking is all a button or the key does: nothing moves before the answer of the confirmation.
+  function askDelete(by: "key" | "button"): void {
+    if (!canDelete || confirming || !record) return;
+    askedId = record.id;
+    askedBy = by;
+    confirming = true;
+  }
+
+  async function confirmDelete(): Promise<void> {
+    deleting = true;
+    let moved: boolean;
+    try {
+      moved = await onDelete(askedId);
+    } finally {
+      deleting = false;
+      confirming = false;
+    }
+    // Another image is shown (this view stays): the keyboard stays here, on the dialog and not on
+    // a button, so that a held key presses nothing. When the view closed, the screen moves it.
+    if (moved) {
+      await tick();
+      if (dialog?.isConnected && dialog.open) dialog.focus();
+    }
   }
 
   // The ends are marked `aria-disabled`, not `disabled`, so that a button that has the focus keeps it.
@@ -119,6 +194,26 @@
     <span class="position">
       {t("viewer.position", { position, total })}
     </span>
+    <button
+      type="button"
+      class="control delete"
+      aria-label={t("viewer.delete")}
+      title={t("viewer.delete")}
+      aria-keyshortcuts="Delete"
+      aria-disabled={canDelete ? undefined : "true"}
+      onclick={() => askDelete("button")}
+    >
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <path
+          d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V4h6v3"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+    </button>
     <button
       type="button"
       class="control close"
@@ -217,10 +312,14 @@
 
   <footer>
     <div class="status" role="status" aria-live="polite">
-      {#if pending}
-        <span>{t("viewer.preview.loading")}</span>
-      {/if}
+      {#if status}{status}{/if}
     </div>
+    {#if deleteProblem}
+      <DeleteProblem outcome={deleteOutcome} />
+      <button type="button" onclick={onDismissDelete}>
+        {t("delete.dismiss")}
+      </button>
+    {/if}
     {#if record?.error}
       <p class="alert" role="alert">{t(imageErrorKey(record.error))}</p>
     {:else if preview.kind === "error"}
@@ -232,6 +331,19 @@
       <p class="alert" role="alert">{t("viewer.preview.displayFailed")}</p>
     {/if}
   </footer>
+
+  {#if confirming}
+    <ConfirmDeleteDialog
+      count={1}
+      steps={1}
+      progress={null}
+      pending={deleting}
+      initialFocus={askedBy === "key" ? "confirm" : "cancel"}
+      onConfirm={confirmDelete}
+      onCancel={() => (confirming = false)}
+      onStop={() => {}}
+    />
+  {/if}
 </dialog>
 
 <style>
@@ -305,10 +417,16 @@
     outline-color: var(--viewer-focus);
   }
 
-  .close {
+  .close,
+  .delete {
     flex: none;
     width: 40px;
     height: 40px;
+  }
+
+  .delete[aria-disabled="true"] {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .stage {

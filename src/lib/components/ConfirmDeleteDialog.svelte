@@ -10,6 +10,7 @@
     onConfirm,
     onCancel,
     onStop,
+    initialFocus = "cancel",
   }: {
     /** Number of images whose files would go to the Recycle Bin. */
     count: number;
@@ -23,6 +24,11 @@
     onCancel: () => void;
     /** Ends a run of several steps after the one in progress. */
     onStop: () => void;
+    /**
+     * Where the focus starts: on Cancel (the default, the harmless choice), or on the confirm
+     * button when the question was asked by a key whose owner wants Enter to answer it.
+     */
+    initialFocus?: "cancel" | "confirm";
   } = $props();
 
   const uid = $props.id();
@@ -31,6 +37,7 @@
 
   let dialog: HTMLDialogElement;
   let cancelButton: HTMLButtonElement;
+  let confirmButton: HTMLButtonElement;
   let stopping = $state(false);
 
   // A run of several steps can be stopped between two of them; a single step cannot be cancelled.
@@ -41,7 +48,7 @@
   $effect(() => {
     const opener = document.activeElement;
     dialog.showModal();
-    cancelButton.focus();
+    (initialFocus === "confirm" ? confirmButton : cancelButton).focus();
     return () => {
       if (dialog.open) dialog.close();
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
@@ -55,6 +62,12 @@
   }
 
   function onkeydown(event: KeyboardEvent): void {
+    // The repeats of a key held down (the one that opened the question, or Enter) never press
+    // the focused button: an answer is one deliberate key press.
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      return;
+    }
     if (event.key !== "Escape") return;
     // Escape only cancels the question: the screen's own Escape (it clears the selection) must
     // not see it.
@@ -114,7 +127,13 @@
           : t("delete.confirm.stop")
         : t("common.cancel")}
     </button>
-    <button type="button" class="danger" disabled={pending} onclick={onConfirm}>
+    <button
+      type="button"
+      class="danger"
+      bind:this={confirmButton}
+      disabled={pending}
+      onclick={onConfirm}
+    >
       {pending ? t("delete.confirm.pending") : t("delete.confirm.submit")}
     </button>
   </div>
