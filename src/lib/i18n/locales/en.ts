@@ -420,6 +420,146 @@ export const en = {
   },
   "delete.dismiss": "Dismiss",
 
+  // Sending images to the destination folder: copy, or move (the original goes to the Recycle Bin)
+  "transfer.section": "Send to the destination",
+  "transfer.operation.label": "What to do with the files",
+  "transfer.operation.copy": "Copy",
+  "transfer.operation.move": "Move",
+  "transfer.operation.copy.hint": "The originals stay where they are.",
+  "transfer.operation.move.hint":
+    "The originals go to the Windows Recycle Bin, from where you can restore them, and the images leave the library.",
+  "transfer.action.copy": {
+    one: "Copy this image to the destination",
+    other: "Copy these {count} images to the destination",
+  },
+  "transfer.action.move": {
+    one: "Move this image to the destination",
+    other: "Move these {count} images to the destination",
+  },
+  "transfer.hint.steps":
+    "This is done in {steps} steps of at most {max} images.",
+  "transfer.confirm.title.copy": {
+    one: "Copy this image to the destination?",
+    other: "Copy these {count} images to the destination?",
+  },
+  "transfer.confirm.title.move": {
+    one: "Move this image to the destination?",
+    other: "Move these {count} images to the destination?",
+  },
+  "transfer.confirm.checking":
+    "Checking the destination: {done} of {total} images…",
+  "transfer.confirm.checked": "The destination was checked.",
+  "transfer.confirm.planError": "The destination could not be checked",
+  "transfer.confirm.retry": "Try again",
+  "transfer.confirm.summary.ready": {
+    one: "{count} image will be written to the destination.",
+    other: "{count} images will be written to the destination.",
+  },
+  "transfer.confirm.summary.alreadyThere.copy": {
+    one: "{count} image is already there (the very same file): nothing will be written for it.",
+    other:
+      "{count} images are already there (the very same files): nothing will be written for them.",
+  },
+  "transfer.confirm.summary.alreadyThere.move": {
+    one: "{count} image is already there (the very same file): nothing will be written for it, and its original goes to the Recycle Bin.",
+    other:
+      "{count} images are already there (the very same files): nothing will be written for them, and their originals go to the Recycle Bin.",
+  },
+  "transfer.confirm.summary.conflicts": {
+    one: "{count} image has another file at its place.",
+    other: "{count} images have another file at their place.",
+  },
+  "transfer.confirm.summary.errors": {
+    one: "{count} image cannot be sent. It will be left as it is:",
+    other: "{count} images cannot be sent. They will be left as they are:",
+  },
+  "transfer.confirm.example": "For example: {path}",
+  "transfer.confirm.dateFallback": {
+    one: "{count} image has no date taken: the modification date of its file (in UTC) gives the date in its path.",
+    other:
+      "{count} images have no date taken: the modification date of their files (in UTC) gives the date in their paths.",
+  },
+  "transfer.confirm.nothing":
+    "There is nothing to send with these choices: no image would be written.",
+  "transfer.confirm.noOverwrite":
+    "Nothing in the destination is ever overwritten, replaced or deleted.",
+  "transfer.confirm.copy": "The originals are not touched.",
+  "transfer.confirm.move": {
+    one: "The original goes to the Windows Recycle Bin once its copy is verified, and the image leaves the library. You can restore the file from the Recycle Bin in Windows Explorer.",
+    other:
+      "The originals go to the Windows Recycle Bin once their copies are verified, and the images leave the library. You can restore the files from the Recycle Bin in Windows Explorer.",
+  },
+  "transfer.confirm.noUndo":
+    "skarzh cannot undo this: there is no Undo for it in the application.",
+  "transfer.confirm.steps":
+    "It is done in {steps} steps of at most {max} images, one after the other. You can stop between two steps.",
+  "transfer.confirm.progress": "{done} of {total} images handled…",
+  "transfer.confirm.submit.copy": "Copy to the destination",
+  "transfer.confirm.submit.move": "Move to the destination",
+  "transfer.confirm.pending": "Sending…",
+  "transfer.confirm.stop": "Stop after this step",
+  "transfer.confirm.stopping": "Stopping…",
+  "transfer.reason": {
+    one: "{count} image: {reason}",
+    other: "{count} images: {reason}",
+  },
+  "transfer.conflicts.label": "Images with another file at their place",
+  "transfer.conflicts.intro":
+    "Choose what to do with each one. Skip leaves the image alone; Keep both writes the copy next to the other file, as “name (1).jpg”. Nothing is overwritten.",
+  "transfer.conflicts.all": "For all of them",
+  "transfer.conflicts.skipAll": "Skip all",
+  "transfer.conflicts.keepBothAll": "Keep both for all",
+  "transfer.conflicts.skip": "Skip",
+  "transfer.conflicts.keepBoth": "Keep both",
+  "transfer.conflicts.more": {
+    one: "{count} more image follows the choice for all of them.",
+    other: "{count} more images follow the choice for all of them.",
+  },
+  "transfer.done.copy": {
+    one: "{count} image copied to the destination.",
+    other: "{count} images copied to the destination.",
+  },
+  "transfer.done.move": {
+    one: "{count} image moved to the destination.",
+    other: "{count} images moved to the destination.",
+  },
+  "transfer.existing": {
+    one: "{count} image was already at the destination.",
+    other: "{count} images were already at the destination.",
+  },
+  "transfer.skipped": {
+    one: "{count} image skipped: another file is at its place.",
+    other: "{count} images skipped: another file is at their place.",
+  },
+  "transfer.cancelled": {
+    one: "{count} image was not handled: the session was reset.",
+    other: "{count} images were not handled: the session was reset.",
+  },
+  "transfer.stopped": {
+    one: "Stopped: {count} image was left untouched.",
+    other: "Stopped: {count} images were left untouched.",
+  },
+  "transfer.failed.title": {
+    one: "{count} image could not be sent. It was left as it was and is still selected:",
+    other:
+      "{count} images could not be sent. They were left as they were and are still selected:",
+  },
+  "transfer.failed.rescan":
+    "Some files are not where the library thinks they are: scan again to update it.",
+  "transfer.sourceKept.title": {
+    one: "{count} image was copied, but its original could not go to the Recycle Bin. It stays in the library and in the destination:",
+    other:
+      "{count} images were copied, but their originals could not go to the Recycle Bin. They stay in the library and in the destination:",
+  },
+  "transfer.sourceKept.changed":
+    "The original changed after it was copied, so it was kept.",
+  "transfer.error.title": "The images could not be sent",
+  "transfer.notProcessed": {
+    one: "{count} image was not handled.",
+    other: "{count} images were not handled.",
+  },
+  "transfer.dismiss": "Dismiss",
+
   // Image display: one large image with a strip of all the images under it
   "imageDisplay.label": "Image view",
   "imageDisplay.previous": "Previous image",

@@ -2909,3 +2909,488 @@ describe("the filter bar", () => {
     ).toEqual({ name: "img-1*" });
   });
 });
+
+describe("sending images to the destination", () => {
+  /** The images the fake backend moved away (hidden from every read). */
+  let gone: Set<number>;
+  let conflicting: Set<number>;
+  let undated: Set<number>;
+  let impossible: Map<number, string>;
+  let failsToSend: Map<number, string>;
+  let planFailure: unknown;
+  let transferFailure: unknown;
+  /** Images that are in a cluster, by cluster id (for the cluster use case). */
+  let clusterOfImage: Map<number, number>;
+  const calls = (command: string) =>
+    invokeMock.mock.calls.filter(([c]) => c === command);
+  const visible = () =>
+    Array.from({ length: TOTAL }, (_, i) => i).filter((i) => !gone.has(i));
+  const targetOf = (id: number) => `E:\\sorted\\2024\\07\\img-${id}.jpg`;
+
+  beforeEach(() => {
+    gone = new Set();
+    conflicting = new Set();
+    undated = new Set();
+    impossible = new Map();
+    failsToSend = new Map();
+    planFailure = null;
+    transferFailure = null;
+    clusterOfImage = new Map();
+    records = (index) =>
+      imageRecord(index, { clusterId: clusterOfImage.get(index) ?? null });
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        switch (command) {
+          case "library_stats":
+            return {
+              total: visible().length,
+              failed: 0,
+              hashed: visible().length,
+            };
+          case "library_list": {
+            const { offset, limit } = args as { offset: number; limit: number };
+            return visible()
+              .slice(offset, offset + limit)
+              .map((id) => records(id));
+          }
+          case "library_get": {
+            const { id } = args as { id: number };
+            return visible().includes(id) ? records(id) : null;
+          }
+          case "library_position": {
+            const index = visible().indexOf((args as { id: number }).id);
+            return index < 0 ? null : index;
+          }
+          case "cluster_members": {
+            const { id } = args as { id: number };
+            const images = [...clusterOfImage]
+              .filter(([, cluster]) => cluster === id)
+              .map(([image]) => ({ id: image, size: records(image).size }));
+            return { cluster: { id, name: null, size: images.length }, images };
+          }
+          case "library_transfer_plan": {
+            if (planFailure) throw planFailure;
+            const { ids } = args as { ids: number[] };
+            return ids.map((id) => {
+              const code = impossible.get(id);
+              if (code) {
+                return {
+                  id,
+                  status: "error",
+                  code,
+                  target: null,
+                  dateFallback: false,
+                };
+              }
+              return {
+                id,
+                status: conflicting.has(id) ? "conflict" : "ready",
+                code: null,
+                target: targetOf(id),
+                dateFallback: undated.has(id),
+              };
+            });
+          }
+          case "library_transfer": {
+            if (transferFailure) throw transferFailure;
+            const { ids, operation, conflictChoices } = args as {
+              ids: number[];
+              operation: string;
+              conflictChoices: Record<string, string>;
+            };
+            const transferred: unknown[] = [];
+            const skipped: unknown[] = [];
+            const failed: unknown[] = [];
+            for (const id of ids) {
+              const code = failsToSend.get(id);
+              if (code) {
+                failed.push({ id, code });
+              } else if (conflicting.has(id) && !conflictChoices[id]) {
+                skipped.push({ id, reason: "conflict" });
+              } else {
+                transferred.push({
+                  id,
+                  target: targetOf(id),
+                  existing: false,
+                  sourceError: null,
+                });
+                if (operation === "move") gone.add(id);
+              }
+            }
+            return { transferred, skipped, failed };
+          }
+          default:
+            return base(command, args);
+        }
+      },
+    );
+  });
+
+  const button = (name: string | RegExp) =>
+    screen.getByRole("button", { name });
+  // The scan header has a Cancel of its own: ask the dialog.
+  const inDialog = (name: string) =>
+    within(screen.getByRole("alertdialog")).getByRole("button", { name });
+  /** The question is open and its plan is read: the send button works. */
+  const questionReady = (name: string) =>
+    waitFor(() => expect(inDialog(name)).toBeEnabled());
+
+  /** The panel of the image at `index`, opened with a click. */
+  async function openPanel(index: number) {
+    await openLibrary();
+    await fireEvent.click(cell(index));
+    await screen.findByRole("complementary", { name: "Selected image" });
+  }
+
+  it("is a section at the end of the single image panel, after the other actions", async () => {
+    await openPanel(2);
+    const region = screen.getByRole("region", {
+      name: "Send to the destination",
+    });
+    const panelRegions = within(panel()!)
+      .getAllByRole("region")
+      .map((r) => r.getAttribute("aria-label"));
+    expect(panelRegions.at(-1)).toBe("Send to the destination");
+    expect(region).toContainElement(
+      screen.getByRole("radio", { name: "Copy" }),
+    );
+    // Nothing is sent, nothing is read, by just opening the panel.
+    expect(calls("library_transfer_plan")).toHaveLength(0);
+    expect(calls("library_transfer")).toHaveLength(0);
+  });
+
+  it("is also in the panel of several images", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+    expect(
+      button("Copy these 2 images to the destination"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the numbers, an example target and the date warning before asking, and sends nothing until confirmed", async () => {
+    undated.add(2);
+    await openPanel(2);
+
+    const open = button("Copy this image to the destination");
+    open.focus();
+    await fireEvent.click(open);
+
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Copy this image to the destination?",
+    });
+    await questionReady("Copy to the destination");
+    expect(dialog).toHaveAccessibleDescription(
+      /1 image will be written to the destination/,
+    );
+    expect(dialog).toHaveAccessibleDescription(
+      /For example: E:\\sorted\\2024\\07\\img-2\.jpg/,
+    );
+    expect(dialog).toHaveAccessibleDescription(
+      /1 image has no date taken: the modification date of its file/,
+    );
+    expect(calls("library_transfer_plan")[0]?.[1]).toEqual({
+      ids: [2],
+      operation: "copy",
+    });
+    expect(calls("library_transfer")).toHaveLength(0);
+    expect(inDialog("Cancel")).toHaveFocus();
+
+    await fireEvent.click(inDialog("Cancel"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(calls("library_transfer")).toHaveLength(0);
+    expect(panel()).not.toBeNull();
+    expect(open).toHaveFocus();
+  });
+
+  it("Escape in the question closes only the question, not the panel", async () => {
+    await openPanel(2);
+    await fireEvent.click(button("Copy this image to the destination"));
+    await screen.findByRole("alertdialog");
+
+    await fireEvent.keyDown(inDialog("Cancel"), { key: "Escape" });
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(panel()).not.toBeNull();
+    expect(cell(2)).toHaveAttribute("aria-selected", "true");
+    expect(calls("library_transfer")).toHaveLength(0);
+  });
+
+  it("copies the image: the panel, the selection and the library stay, the result is announced and the focus goes back to the button", async () => {
+    await openPanel(2);
+    const open = button("Copy this image to the destination");
+    open.focus();
+    await fireEvent.click(open);
+    await questionReady("Copy to the destination");
+
+    await fireEvent.click(inDialog("Copy to the destination"));
+
+    await screen.findByText("1 image copied to the destination.");
+    expect(calls("library_transfer")[0]?.[1]).toEqual({
+      ids: [2],
+      operation: "copy",
+      conflictChoices: {},
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(panel()).not.toBeNull();
+    expect(cell(2)).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("50 images")).toBeInTheDocument();
+    await waitFor(() => expect(open).toHaveFocus());
+  });
+
+  it("moves the image: the question says it goes to the Recycle Bin, the panel closes and the keyboard goes to the grid", async () => {
+    await openPanel(2);
+    await fireEvent.click(screen.getByRole("radio", { name: "Move" }));
+    await fireEvent.click(button("Move this image to the destination"));
+
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Move this image to the destination?",
+    });
+    await questionReady("Move to the destination");
+    expect(dialog).toHaveAccessibleDescription(/Windows Recycle Bin/);
+    expect(dialog).toHaveAccessibleDescription(/skarzh cannot undo this/);
+    expect(calls("library_transfer")).toHaveLength(0);
+
+    await fireEvent.click(inDialog("Move to the destination"));
+
+    await screen.findByText("1 image moved to the destination.");
+    expect(calls("library_transfer")[0]?.[1]).toMatchObject({
+      ids: [2],
+      operation: "move",
+    });
+    expect(panel()).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(cell(2)).toHaveTextContent(/img-3\.jpg/));
+    expect(screen.getByText("49 images")).toBeInTheDocument();
+    await waitFor(() => expect(grid()).toHaveFocus());
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("sends the images of a cluster: select the cluster, then send", async () => {
+    clusterOfImage = new Map([
+      [2, 1],
+      [7, 1],
+      [9, 1],
+    ]);
+    await openPanel(7);
+    await fireEvent.click(button("Select the cluster"));
+    await screen.findByRole("heading", { name: "3 images selected" });
+
+    await fireEvent.click(button("Copy these 3 images to the destination"));
+    await screen.findByRole("alertdialog", {
+      name: "Copy these 3 images to the destination?",
+    });
+    await questionReady("Copy to the destination");
+    await fireEvent.click(inDialog("Copy to the destination"));
+
+    await screen.findByText("3 images copied to the destination.");
+    expect(
+      (calls("library_transfer")[0]?.[1] as { ids: number[] }).ids.sort(),
+    ).toEqual([2, 7, 9]);
+  });
+
+  it("lists the conflicts, sends the choices and reports what was left alone", async () => {
+    conflicting = new Set([2, 4]);
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(3), { ctrlKey: true });
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "3 images selected" });
+    await fireEvent.click(button("Copy these 3 images to the destination"));
+
+    const list = await screen.findByRole("region", {
+      name: "Images with another file at their place (2)",
+    });
+    // Skip is the default: nothing is overwritten unless the user asks to keep both.
+    expect(
+      within(list).getAllByRole("radio", { name: "Skip" })[0],
+    ).toBeChecked();
+    await fireEvent.click(
+      within(list).getAllByRole("radio", { name: "Keep both" })[1]!,
+    );
+    await fireEvent.click(inDialog("Copy to the destination"));
+
+    await screen.findByText(/2 images copied to the destination\./);
+    const args = calls("library_transfer")[0]?.[1] as {
+      ids: number[];
+      conflictChoices: Record<string, string>;
+    };
+    // Image 2 is skipped by the choice: it is not sent at all.
+    expect([...args.ids].sort()).toEqual([3, 4]);
+    expect(args.conflictChoices).toEqual({ 4: "keepBoth" });
+    expect(
+      screen.getByText(/1 image skipped: another file is at its place\./),
+    ).toBeInTheDocument();
+  });
+
+  it("applies one choice to all the conflicts", async () => {
+    conflicting = new Set([2, 3]);
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(3), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+    await fireEvent.click(button("Copy these 2 images to the destination"));
+    await screen.findByRole("region", {
+      name: "Images with another file at their place (2)",
+    });
+    // Nothing to send while every conflict is skipped.
+    expect(inDialog("Copy to the destination")).toBeDisabled();
+
+    await fireEvent.click(inDialog("Keep both for all"));
+    expect(inDialog("Copy to the destination")).toBeEnabled();
+    await fireEvent.click(inDialog("Copy to the destination"));
+
+    await screen.findByText("2 images copied to the destination.");
+    expect(
+      (calls("library_transfer")[0]?.[1] as { conflictChoices: object })
+        .conflictChoices,
+    ).toEqual({ 2: "keepBoth", 3: "keepBoth" });
+  });
+
+  it("says there is nothing to send when every image is a conflict left alone or impossible", async () => {
+    conflicting = new Set([2]);
+    impossible.set(3, "file_not_found");
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(3), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+    await fireEvent.click(button("Copy these 2 images to the destination"));
+
+    const dialog = await screen.findByRole("alertdialog");
+    await waitFor(() =>
+      expect(dialog).toHaveAccessibleDescription(/There is nothing to send/),
+    );
+    expect(dialog).toHaveAccessibleDescription(
+      /1 image cannot be sent. It will be left as it is/,
+    );
+    expect(inDialog("Copy to the destination")).toBeDisabled();
+  });
+
+  it("keeps the images that failed selected and says why, by reason, in an alert", async () => {
+    failsToSend.set(4, "disk_full");
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+    await fireEvent.click(screen.getByRole("radio", { name: "Move" }));
+    await fireEvent.click(button("Move these 2 images to the destination"));
+    await questionReady("Move to the destination");
+    await fireEvent.click(inDialog("Move to the destination"));
+
+    await screen.findByText("1 image moved to the destination.");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("1 image could not be sent");
+    expect(alert).toHaveTextContent(
+      "There is no space left in the destination folder.",
+    );
+    // Image 4 is still in the library and selected.
+    const complementary = await screen.findByRole("complementary", {
+      name: "Selected image",
+    });
+    expect(complementary).toHaveTextContent("img-4.jpg");
+    await waitFor(() => expect(grid()).toHaveFocus());
+    expect(screen.getByText("49 images")).toBeInTheDocument();
+  });
+
+  it("shows a plan that failed by its code with a way to ask again, and sends nothing", async () => {
+    planFailure = backendError("no_session", "raw text");
+    await openPanel(2);
+    await fireEvent.click(button("Copy this image to the destination"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The destination could not be checked");
+    expect(alert).toHaveTextContent("There is no saved session.");
+    expect(alert).not.toHaveTextContent("raw text");
+    expect(inDialog("Copy to the destination")).toBeDisabled();
+
+    planFailure = null;
+    await fireEvent.click(inDialog("Try again"));
+    await questionReady("Copy to the destination");
+    expect(calls("library_transfer")).toHaveLength(0);
+  });
+
+  it("shows a call that failed as a whole by its code and keeps the selection and the focus on the button", async () => {
+    transferFailure = backendError("transfer_cancelled", "raw text");
+    await openPanel(2);
+    const open = button("Copy this image to the destination");
+    open.focus();
+    await fireEvent.click(open);
+    await questionReady("Copy to the destination");
+    await fireEvent.click(inDialog("Copy to the destination"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The images could not be sent");
+    expect(alert).toHaveTextContent("The session was reset before the files");
+    expect(alert).not.toHaveTextContent("raw text");
+    expect(panel()).not.toBeNull();
+    await waitFor(() => expect(open).toHaveFocus());
+  });
+
+  it("dismisses the notice and gives the keyboard to the grid", async () => {
+    await openPanel(2);
+    await fireEvent.click(button("Copy this image to the destination"));
+    await questionReady("Copy to the destination");
+    await fireEvent.click(inDialog("Copy to the destination"));
+    await screen.findByText("1 image copied to the destination.");
+
+    await fireEvent.click(button("Dismiss"));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText("1 image copied to the destination."),
+      ).toBeNull(),
+    );
+    await waitFor(() => expect(grid()).toHaveFocus());
+  });
+
+  it("has no keyboard shortcut: Delete and Ctrl+C in the grid send nothing", async () => {
+    await openPanel(2);
+    grid().focus();
+    await fireEvent.keyDown(grid(), { key: "Delete" });
+    await fireEvent.keyDown(grid(), { key: "c", ctrlKey: true });
+    expect(calls("library_transfer_plan")).toHaveLength(0);
+    expect(calls("library_transfer")).toHaveLength(0);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  describe("in the image display", () => {
+    it("is in the panel, and a move shows the next image and gives the keyboard to the strip", async () => {
+      await openLibrary();
+      await fireEvent.click(cell(2));
+      await fireEvent.click(
+        within(screen.getByRole("group", { name: "Display" })).getByRole(
+          "button",
+          { name: "Image" },
+        ),
+      );
+      await screen.findByRole("listbox");
+      const aside = screen.getByRole("complementary", {
+        name: "Selected image",
+      });
+      expect(
+        within(aside).getByRole("region", { name: "Send to the destination" }),
+      ).toBeInTheDocument();
+
+      await fireEvent.click(screen.getByRole("radio", { name: "Move" }));
+      await fireEvent.click(button("Move this image to the destination"));
+      await questionReady("Move to the destination");
+      await fireEvent.click(inDialog("Move to the destination"));
+
+      await screen.findByText("1 image moved to the destination.");
+      await waitFor(() =>
+        expect(document.querySelector("img.full")).toHaveAttribute(
+          "alt",
+          "img-3.jpg",
+        ),
+      );
+      expect(screen.getByText("49 images")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("listbox", { name: "Image strip" }),
+        ).toHaveFocus(),
+      );
+    });
+  });
+});

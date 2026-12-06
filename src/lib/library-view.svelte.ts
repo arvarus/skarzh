@@ -18,6 +18,7 @@ import {
   getImage,
   getImagePosition,
   getLibraryStats,
+  getTransferPlan,
   isEmptyFilter,
   listExtensions,
   listImageIds,
@@ -25,6 +26,7 @@ import {
   MAX_DELETED_IMAGES,
   MAX_IDS_PAGE,
   MAX_REMOVED_IMAGES,
+  MAX_TRANSFERRED_IMAGES,
   removeImages,
   renameCluster,
   normaliseFilter,
@@ -32,8 +34,10 @@ import {
   sameFilter,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
+  transferImages,
   type Cluster,
   type ClusterMembers,
+  type ConflictChoice,
   type DeleteResult,
   type ExtensionCount,
   type ImageFilter,
@@ -42,10 +46,25 @@ import {
   type ImageSort,
   type LibraryStats,
   type SimilarityLevel,
+  type TransferOperation,
+  type TransferResult,
 } from "./library";
 import { ScanState } from "./scan-state.svelte";
 import { toAppError, type AppError } from "./session";
 import { throttle } from "./throttle";
+import {
+  actionableCount,
+  addPlanned,
+  allChoices,
+  countCode,
+  defaultChoices,
+  emptySummary,
+  sendList,
+  withChoice,
+  type TransferChoices,
+  type TransferOutcome,
+  type TransferPlan,
+} from "./transfer";
 
 /** How often the number of images is read while a scan runs. */
 export const STATS_REFRESH_MS = 1000;
@@ -239,6 +258,20 @@ function refOf(record: ImageRecord): ImageRef {
  * `dismissDeleteNotice()` or the next deletion. The Undo of a removal is not touched: the backend
  * simply restores fewer images when some were deleted since.
  *
+ * **Sending to the destination folder**: `planTransfer()` reads, without writing anything, what a
+ * copy or a move of the selected images would do (`transferPlan`: the state of the target of every
+ * image, in calls of at most `MAX_TRANSFERRED_IMAGES`), `setTransferChoice` /
+ * `setAllTransferChoices` say what to do with the images whose target holds another file (skip,
+ * the default, or keep both: nothing is ever overwritten), and `transferSelection()` sends **the
+ * images the plan was made for** (never the selection as it is by then), in calls of at most
+ * `MAX_TRANSFERRED_IMAGES` made one after the other. It is a command like the others
+ * (`commandBusy`, also true while it runs: `transferBusy`, with `transferProgress` and
+ * `stopTransfer()`). A copy leaves the library and the selection as they are; after each call of a
+ * move the images whose original went to the Recycle Bin leave the selection exactly as a
+ * deletion does (`#dropRemoved`, or the neighbour in the image display) and the library is read
+ * again. `transferOutcome` says what happened, by reason, until `dismissTransferNotice()` or the
+ * next run (the next action on the selection does not clear it).
+ *
  * **Identical images**: `identical` (`IdenticalImages`, which the screen keeps pointed at
  * `identicalTarget`, the single selected image) holds the other images with exactly the same
  * bytes. It is read again whenever the library is (`refreshStats` with a changed count or
@@ -356,6 +389,22 @@ export class LibraryView {
    */
   #viewerOutcome: { outcome: DeleteOutcome; id: number | null } | null =
     $state.raw(null);
+  /** What a transfer does with the files; chosen in the panel, kept for the life of the screen. */
+  transferOperation = $state<TransferOperation>("copy");
+  /** The plan of the images the question is about, `null` when no question is open. */
+  transferPlan = $state.raw<TransferPlan | null>(null);
+  /** What to do with the conflicts of the plan. */
+  transferChoices = $state.raw<TransferChoices>(defaultChoices());
+  /** A transfer is running (the buttons of the selection wait). */
+  transferBusy = $state(false);
+  /** While a transfer runs: how many images were handled out of how many, `null` otherwise. */
+  transferProgress = $state.raw<{ done: number; total: number } | null>(null);
+  /** What the last transfer did, until dismissed or replaced by the next one. */
+  transferOutcome = $state.raw<TransferOutcome | null>(null);
+  /** The user asked to end the running transfer after the call in progress. */
+  #stopTransfer = false;
+  /** Numbers the plans: a late answer for a plan that was closed or replaced is ignored. */
+  #planRequest = 0;
   /** The cluster whose images are exactly the selection, `null` when the selection is another. */
   #wholeCluster = $state.raw<Cluster | null>(null);
   /** The clusters read to tell whether the selection is one (by id), forgotten at every change. */
@@ -507,11 +556,32 @@ export class LibraryView {
   }
 
   /**
-   * A command on the selection (a cluster command, a removal, an undo or a move to the Recycle
-   * Bin) is running.
+   * A command on the selection (a cluster command, a removal, an undo, a move to the Recycle Bin
+   * or a transfer to the destination) is running.
    */
   get commandBusy(): boolean {
-    return this.clusterBusy || this.removalBusy || this.deleteBusy;
+    return (
+      this.clusterBusy ||
+      this.removalBusy ||
+      this.deleteBusy ||
+      this.transferBusy
+    );
+  }
+
+  /** How many calls sending the selection takes (`MAX_TRANSFERRED_IMAGES` each). */
+  get transferSteps(): number {
+    return Math.ceil(this.#selection.count / MAX_TRANSFERRED_IMAGES);
+  }
+
+  /**
+   * How many images a send would act on with the plan and the choices as they are (`0`: there is
+   * nothing to send, the confirmation says so).
+   */
+  get transferActionable(): number {
+    const plan = this.transferPlan;
+    return plan?.state === "ready"
+      ? actionableCount(plan, this.transferChoices)
+      : 0;
   }
 
   /** How many calls moving the selection to the Recycle Bin takes (`MAX_DELETED_IMAGES` each). */
@@ -1042,6 +1112,252 @@ export class LibraryView {
     this.deleteOutcome = null;
   }
 
+  /** Chooses copy or move for the next send (what the choice of the panel sets). */
+  setTransferOperation(operation: TransferOperation): void {
+    if (operation === "copy" || operation === "move") {
+      this.transferOperation = operation;
+    }
+  }
+
+  /**
+   * Reads what sending the selected images (`transferOperation`) would do: the state of the target
+   * of each one, an example path, the images that have no date taken and the conflicts, without
+   * writing anything. The ids are copied now, asked in calls of at most `MAX_TRANSFERRED_IMAGES`
+   * made one after the other, and are the only ones `transferSelection` will send;
+   * `transferPlan` follows (`loading` with how many were checked, then `ready` or `failed`). Any
+   * choice made for an earlier plan is forgotten. `true` when the plan is ready, `false` when
+   * there is nothing to plan, a command runs or the plan failed.
+   */
+  async planTransfer(): Promise<boolean> {
+    if (this.commandBusy || this.#destroyed) return false;
+    const ids = this.#selection.ids();
+    if (ids.length === 0) return false;
+    const operation = this.transferOperation;
+    const request = ++this.#planRequest;
+    const summary = emptySummary();
+    const plan = (
+      state: TransferPlan["state"],
+      checked: number,
+      error: AppError | null = null,
+    ): TransferPlan => ({ operation, ids, state, checked, error, summary });
+    this.transferChoices = defaultChoices();
+    this.transferPlan = plan("loading", 0);
+    let checked = 0;
+    try {
+      for (let start = 0; start < ids.length; start += MAX_TRANSFERRED_IMAGES) {
+        const chunk = ids.slice(start, start + MAX_TRANSFERRED_IMAGES);
+        const planned = await getTransferPlan(chunk, operation);
+        if (this.#destroyed || request !== this.#planRequest) return false;
+        // Checked, not trusted: one line per image asked, in the order asked.
+        if (
+          !Array.isArray(planned) ||
+          planned.length !== chunk.length ||
+          planned.some((line, i) => line.id !== chunk[i])
+        ) {
+          this.transferPlan = plan("failed", checked, {
+            code: "internal_error",
+            message: "",
+          });
+          return false;
+        }
+        addPlanned(summary, planned);
+        checked += chunk.length;
+        this.transferPlan = plan("loading", checked);
+      }
+      this.transferPlan = plan("ready", ids.length);
+      return true;
+    } catch (error) {
+      if (this.#destroyed || request !== this.#planRequest) return false;
+      this.transferPlan = plan("failed", checked, toAppError(error));
+      return false;
+    }
+  }
+
+  /**
+   * Drops the plan (the question was closed): an answer still on its way is ignored. Does nothing
+   * while a transfer runs (the run takes care of it).
+   */
+  discardTransferPlan(): void {
+    if (this.transferBusy) return;
+    this.#planRequest++;
+    this.transferPlan = null;
+    this.transferChoices = defaultChoices();
+  }
+
+  /** Chooses what to do with one conflict of the plan. */
+  setTransferChoice(id: number, choice: ConflictChoice): void {
+    if (this.transferBusy || this.transferPlan?.state !== "ready") return;
+    if (choice !== "skip" && choice !== "keepBoth") return;
+    this.transferChoices = withChoice(this.transferChoices, id, choice);
+  }
+
+  /** Chooses the same thing for every conflict of the plan (the ones changed one by one too). */
+  setAllTransferChoices(choice: ConflictChoice): void {
+    if (this.transferBusy || this.transferPlan?.state !== "ready") return;
+    if (choice !== "skip" && choice !== "keepBoth") return;
+    this.transferChoices = allChoices(choice);
+  }
+
+  /**
+   * Sends the images of the plan (`planTransfer`, `ready`; the confirmation is the screen's job)
+   * in calls of at most `MAX_TRANSFERRED_IMAGES` made one after the other. **Only the images the
+   * plan was made for are sent**, whatever the selection became since, and not the ones the plan
+   * found impossible nor the conflicts left alone. A conflict gets the user's choice; nothing is
+   * ever overwritten, so a file that appeared at a target after the plan is a skipped image, not a
+   * replaced file. Nothing to do (`transferActionable` is 0) sends nothing. For a move, after
+   * **each** call the images whose original went to the Recycle Bin (no `sourceError`) leave the
+   * selection and the library like after a deletion, and the library is read again; a copy
+   * changes neither. An image that could not be sent stays selected and is counted by reason in
+   * `transferOutcome`, which also holds a call that failed as a whole (the run stops there: the
+   * backend only does that when nothing was done) and what was not tried. The outcome is not
+   * forgotten by the next action on the selection. Resolves with `true` when at least one image
+   * left the library (the panel may be gone: the screen moves the keyboard).
+   */
+  transferSelection(): Promise<boolean> {
+    const plan = this.transferPlan;
+    if (this.commandBusy || plan?.state !== "ready") {
+      return Promise.resolve(false);
+    }
+    if (actionableCount(plan, this.transferChoices) === 0) {
+      return Promise.resolve(false);
+    }
+    const send = sendList(plan.summary, this.transferChoices);
+    // In the image display the image moved away is replaced by its neighbour, as for a deletion.
+    if (plan.operation === "move" && this.#followsImage(send.ids)) {
+      const id = send.ids[0]!;
+      const target = this.#neighbourOf(id);
+      return this.#transferIds(plan, send, {
+        drop: (gone) => this.#dropViewed(id, target, gone),
+        settled: () => this.#probeWhole(),
+      });
+    }
+    return this.#transferIds(plan, send, {
+      drop: (gone) => this.#dropRemoved(gone),
+    });
+  }
+
+  /** The run of `transferSelection`: `drop` takes the images that left out of the selection. */
+  async #transferIds(
+    plan: TransferPlan,
+    send: ReturnType<typeof sendList>,
+    { drop, settled }: { drop: (gone: number[]) => void; settled?: () => void },
+  ): Promise<boolean> {
+    const { operation } = plan;
+    // Numbers the action: a range read asked before it is not applied after it.
+    this.#touch();
+    this.transferBusy = true;
+    this.transferOutcome = null;
+    this.transferProgress = { done: 0, total: send.ids.length };
+    this.#stopTransfer = false;
+    let done = 0;
+    let existing = 0;
+    let skipped = send.skipped;
+    let cancelled = 0;
+    let handled = 0;
+    let left = 0;
+    let error: AppError | null = null;
+    let stopped = false;
+    const sourceKept: { code: string; count: number }[] = [];
+    // What the plan found impossible is reported like what the run failed to do.
+    const failed = plan.summary.errors.map((reason) => ({ ...reason }));
+    try {
+      for (
+        let start = 0;
+        start < send.ids.length;
+        start += MAX_TRANSFERRED_IMAGES
+      ) {
+        if (start > 0 && this.#stopTransfer) {
+          stopped = true;
+          break;
+        }
+        const chunk = send.ids.slice(start, start + MAX_TRANSFERRED_IMAGES);
+        const choices: Record<number, ConflictChoice> = {};
+        for (const id of chunk) {
+          const choice = send.choices[id];
+          if (choice) choices[id] = choice;
+        }
+        let result: TransferResult;
+        try {
+          result = await transferImages(chunk, operation, choices);
+        } catch (failure) {
+          if (this.#destroyed) return false;
+          error = toAppError(failure);
+          // The backend fails as a whole only when nothing was done, but the library is read
+          // again after any outcome of a move all the same.
+          if (operation === "move") {
+            this.#forgetClusters();
+            await this.refreshStats(true);
+          }
+          break;
+        }
+        if (this.#destroyed) return false;
+        handled = start + chunk.length;
+        // The images whose original is gone (a copy: none) and so are no longer in the library.
+        const gone: number[] = [];
+        for (const image of result.transferred) {
+          if (image.sourceError !== null) {
+            countCode(sourceKept, image.sourceError);
+            continue;
+          }
+          if (image.existing) existing++;
+          else done++;
+          if (operation === "move") gone.push(image.id);
+        }
+        for (const image of result.skipped) {
+          if (image.reason === "cancelled") cancelled++;
+          else skipped++;
+        }
+        for (const image of result.failed) countCode(failed, image.code);
+        this.transferProgress = { done: handled, total: send.ids.length };
+        if (operation === "move") {
+          // The selection follows the image: what went to the Recycle Bin is no longer selected.
+          if (gone.length > 0) {
+            left += gone.length;
+            drop(gone);
+          }
+          this.#forgetClusters();
+          await this.refreshStats(true);
+          if (this.#destroyed) return false;
+          if (gone.length > 0) settled?.();
+        }
+      }
+      this.transferOutcome = {
+        operation,
+        requested: plan.ids.length,
+        done,
+        existing,
+        sourceKept,
+        skipped,
+        cancelled,
+        failed,
+        error,
+        stopped,
+        notTried: send.ids.length - handled,
+      };
+      return left > 0;
+    } finally {
+      this.transferBusy = false;
+      this.transferProgress = null;
+      // The question is over, whatever happened.
+      this.#planRequest++;
+      this.transferPlan = null;
+      this.transferChoices = defaultChoices();
+    }
+  }
+
+  /**
+   * Ends the running transfer after the call in progress: what was sent stays sent, the images
+   * not yet sent are left alone (`transferOutcome.stopped`). Only a run of several calls can stop.
+   */
+  stopTransfer(): void {
+    if (this.transferBusy) this.#stopTransfer = true;
+  }
+
+  /** Closes the notice of the last transfer. */
+  dismissTransferNotice(): void {
+    this.transferOutcome = null;
+  }
+
   /** Closes the Undo notice, and what it says of the last undo or failure. */
   dismissRemovalNotice(): void {
     this.lastRemoval = null;
@@ -1164,6 +1480,7 @@ export class LibraryView {
   /** Stops listening and timers. The screen calls it when it goes away. */
   destroy(): void {
     this.#destroyed = true;
+    this.#planRequest++;
     this.filterForm.destroy();
     this.#refreshStatsThrottled.cancel();
     this.scan.destroy();

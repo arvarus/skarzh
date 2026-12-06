@@ -522,6 +522,105 @@ export function deleteImages(ids: number[]): Promise<DeleteResult> {
 }
 
 /**
+ * The most images one `library_transfer_plan` or `library_transfer` call takes (each file is
+ * copied, read back and possibly hashed again): a bigger selection is sent in several calls, one
+ * after the other (`LibraryView.planTransfer`, `transferSelection`).
+ */
+export const MAX_TRANSFERRED_IMAGES = 1000;
+
+/** What a transfer does with the files: copy them, or copy them and send the originals to the bin. */
+export type TransferOperation = "copy" | "move";
+
+/** What to do with an image whose destination already holds another file (never overwrite). */
+export type ConflictChoice = "skip" | "keepBoth";
+
+/** What the plan found at the target of an image. */
+export type PlanStatus = "ready" | "alreadyThere" | "conflict" | "error";
+
+/** One line of the plan of `library_transfer_plan`, in the order of the ids asked. */
+export interface PlannedImage {
+  id: number;
+  status: PlanStatus;
+  /** The error code of an `error` status, `null` otherwise. */
+  code: string | null;
+  /** The path the file would get, `null` when it could not be worked out. */
+  target: string | null;
+  /** The path uses the modification date of the file: the image has no date taken. */
+  dateFallback: boolean;
+}
+
+/** An image that is at the destination. */
+export interface TransferredImage {
+  id: number;
+  /** Where the file is (with `keepBoth`, the name it got). */
+  target: string;
+  /** The very same file was already there: nothing was written. */
+  existing: boolean;
+  /**
+   * `move` only: the copy is there but the original could not go to the Recycle Bin (an error
+   * code): the image stays in the library.
+   */
+  sourceError: string | null;
+}
+
+/** An image the call did not handle, without it being a failure. */
+export interface SkippedImage {
+  id: number;
+  /** `conflict` (another file there and no choice), `skip` (the choice) or `cancelled` (a reset began). */
+  reason: "conflict" | "skip" | "cancelled";
+}
+
+/** An image that could not be sent: nothing was written for it and its original is untouched. */
+export interface TransferFailure {
+  id: number;
+  code: string;
+}
+
+/** What `library_transfer` answers, each list in the order of the ids given. */
+export interface TransferResult {
+  transferred: TransferredImage[];
+  skipped: SkippedImage[];
+  failed: TransferFailure[];
+}
+
+/**
+ * Reads what a transfer of these images would do (`MAX_TRANSFERRED_IMAGES` at most per call, none
+ * or more fails with `invalid_argument`): one line per image, in the order of the ids, with the
+ * state of its target (`ready`, `alreadyThere`, `conflict`, or an `error` with its code), the path
+ * it would get and whether that path uses the modification date. Writes nothing, not even the
+ * output folder.
+ */
+export function getTransferPlan(
+  ids: number[],
+  operation: TransferOperation,
+): Promise<PlannedImage[]> {
+  return invokeCommand<PlannedImage[]>("library_transfer_plan", {
+    ids,
+    operation,
+  });
+}
+
+/**
+ * Copies or moves the files of these images to the destination folder (`MAX_TRANSFERRED_IMAGES`
+ * at most per call). `conflictChoices` maps an image id to what to do when another file is at its
+ * target (`keepBoth` writes the copy next to it); a conflict without a choice is skipped, and
+ * nothing is ever overwritten. A `move` sends the originals to the Windows Recycle Bin once their
+ * copy is verified. Files already written are always reported: the call fails as a whole only
+ * when nothing was done (`invalid_argument`, `no_session`, an index code, `transfer_cancelled`).
+ */
+export function transferImages(
+  ids: number[],
+  operation: TransferOperation,
+  conflictChoices: Record<number, ConflictChoice> = {},
+): Promise<TransferResult> {
+  return invokeCommand<TransferResult>("library_transfer", {
+    ids,
+    operation,
+    conflictChoices,
+  });
+}
+
+/**
  * Groups of duplicate images, as lists of ids (largest group first). Two images are duplicates
  * when their hashes differ by at most `maxDistance` bits (0 to 64, default
  * {@link DEFAULT_MAX_DISTANCE}); a value out of range fails with `invalid_argument`.
