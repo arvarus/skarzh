@@ -115,6 +115,9 @@ export const en = {
   "library.sort.dateTaken": "Date taken",
   "library.sort.similarity": "Similarity",
   "library.sort.cluster": "Cluster",
+  "library.display.label": "Display",
+  "library.display.grid": "Grid",
+  "library.display.image": "Image",
   "library.similarity.label": "Similarity level",
   "library.similarity.strict": "Strict",
   "library.similarity.standard": "Standard",
@@ -352,6 +355,15 @@ export const en = {
     other: "{count} images were not handled.",
   },
   "delete.dismiss": "Dismiss",
+
+  // Image display: one large image with a strip of all the images under it
+  "imageDisplay.label": "Image view",
+  "imageDisplay.previous": "Previous image",
+  "imageDisplay.next": "Next image",
+  "imageDisplay.position": "{position} / {total}",
+  "imageDisplay.preview.loading": "Loading the preview…",
+  "imageDisplay.preview.displayFailed": "The preview could not be displayed.",
+  "filmstrip.label": "Image strip",
 
   // Full screen view
   "viewer.close": "Close the full screen view",

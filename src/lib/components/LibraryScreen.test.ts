@@ -25,6 +25,7 @@ import {
   routeInvoke,
   session,
 } from "../../test/backend";
+import { forgetDisplayMode } from "#lib/display-mode.ts";
 import { stubGridViewport } from "../../test/grid";
 import { imageRecord } from "../../test/records";
 import LibraryScreen from "./LibraryScreen.svelte";
@@ -72,6 +73,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   viewport.restore();
+  forgetDisplayMode();
 });
 
 const grid = () => screen.getByRole("grid");
@@ -2102,5 +2104,461 @@ describe("identical images in the panel", () => {
     expect(section()).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("complementary")).not.toHaveTextContent("raw text");
+  });
+});
+
+describe("the image display", () => {
+  /** The images the fake backend hides (removed or moved to the bin). */
+  let hidden: Set<number>;
+  let total: number;
+  let lastDeleted: number[];
+  const calls = (command: string) =>
+    invokeMock.mock.calls.filter(([c]) => c === command);
+  const visible = () =>
+    Array.from({ length: total }, (_, i) => i).filter((i) => !hidden.has(i));
+
+  beforeEach(() => {
+    hidden = new Set();
+    total = TOTAL;
+    lastDeleted = [];
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        switch (command) {
+          case "library_stats":
+            return {
+              total: visible().length,
+              failed: 0,
+              hashed: visible().length,
+            };
+          case "library_list": {
+            const { offset, limit } = args as { offset: number; limit: number };
+            return visible()
+              .slice(offset, offset + limit)
+              .map((id) => records(id));
+          }
+          case "library_get": {
+            const { id } = args as { id: number };
+            return visible().includes(id) ? records(id) : null;
+          }
+          case "library_position": {
+            const index = visible().indexOf((args as { id: number }).id);
+            return index < 0 ? null : index;
+          }
+          case "library_remove": {
+            const { ids } = args as { ids: number[] };
+            for (const id of ids) hidden.add(id);
+            return { removalId: 7, removed: ids.length };
+          }
+          case "library_restore": {
+            hidden.clear();
+            return { restored: 1 };
+          }
+          case "library_delete": {
+            const { ids } = args as { ids: number[] };
+            lastDeleted = ids;
+            for (const id of ids) hidden.add(id);
+            return { deleted: ids, failed: [] };
+          }
+          default:
+            return base(command, args);
+        }
+      },
+    );
+  });
+
+  const strip = () => screen.getByRole("listbox", { name: "Image strip" });
+  const options = () => screen.queryAllByRole("option");
+  const option = (index: number) =>
+    document.querySelector<HTMLElement>(
+      `[role="option"][data-index="${index}"]`,
+    )!;
+  const stage = () => screen.getByRole("region", { name: "Image view" });
+  const modeButton = (name: "Grid" | "Image") =>
+    within(screen.getByRole("group", { name: "Display" })).getByRole("button", {
+      name,
+    });
+  const aside = () =>
+    screen.getByRole("complementary", { name: "Selected image" });
+  /** The large preview of the stage. */
+  const shownImage = () => document.querySelector<HTMLImageElement>("img.full");
+  const button = (name: string | RegExp) =>
+    screen.getByRole("button", { name });
+  const inDialog = (name: string) =>
+    within(screen.getByRole("alertdialog")).getByRole("button", { name });
+
+  async function openImageDisplay(select?: number) {
+    await openLibrary();
+    if (select !== undefined) await fireEvent.click(cell(select));
+    await fireEvent.click(modeButton("Image"));
+    await screen.findByRole("listbox");
+  }
+
+  it("offers the two displays in the header, the grid being the default", async () => {
+    await openLibrary();
+    expect(screen.getByRole("group", { name: "Display" })).toBeInTheDocument();
+    expect(modeButton("Grid")).toHaveAttribute("aria-pressed", "true");
+    expect(modeButton("Image")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("shows the first image large, with the strip under it, when nothing was selected", async () => {
+    await openLibrary();
+    await fireEvent.click(modeButton("Image"));
+
+    await screen.findByRole("listbox");
+    expect(screen.queryByRole("grid")).toBeNull();
+    expect(modeButton("Image")).toHaveAttribute("aria-pressed", "true");
+    expect(stage()).toBeInTheDocument();
+    await waitFor(() => expect(shownImage()).not.toBeNull());
+    expect(shownImage()).toHaveAttribute("alt", "img-0.jpg");
+    expect(shownImage()).toHaveAttribute(
+      "src",
+      `asset://${encodeURIComponent("C:\\session\\previews\\0.jpg")}`,
+    );
+    expect(previewCalls()).toEqual([0]);
+    expect(option(0)).toHaveAttribute("aria-selected", "true");
+    // The panel has the details, no preview of its own and no close button.
+    expect(aside()).toHaveTextContent("img-0.jpg");
+    expect(aside()).toHaveTextContent("Canon EOS R5");
+    expect(aside().querySelector("img")).toBeNull();
+    expect(
+      within(aside()).queryByRole("button", { name: "Close the panel" }),
+    ).toBeNull();
+    expect(screen.getByText("1 / 50")).toBeInTheDocument();
+  });
+
+  it("keeps the image that was selected in the grid, and goes back to it", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(5));
+    await screen.findByRole("complementary", { name: "Selected image" });
+
+    await fireEvent.click(modeButton("Image"));
+    await screen.findByRole("listbox");
+
+    await waitFor(() =>
+      expect(shownImage()).toHaveAttribute("alt", "img-5.jpg"),
+    );
+    expect(option(5)).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("6 / 50")).toBeInTheDocument();
+
+    await fireEvent.click(modeButton("Grid"));
+    await screen.findByRole("grid");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(cell(5)).toHaveAttribute("aria-selected", "true");
+    expect(aside()).toHaveTextContent("img-5.jpg");
+    // The screen did not read the library again from scratch: the pages are the view's.
+    expect(calls("library_stats")).toHaveLength(1);
+  });
+
+  it("keeps only the focused image when several were selected in the grid", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await fireEvent.click(cell(4), { ctrlKey: true });
+    await screen.findByRole("heading", { name: "2 images selected" });
+
+    await fireEvent.click(modeButton("Image"));
+    await screen.findByRole("listbox");
+
+    expect(
+      screen.queryByRole("heading", { name: "2 images selected" }),
+    ).toBeNull();
+    expect(aside()).toHaveTextContent("img-4.jpg");
+    expect(
+      options().filter((o) => o.getAttribute("aria-selected") === "true"),
+    ).toHaveLength(1);
+  });
+
+  it("is remembered when the screen is opened again, in memory only", async () => {
+    await openLibrary();
+    await fireEvent.click(modeButton("Image"));
+    await screen.findByRole("listbox");
+    cleanup();
+
+    render(LibraryScreen, { session });
+    await screen.findByRole("listbox");
+    expect(modeButton("Image")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("grid")).toBeNull();
+  });
+
+  describe("moving from image to image", () => {
+    it("selects the image that is clicked in the strip and shows its preview", async () => {
+      await openImageDisplay();
+      await fireEvent.click(option(3));
+
+      await waitFor(() =>
+        expect(shownImage()).toHaveAttribute("alt", "img-3.jpg"),
+      );
+      expect(option(3)).toHaveAttribute("aria-selected", "true");
+      expect(option(0)).toHaveAttribute("aria-selected", "false");
+      expect(aside()).toHaveTextContent("img-3.jpg");
+      expect(previewCalls()).toContain(3);
+    });
+
+    it("follows the keys of the strip, which has one tab stop", async () => {
+      await openImageDisplay();
+      strip().focus();
+
+      await fireEvent.keyDown(strip(), { key: "ArrowRight" });
+      await fireEvent.keyDown(strip(), { key: "ArrowRight" });
+      await waitFor(() =>
+        expect(shownImage()).toHaveAttribute("alt", "img-2.jpg"),
+      );
+      await fireEvent.keyDown(strip(), { key: "End" });
+      await waitFor(() =>
+        expect(shownImage()).toHaveAttribute("alt", "img-49.jpg"),
+      );
+      expect(screen.getByText("50 / 50")).toBeInTheDocument();
+      await fireEvent.keyDown(strip(), { key: "Home" });
+      await waitFor(() =>
+        expect(shownImage()).toHaveAttribute("alt", "img-0.jpg"),
+      );
+      expect(strip()).toHaveFocus();
+    });
+
+    it("steps with Left and Right from the large image, once per key", async () => {
+      await openImageDisplay(4);
+      await waitFor(() => expect(shownImage()).not.toBeNull());
+
+      await fireEvent.keyDown(document.body, { key: "ArrowRight" });
+      expect(screen.getByText("6 / 50")).toBeInTheDocument();
+      await fireEvent.keyDown(button("Next image"), { key: "ArrowLeft" });
+      expect(screen.getByText("5 / 50")).toBeInTheDocument();
+      // Not with a modifier, and not from the side panel.
+      await fireEvent.keyDown(document.body, {
+        key: "ArrowRight",
+        ctrlKey: true,
+      });
+      await fireEvent.keyDown(
+        screen.getByRole("heading", { level: 2, name: "img-4.jpg" }),
+        { key: "ArrowRight" },
+      );
+      expect(screen.getByText("5 / 50")).toBeInTheDocument();
+    });
+
+    it("does not step from the header, where the arrows belong to the controls", async () => {
+      await openImageDisplay(4);
+      await fireEvent.keyDown(screen.getByLabelText("Sort by"), {
+        key: "ArrowRight",
+      });
+      await fireEvent.keyDown(modeButton("Image"), { key: "ArrowRight" });
+      expect(screen.getByText("5 / 50")).toBeInTheDocument();
+    });
+
+    it("has previous and next buttons, disabled at the ends", async () => {
+      await openImageDisplay();
+      const previous = button("Previous image");
+      expect(previous).toHaveAttribute("aria-disabled", "true");
+      await fireEvent.click(button("Next image"));
+      expect(screen.getByText("2 / 50")).toBeInTheDocument();
+      expect(previous).not.toHaveAttribute("aria-disabled");
+      await fireEvent.click(previous);
+      expect(screen.getByText("1 / 50")).toBeInTheDocument();
+    });
+
+    it("does not clear the image on Escape: there is always one", async () => {
+      await openImageDisplay(4);
+      strip().focus();
+      await fireEvent.keyDown(strip(), { key: "Escape" });
+      await fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(option(4)).toHaveAttribute("aria-selected", "true");
+      expect(aside()).toHaveTextContent("img-4.jpg");
+    });
+
+    it("has no Delete shortcut", async () => {
+      await openImageDisplay(4);
+      strip().focus();
+      await fireEvent.keyDown(strip(), { key: "Delete" });
+      await fireEvent.keyDown(document.body, { key: "Delete" });
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(calls("library_delete")).toHaveLength(0);
+    });
+  });
+
+  describe("on a big library", () => {
+    it("keeps a few dozen thumbnails in the page for 100,000 images", async () => {
+      total = 100_000;
+      const base = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation(
+        async (command: string, args?: Record<string, unknown>) => {
+          if (command === "library_stats") {
+            return { total, failed: 0, hashed: total };
+          }
+          if (command === "library_list") {
+            const { offset, limit } = args as { offset: number; limit: number };
+            return Array.from({ length: limit }, (_, i) => records(offset + i));
+          }
+          return base(command, args);
+        },
+      );
+      await openLibrary();
+      await fireEvent.click(modeButton("Image"));
+      await screen.findByRole("listbox");
+
+      expect(options().length).toBeGreaterThan(0);
+      expect(options().length).toBeLessThanOrEqual(40);
+      expect(document.querySelectorAll("img").length).toBeLessThanOrEqual(60);
+      expect(screen.getByText("1 / 100,000")).toBeInTheDocument();
+    });
+  });
+
+  describe("changing the order", () => {
+    it("shows the first image of the new order", async () => {
+      await openImageDisplay(7);
+      expect(option(7)).toHaveAttribute("aria-selected", "true");
+
+      await fireEvent.change(screen.getByLabelText("Sort by"), {
+        target: { value: "dateTaken" },
+      });
+
+      await waitFor(() =>
+        expect(option(0)).toHaveAttribute("aria-selected", "true"),
+      );
+      await waitFor(() =>
+        expect(shownImage()).toHaveAttribute("alt", "img-0.jpg"),
+      );
+      expect(strip().scrollLeft).toBe(0);
+    });
+  });
+
+  describe("removing and deleting the image shown", () => {
+    it("shows the next image once the image is removed, and gives the keyboard to the strip", async () => {
+      await openImageDisplay(2);
+      await waitFor(() => expect(shownImage()).not.toBeNull());
+
+      await fireEvent.click(button("Remove this image from the session"));
+      await fireEvent.click(button("Remove from the session"));
+
+      await screen.findByText("1 image removed from the session.");
+      expect(calls("library_remove")[0]?.[1]).toEqual({ ids: [2] });
+      await waitFor(() =>
+        expect(shownImage()).toHaveAttribute("alt", "img-3.jpg"),
+      );
+      expect(screen.getByText("49 images")).toBeInTheDocument();
+      expect(aside()).toHaveTextContent("img-3.jpg");
+      expect(screen.getByText("3 / 49")).toBeInTheDocument();
+      await waitFor(() => expect(strip()).toHaveFocus());
+    });
+
+    it("keeps the image it moved on to when the removal is undone", async () => {
+      await openImageDisplay(2);
+      await fireEvent.click(button("Remove this image from the session"));
+      await fireEvent.click(button("Remove from the session"));
+      await screen.findByText("1 image removed from the session.");
+
+      await fireEvent.click(button("Undo"));
+      await screen.findByText("1 image restored.");
+
+      await waitFor(() =>
+        expect(screen.getByText("4 / 50")).toBeInTheDocument(),
+      );
+      expect(aside()).toHaveTextContent("img-3.jpg");
+    });
+
+    it("moves the file after the question and shows the next image", async () => {
+      await openImageDisplay(2);
+      await waitFor(() => expect(shownImage()).not.toBeNull());
+
+      await fireEvent.click(button("Move this image to the Recycle Bin"));
+      await screen.findByRole("alertdialog", {
+        name: "Move this image to the Recycle Bin?",
+      });
+      expect(calls("library_delete")).toHaveLength(0);
+      expect(inDialog("Cancel")).toHaveFocus();
+
+      await fireEvent.click(inDialog("Move to the Recycle Bin"));
+
+      await screen.findByText("1 image moved to the Recycle Bin.");
+      expect(lastDeleted).toEqual([2]);
+      await waitFor(() =>
+        expect(shownImage()).toHaveAttribute("alt", "img-3.jpg"),
+      );
+      expect(screen.getByText("3 / 49")).toBeInTheDocument();
+      await waitFor(() => expect(strip()).toHaveFocus());
+    });
+
+    it("keeps the image when the question is cancelled with Escape, and the display with it", async () => {
+      await openImageDisplay(2);
+      await fireEvent.click(button("Move this image to the Recycle Bin"));
+      await screen.findByRole("alertdialog");
+
+      await fireEvent.keyDown(inDialog("Cancel"), { key: "Escape" });
+
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(calls("library_delete")).toHaveLength(0);
+      expect(option(2)).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("listbox")).toBeInTheDocument();
+    });
+  });
+
+  describe("what the panel offers", () => {
+    it("has the cluster actions but not the selection of the cluster", async () => {
+      records = (index) =>
+        imageRecord(
+          index,
+          index === 2 ? { clusterId: 3, clusterName: "Trip" } : {},
+        );
+      await openImageDisplay(2);
+      await waitFor(() => expect(aside()).toHaveTextContent("In Trip"));
+      expect(
+        within(aside()).queryByRole("button", { name: "Select the cluster" }),
+      ).toBeNull();
+      expect(
+        within(aside()).getByRole("button", { name: "Rename" }),
+      ).toBeInTheDocument();
+      expect(
+        within(aside()).getByRole("button", {
+          name: "Remove this image from the session",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        within(aside()).getByRole("button", {
+          name: "Move this image to the Recycle Bin",
+        }),
+      ).toBeInTheDocument();
+      expect(option(2)).toHaveTextContent("Trip");
+    });
+
+    it("lists the identical images", async () => {
+      const base = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation(
+        async (command: string, args?: Record<string, unknown>) => {
+          if (command === "library_identical") {
+            return [{ id: 9, path: "C:\\photos\\copy-of-2.jpg" }];
+          }
+          return base(command, args);
+        },
+      );
+      await openImageDisplay(2);
+      expect(
+        await screen.findByText("C:\\photos\\copy-of-2.jpg"),
+      ).toBeInTheDocument();
+    });
+  });
+
+  describe("failures and empty states", () => {
+    it("shows the preview error in the display, with Try again, and not in the panel", async () => {
+      records = (index) => imageRecord(index === 2 ? 99 : index);
+      await openImageDisplay(2);
+
+      const alert = await screen.findByRole("alert");
+      expect(stage()).toContainElement(alert);
+      expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(
+        1,
+      );
+      expect(within(aside()).queryByRole("alert")).toBeNull();
+    });
+
+    it("shows neither the strip nor the large image for an empty library", async () => {
+      total = 0;
+      render(LibraryScreen, { session });
+      await fireEvent.click(
+        await screen.findByRole("button", { name: "Image" }),
+      );
+      await waitFor(() => expect(calls("scan_status")).toHaveLength(1));
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.queryByRole("region", { name: "Image view" })).toBeNull();
+      expect(screen.queryByRole("complementary")).toBeNull();
+    });
   });
 });
