@@ -80,8 +80,8 @@ impl<F: Fn(&Path, &mut File) -> io::Result<()> + Sync> HookCopier<F> {
 }
 
 impl<F: Fn(&Path, &mut File) -> io::Result<()> + Sync> Copier for HookCopier<F> {
-    fn copy(&self, source: &Path, temp: &mut File) -> io::Result<Copied> {
-        let copied = FileCopier.copy(source, temp)?;
+    fn copy(&self, source: &Path, temp: &mut File, expected: &Snapshot) -> io::Result<Copied> {
+        let copied = FileCopier.copy(source, temp, expected)?;
         self.copies
             .lock()
             .unwrap()
@@ -1068,26 +1068,353 @@ fn a_move_of_a_file_already_there_sends_the_source_to_the_bin_without_writing() 
 }
 
 #[test]
-fn a_source_that_changed_since_it_was_copied_is_kept() {
+fn a_source_edited_while_it_is_copied_is_never_published() {
+    for operation in [Operation::Copy, Operation::Move] {
+        let fixture = Fixture::new(&[DATED]);
+        let id = fixture.id_of("a.jpg");
+        let source = fixture.photos().join("a.jpg");
+        // The user saves the photo again right after it was read: the copy verifies against the
+        // bytes it was read from, but it is not the file that was checked any more.
+        let copier = HookCopier::new(|_, _| {
+            let mut file = fs::OpenOptions::new().append(true).open(&source)?;
+            file.write_all(b"edited")
+        });
+        let trash = FakeTrash::default();
+        let answer = fixture
+            .run(&[id], operation, &HashMap::new(), &trash, &copier)
+            .unwrap();
+        assert_eq!(
+            answer.failed,
+            [failure(id, "copy_verification_failed")],
+            "{operation:?}"
+        );
+        assert!(answer.transferred.is_empty() && answer.skipped.is_empty());
+        assert!(
+            fixture.output_files().is_empty(),
+            "no copy, no temporary file"
+        );
+        assert!(trash.called_names().is_empty());
+        assert!(source.exists());
+        assert_eq!(fixture.names(), ["a.jpg"]);
+    }
+}
+
+#[test]
+fn a_source_touched_or_swapped_between_the_check_and_the_open_is_not_copied() {
+    let fixture = Fixture::new(&[DATED, ("b.jpg", Some("2023:01:02 03:04:05"))]);
+    let ids = fixture.ids(&["a.jpg", "b.jpg"]);
+    let config = fixture.config();
+    let inputs = vec![paths::resolve(&fixture.photos())];
+    let template = parse_template(&config).unwrap();
+    let destination = Destination::resolve(&config, &inputs);
+    let record = fixture.store().get(ids[0]).unwrap().unwrap();
+    let prepared = prepare(&record, &inputs, &template, &destination).unwrap();
+    let dir = fixture.tmp.path().join("staging");
+    fs::create_dir(&dir).unwrap();
+
+    // The path now leads to another file of another size (a rename, a replacement).
+    fs::copy(
+        fixture.photos().join("b.jpg"),
+        fixture.photos().join("a.jpg"),
+    )
+    .unwrap();
+    assert_eq!(
+        stage(&FileCopier, &prepared.file.path, &dir, &prepared.snapshot).unwrap_err(),
+        "copy_verification_failed"
+    );
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[test]
+fn a_source_that_changes_after_it_was_published_is_kept_by_a_move() {
     let fixture = Fixture::new(&[DATED]);
     let id = fixture.id_of("a.jpg");
-    let source = fixture.photos().join("a.jpg");
-    // The user saves the photo again right after it was read.
-    let copier = HookCopier::new(|_, _| {
-        let mut file = fs::OpenOptions::new().append(true).open(&source)?;
-        file.write_all(b"edited")
-    });
+    let config = fixture.config();
+    let inputs = vec![paths::resolve(&fixture.photos())];
+    let template = parse_template(&config).unwrap();
+    let destination = Destination::resolve(&config, &inputs);
+    let record = fixture.store().get(id).unwrap().unwrap();
+    let prepared = prepare(&record, &inputs, &template, &destination).unwrap();
     let trash = FakeTrash::default();
-    let answer = fixture
-        .run(&[id], Operation::Move, &HashMap::new(), &trash, &copier)
+
+    // Edited (same size, other time), or replaced by a different file: kept.
+    File::options()
+        .write(true)
+        .open(fixture.photos().join("a.jpg"))
+        .unwrap()
+        .set_modified(prepared.snapshot.modified + Duration::from_secs(60))
         .unwrap();
     assert_eq!(
-        answer.transferred[0].source_error,
-        Some("copy_verification_failed")
+        take_source(&prepared, &trash),
+        Err("copy_verification_failed")
     );
     assert!(trash.called_names().is_empty());
-    assert!(source.exists());
+    fs::remove_file(fixture.photos().join("a.jpg")).unwrap();
+    assert_eq!(take_source(&prepared, &trash), Err("file_not_found"));
+    assert!(trash.called_names().is_empty());
+
+    // Unchanged: it goes.
+    let again = Fixture::new(&[DATED]);
+    let record = again.store().get(again.id_of("a.jpg")).unwrap().unwrap();
+    let inputs = vec![paths::resolve(&again.photos())];
+    let destination = Destination::resolve(&again.config(), &inputs);
+    let prepared = prepare(&record, &inputs, &template, &destination).unwrap();
+    assert_eq!(take_source(&prepared, &trash), Ok(()));
+    assert_eq!(trash.called_names(), ["a.jpg"]);
+}
+
+// --- Is the target the source? --------------------------------------------------------------
+
+/// The destination holds the source itself (a hard link stands in for an alias of the input
+/// folder that `canonicalize` does not unify: a share, a host alias).
+fn with_the_source_at_the_target() -> (Fixture, i64, PathBuf) {
+    let fixture = Fixture::new(&[DATED]);
+    let id = fixture.id_of("a.jpg");
+    let target = fixture.output().join("2024").join("07").join("a.jpg");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::hard_link(fixture.photos().join("a.jpg"), &target).unwrap();
+    (fixture, id, target)
+}
+
+#[test]
+fn the_source_itself_at_the_target_is_never_taken_for_an_earlier_copy() {
+    for operation in [Operation::Copy, Operation::Move] {
+        for choice in [
+            None,
+            Some(ConflictChoice::Skip),
+            Some(ConflictChoice::KeepBoth),
+        ] {
+            let (fixture, id, target) = with_the_source_at_the_target();
+            let before = user_files(&fixture);
+            let choices: HashMap<i64, ConflictChoice> =
+                choice.map(|choice| (id, choice)).into_iter().collect();
+            let trash = FakeTrash::default();
+
+            let answer = fixture
+                .run(&[id], operation, &choices, &trash, &FileCopier)
+                .unwrap();
+
+            let what = format!("{operation:?} {choice:?}");
+            assert_eq!(
+                answer.failed,
+                [failure(id, "outside_output_folder")],
+                "{what}"
+            );
+            assert!(
+                answer.transferred.is_empty() && answer.skipped.is_empty(),
+                "{what}"
+            );
+            // Not trashed, nothing written, nothing changed, the image is still in the library.
+            assert!(trash.called_names().is_empty(), "{what}");
+            assert_eq!(user_files(&fixture), before, "{what}");
+            assert!(target.exists() && fixture.photos().join("a.jpg").exists());
+            assert_eq!(fixture.names(), ["a.jpg"], "{what}");
+        }
+    }
+}
+
+#[test]
+fn the_plan_says_so_too_and_a_different_file_with_the_same_bytes_is_still_already_there() {
+    let (fixture, id, _) = with_the_source_at_the_target();
+    let plan = fixture.plan(&[id]);
+    assert_eq!(plan[0].status, PlanStatus::Error);
+    assert_eq!(plan[0].code, Some("outside_output_folder"));
+    assert_eq!(
+        plan[0].target.as_deref(),
+        Some(&*fixture.shown("2024/07/a.jpg"))
+    );
+
+    // A real copy (another file) is what `alreadyThere` is about.
+    let fixture = Fixture::new(&[DATED]);
+    let id = fixture.id_of("a.jpg");
+    fixture.copy(&[id]);
+    assert_eq!(fixture.plan(&[id])[0].status, PlanStatus::AlreadyThere);
+}
+
+#[test]
+fn keep_both_never_steps_onto_the_source_either() {
+    let (fixture, id, target) = with_the_source_at_the_target();
+    // The name is taken by another file, and the first alternative is the source itself.
+    fs::remove_file(&target).unwrap();
+    fs::write(&target, b"another file").unwrap();
+    fs::hard_link(
+        fixture.photos().join("a.jpg"),
+        target.with_file_name("a (1).jpg"),
+    )
+    .unwrap();
+    let trash = FakeTrash::default();
+    let answer = fixture
+        .run(
+            &[id],
+            Operation::Move,
+            &choice(id, ConflictChoice::KeepBoth),
+            &trash,
+            &FileCopier,
+        )
+        .unwrap();
+    assert_eq!(answer.failed, [failure(id, "outside_output_folder")]);
+    assert!(trash.called_names().is_empty());
     assert_eq!(fixture.names(), ["a.jpg"]);
+}
+
+// --- The index hash, long names and the cost of keepBoth ------------------------------------
+
+#[test]
+fn the_index_hash_is_only_trusted_for_the_file_it_describes() {
+    let fixture = Fixture::new(&[DATED]);
+    let id = fixture.id_of("a.jpg");
+    fixture.copy(&[id]);
+    {
+        let conn = Connection::open(index_path(&fixture.cache())).unwrap();
+        conn.execute("UPDATE images SET content_hash = ?1", ["0".repeat(64)])
+            .unwrap();
+    }
+    // As scanned (same size, same time): the index is believed, whatever the target holds.
+    assert_eq!(fixture.plan(&[id])[0].status, PlanStatus::Conflict);
+    // Edited in place with the same size, and the clock moves on: the file is read instead.
+    let source = fixture.photos().join("a.jpg");
+    let modified = fs::metadata(&source).unwrap().modified().unwrap();
+    File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(modified + Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(fixture.plan(&[id])[0].status, PlanStatus::AlreadyThere);
+}
+
+#[test]
+fn a_name_that_will_be_too_long_is_an_error_in_the_plan_and_in_the_transfer() {
+    let fixture = Fixture::with_template(&[], "{year}/0123456789a{filename}");
+    let long = "n".repeat(230) + ".jpg";
+    write_jpeg_with_exif(
+        &fixture.photos().join(&long),
+        &blob_image(40, 40, 1),
+        &ExifSpec {
+            date_original: Some("2024:07:14 10:30:05"),
+            ..ExifSpec::default()
+        },
+    );
+    write_jpeg_with_exif(
+        &fixture.photos().join("short.jpg"),
+        &blob_image(40, 40, 2),
+        &ExifSpec {
+            date_original: Some("2024:07:14 10:30:05"),
+            ..ExifSpec::default()
+        },
+    );
+    fixture.scan();
+    let ids = fixture.ids(&[long.as_str(), "short.jpg"]);
+    // 11 + 234 = 245: fits. Now one that does not.
+    assert_eq!(fixture.plan(&ids)[0].status, PlanStatus::Ready);
+    let too_long = "m".repeat(246) + ".jpg";
+    write_jpeg(&fixture.photos().join(&too_long), &blob_image(40, 40, 3));
+    fixture.scan();
+    let ids = fixture.ids(&[too_long.as_str(), "short.jpg"]);
+    let plan = fixture.plan(&ids);
+    assert_eq!(
+        (plan[0].status, plan[0].code),
+        (PlanStatus::Error, Some("copy_failed"))
+    );
+    assert_eq!(plan[1].status, PlanStatus::Ready);
+    let answer = fixture.copy(&ids);
+    assert_eq!(answer.failed, [failure(ids[0], "copy_failed")]);
+    assert_eq!(answer.transferred.len(), 1);
+    assert_eq!(fixture.output_files().len(), 1);
+}
+
+#[test]
+fn keep_both_names_stay_within_the_limit_of_a_name() {
+    let fixture = Fixture::with_template(&[], "{year}/{filename}");
+    let name = "n".repeat(251) + ".jpg";
+    write_jpeg_with_exif(
+        &fixture.photos().join(&name),
+        &blob_image(40, 40, 1),
+        &ExifSpec {
+            date_original: Some("2024:07:14 10:30:05"),
+            ..ExifSpec::default()
+        },
+    );
+    fixture.scan();
+    let id = fixture.id_of(&name);
+    let target = fixture.output().join("2024").join(&name);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"another file").unwrap();
+    let answer = fixture
+        .run(
+            &[id],
+            Operation::Copy,
+            &choice(id, ConflictChoice::KeepBoth),
+            &FakeTrash::default(),
+            &FileCopier,
+        )
+        .unwrap();
+    assert_eq!(answer.transferred.len(), 1, "{answer:?}");
+    let written = Path::new(&answer.transferred[0].target)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(written.ends_with(" (1).jpg"), "{written}");
+    assert_eq!(written.encode_utf16().count(), 255);
+    assert_eq!(fixture.output_files().len(), 2);
+}
+
+/// A conflict at `a.jpg` and files of the size of the source (other bytes) at the first
+/// `same_size` alternatives, and of another size at the `small` ones that follow.
+fn with_alternatives(same_size: usize, small: usize) -> (Fixture, i64, PathBuf) {
+    let (fixture, id, target) = with_conflict();
+    let size = fs::metadata(fixture.photos().join("a.jpg")).unwrap().len() as usize;
+    for n in 1..=same_size {
+        fs::write(
+            target.with_file_name(format!("a ({n}).jpg")),
+            vec![7u8; size],
+        )
+        .unwrap();
+    }
+    for n in same_size + 1..=same_size + small {
+        fs::write(target.with_file_name(format!("a ({n}).jpg")), b"tiny").unwrap();
+    }
+    (fixture, id, target)
+}
+
+fn keep_both(fixture: &Fixture, id: i64) -> Result<Transfer, TransferError> {
+    fixture.run(
+        &[id],
+        Operation::Copy,
+        &choice(id, ConflictChoice::KeepBoth),
+        &FakeTrash::default(),
+        &FileCopier,
+    )
+}
+
+#[test]
+fn keep_both_reads_a_bounded_number_of_files_of_the_same_size() {
+    // At the bound: sixteen candidates were read, the next name is free and costs nothing.
+    let (fixture, id, _) = with_alternatives(MAX_HASHED_ALTERNATIVES, 0);
+    let answer = keep_both(&fixture, id).unwrap();
+    assert_eq!(
+        answer.transferred[0].target,
+        fixture.shown(&format!("2024/07/a ({}).jpg", MAX_HASHED_ALTERNATIVES + 1))
+    );
+
+    // One more file of that size: the image fails, nothing is written.
+    let (fixture, id, _) = with_alternatives(MAX_HASHED_ALTERNATIVES + 1, 0);
+    let before = fixture.output_files();
+    let answer = keep_both(&fixture, id).unwrap();
+    assert_eq!(answer.failed, [failure(id, "copy_failed")]);
+    assert_eq!(fixture.output_files(), before);
+}
+
+#[test]
+fn keep_both_steps_over_many_names_that_cost_nothing_to_look_at() {
+    // Files of another size are only stat-ed: a hundred of them do not spend the bound.
+    let (fixture, id, _) = with_alternatives(3, 100);
+    let answer = keep_both(&fixture, id).unwrap();
+    assert_eq!(
+        answer.transferred[0].target,
+        fixture.shown("2024/07/a (104).jpg")
+    );
 }
 
 #[test]
@@ -1141,12 +1468,12 @@ fn a_copy_that_fails_leaves_no_partial_file_and_does_not_stop_the_others() {
     let ids = fixture.ids(&["a.jpg", "b.jpg"]);
     struct Failing;
     impl Copier for Failing {
-        fn copy(&self, source: &Path, temp: &mut File) -> io::Result<Copied> {
+        fn copy(&self, source: &Path, temp: &mut File, expected: &Snapshot) -> io::Result<Copied> {
             if source.ends_with("a.jpg") {
                 temp.write_all(b"half of the bytes")?;
                 return Err(io::Error::from_raw_os_error(112));
             }
-            FileCopier.copy(source, temp)
+            FileCopier.copy(source, temp, expected)
         }
     }
     let answer = fixture
@@ -1465,7 +1792,7 @@ fn a_reset_before_the_first_file_is_an_error_when_nothing_was_done() {
     // The first copy fails (so nothing is written) and a reset begins meanwhile.
     struct FailingThenReset<'a>(&'a Fixture);
     impl Copier for FailingThenReset<'_> {
-        fn copy(&self, _: &Path, _: &mut File) -> io::Result<Copied> {
+        fn copy(&self, _: &Path, _: &mut File, _: &Snapshot) -> io::Result<Copied> {
             reset(self.0);
             Err(io::Error::other("boom"))
         }

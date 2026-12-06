@@ -54,10 +54,26 @@
 //!
 //! See [`copy`]: a uniquely named temporary file in the folder of the target, the source's
 //! modification time, a flush, a verification of the size and of the SHA-256 read back from the
-//! disk, then a rename that never replaces. A failed copy leaves no partial file. For `move`, the
-//! source is moved to the Recycle Bin only after that, and only if it still has the size and
-//! modification time it had when it was checked (a source that changed meanwhile is kept and
-//! reported, the copy stays).
+//! disk, then a rename that never replaces. A failed copy leaves no partial file (every error
+//! return removes the temporary file; a crash, or a panic in a release build, which aborts, can
+//! leave a `.skarzh-<pid>-<n>.part` file, which is never swept: nothing is deleted in the
+//! destination). The source must still be the file that was checked (same size and modification
+//! time) when it is opened, and again just before the copy is published: a source that changed
+//! meanwhile is `copy_verification_failed`, nothing is written. For `move`, the source is moved
+//! to the Recycle Bin only after that, and only if it still has the size and modification time it
+//! had when it was checked (a source that changed after the copy is kept and reported, the copy
+//! stays).
+//!
+//! # Is the target the source?
+//!
+//! A path is not an identity. Before a file at the target is taken for an earlier copy (same
+//! size, same hash) or stepped over, it is compared with the source by the **identity the file
+//! system gives a file** ([`file_id`]): an output folder reached through an alias of an input
+//! folder (an administrative share, a host alias, a hard link) holds the source itself, and a
+//! `move` would send the only copy to the Recycle Bin. The same file is `outside_output_folder`,
+//! for the plan and for the transfer. An alias to a folder where nothing exists yet cannot be
+//! seen this way (there is no file to compare); the session refuses an output that overlaps an
+//! input, and the output folder is resolved like the inputs are.
 //!
 //! # Answer and failures
 //!
@@ -97,11 +113,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-pub use self::copy::{Copied, Copier, FileCopier};
+pub use self::copy::{Copied, Copier, FileCopier, Snapshot, SourceChanged};
 use self::copy::{Published, stage};
 use self::target::{Destination, Folder, Rendered};
 use super::deletion::{self, CheckedFile, Folders};
@@ -109,7 +124,7 @@ use super::error::LibraryError;
 use super::index::{ImageRecord, IndexStore, PurgedRow};
 use super::job::LibraryJob;
 use super::recycle_bin::Trash;
-use super::{CancelToken, content_hash};
+use super::{CancelToken, content_hash, file_id, scan};
 use crate::session::paths;
 use crate::session::template::{self, PathTemplate, TemplateError};
 
@@ -120,6 +135,13 @@ pub const MAX_TRANSFERRED_IMAGES: usize = 1000;
 
 /// How many names `keepBoth` tries (`name (1).ext` to `name (9999).ext`) before giving up.
 pub(crate) const MAX_ALTERNATIVES: u32 = 9_999;
+
+/// How many of the names `keepBoth` tries may be files of the size of the source, which have to be
+/// read and hashed to know whether they are an earlier copy: past that the image fails with
+/// `copy_failed`. A name that is free, or a file of another size, costs a `stat` and is stepped
+/// over up to [`MAX_ALTERNATIVES`]; a destination full of same-size files cannot make one image
+/// cost thousands of full-file reads.
+pub(crate) const MAX_HASHED_ALTERNATIVES: usize = 16;
 
 /// What to do with the files, chosen per call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,7 +313,9 @@ fn parse_template(config: &Config) -> Result<PathTemplate, TransferError> {
 /// An image that passed the source checks, with where it goes.
 struct Prepared {
     file: CheckedFile,
-    modified: SystemTime,
+    /// The size and modification time the source had when it was checked: what is copied, and
+    /// what must still be there when the copy is published and when the source is moved.
+    snapshot: Snapshot,
     rendered: Rendered,
 }
 
@@ -310,6 +334,7 @@ fn prepare(
         other => other,
     })?;
     let modified = file.metadata.modified().map_err(|error| io_code(&error))?;
+    let snapshot = Snapshot::of(&file.metadata).ok_or("io")?;
     let file_name = file
         .path
         .file_name()
@@ -326,7 +351,7 @@ fn prepare(
     }
     Ok(Prepared {
         file,
-        modified,
+        snapshot,
         rendered,
     })
 }
@@ -362,24 +387,44 @@ enum Slot {
 }
 
 /// Looks at `path` (never following a link) and compares what is there with the source, of
-/// `size` bytes: the size first, the hash only for a file of the same size.
-fn slot(path: &Path, size: u64, source: &mut SourceHash<'_>) -> Result<Slot, &'static str> {
+/// `size` bytes: the size first, then, for a file of the same size, **whether it is the source
+/// itself** (the identity the file system gives it, see [`file_id`]), and only then the hash. The
+/// flag says whether the file had to be read to be hashed.
+///
+/// A path is not an identity: an output folder reached through an alias of an input folder (an
+/// administrative share, a host alias, a hard link) holds the source itself, which has the hash
+/// of the source and would be taken for an earlier copy, and a `move` would send the only copy to
+/// the Recycle Bin. That is `outside_output_folder` (nothing may be written in an input folder).
+fn slot(
+    path: &Path,
+    size: u64,
+    source: &mut SourceHash<'_>,
+    may_hash: bool,
+) -> Result<(Slot, bool), &'static str> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Slot::Free),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Slot::Free, false)),
         Err(error) => return Err(io_code(&error)),
     };
     if !metadata.file_type().is_file() || metadata.len() != size {
-        return Ok(Slot::Taken);
+        return Ok((Slot::Taken, false));
+    }
+    if file_id::same_file(source.path, path).map_err(|error| io_code(&error))? {
+        return Err("outside_output_folder");
+    }
+    // The caller's budget of full-file reads is spent: the image fails rather than read more.
+    if !may_hash {
+        return Err("copy_failed");
     }
     let theirs = content_hash::hash_file(path, &|| false)
         .map_err(|error| io_code(&error))?
         .expect("a hash that is never stopped is complete");
-    Ok(if theirs == source.get()? {
+    let slot = if theirs == source.get()? {
         Slot::Same
     } else {
         Slot::Taken
-    })
+    };
+    Ok((slot, true))
 }
 
 /// The slot of the target of `prepared` and the folder it is in (`None` while it does not exist).
@@ -391,10 +436,11 @@ fn locate(
     match destination.inspect(&prepared.rendered.dirs)? {
         Folder::Missing => Ok((Slot::Free, None)),
         Folder::Exists(dir) => {
-            let slot = slot(
+            let (slot, _) = slot(
                 &dir.join(&prepared.rendered.name),
                 prepared.file.metadata.len(),
                 source,
+                true,
             )?;
             Ok((slot, Some(dir)))
         }
@@ -502,10 +548,14 @@ pub fn plan(
             unreachable!("`prepare` fails when the destination does")
         };
         let shown = destination.shown(&prepared.rendered.dirs, &prepared.rendered.name);
-        // The index's hash only while the file is the one the index describes.
+        // The index's hash only while the file is the one the index describes: same size **and**
+        // same modification time (a same-size edit is not seen by the size alone).
         let known = hashes
             .get(&id)
-            .filter(|_| prepared.file.metadata.len() == record.data.size)
+            .filter(|_| {
+                prepared.file.metadata.len() == record.data.size
+                    && scan::mtime_ns(&prepared.file.metadata) == record.data.mtime_ns
+            })
             .cloned();
         let mut source = SourceHash {
             path: &prepared.file.path,
@@ -718,8 +768,15 @@ fn place(
                     Folder::Missing => return Err("copy_failed"),
                 };
                 let mut found = None;
+                let mut hashed = 0;
                 for (n, candidate) in target::alternatives(name).enumerate() {
-                    match self::slot(&dir.join(&candidate), size, &mut source)? {
+                    let (slot, read) = self::slot(
+                        &dir.join(&candidate),
+                        size,
+                        &mut source,
+                        hashed < MAX_HASHED_ALTERNATIVES,
+                    )?;
+                    match slot {
                         Slot::Free => {
                             found = Some(n);
                             break;
@@ -727,6 +784,9 @@ fn place(
                         Slot::Same => return existing(destination.shown(dirs, &candidate)),
                         Slot::Taken => {}
                     }
+                    // Bounded (`may_hash`): a hostile destination full of files of this size
+                    // must not cost thousands of full-file reads for one image.
+                    hashed += usize::from(read);
                 }
                 let Some(n) = found else {
                     return Err("copy_failed");
@@ -739,12 +799,20 @@ fn place(
     };
 
     let dir = destination.ensure_dir(dirs)?;
-    let staged = stage(copier, &prepared.file.path, &dir, prepared.modified)?;
+    let staged = stage(copier, &prepared.file.path, &dir, &prepared.snapshot)?;
     // A source that changed while it was read (or since it was hashed) is not what was asked for.
     if let Some(known) = &source.value
         && *known != staged.copied.hash
     {
         return Err("copy_verification_failed");
+    }
+    // Nor is one that is not the file that was checked any more when the copy is published: the
+    // copy would verify against the bytes it was read from, and be reported as a success. (The
+    // staged file is removed by its guard.)
+    match fs::symlink_metadata(&prepared.file.path) {
+        Ok(now) if prepared.snapshot.matches(&now) => {}
+        Ok(_) => return Err("copy_verification_failed"),
+        Err(error) => return Err(io_code(&error)),
     }
     // The name of the file as published is told by `publish`; it is shown like the target.
     match copy::publish(staged, &dir, names)? {
@@ -772,11 +840,7 @@ fn place(
 fn take_source(prepared: &Prepared, trash: &dyn Trash) -> Result<(), &'static str> {
     let path = &prepared.file.path;
     let now = fs::symlink_metadata(path).map_err(|error| io_code(&error))?;
-    let before = &prepared.file.metadata;
-    if !now.file_type().is_file()
-        || now.len() != before.len()
-        || now.modified().ok() != before.modified().ok()
-    {
+    if !prepared.snapshot.matches(&now) {
         return Err("copy_verification_failed");
     }
     trash.move_to_trash(path).map_err(|error| error.code())

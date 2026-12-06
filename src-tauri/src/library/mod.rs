@@ -60,6 +60,7 @@ pub mod decode;
 pub mod deletion;
 pub mod error;
 pub mod exif;
+pub mod file_id;
 pub mod hash;
 pub mod index;
 pub mod job;

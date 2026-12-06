@@ -2652,14 +2652,19 @@ impl SlowCopier {
 }
 
 impl transfer::Copier for SlowCopier {
-    fn copy(&self, source: &Path, temp: &mut fs::File) -> std::io::Result<transfer::Copied> {
+    fn copy(
+        &self,
+        source: &Path,
+        temp: &mut fs::File,
+        expected: &transfer::Snapshot,
+    ) -> std::io::Result<transfer::Copied> {
         if let Some(reached) = self.reached.lock().unwrap().take() {
             let _ = reached.send(());
             if let Some(release) = self.release.lock().unwrap().take() {
                 let _ = release.recv();
             }
         }
-        FileCopier.copy(source, temp)
+        FileCopier.copy(source, temp, expected)
     }
 }
 

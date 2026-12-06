@@ -7,9 +7,16 @@
 //!    last step is a rename on one volume), asks the [`Copier`] to fill it (the real one reads
 //!    the source and hashes the bytes it reads), gives it the modification time of the source,
 //!    flushes it to the disk, then **verifies** it: the size, then the SHA-256 of what was
-//!    written read back from the disk, against what the copier read from the source. Any failure
-//!    removes the temporary file (a guard does it even on a panic), so a failed copy leaves no
-//!    partial file.
+//!    written read back from the disk, against what the copier read from the source. The source
+//!    is also checked against the [`Snapshot`] taken when it was checked (a file that is not the
+//!    one that was looked at, or that changed since, is `copy_verification_failed`). Any failure
+//!    removes the temporary file (a guard does it on every error return), so a failed copy leaves
+//!    no partial file. **A guard cannot run when the process dies**: a release build aborts on a
+//!    panic (`panic = "abort"`), and a crash or a power cut stops everything anyway, so the
+//!    temporary file `.skarzh-<pid>-<n>.part` of that moment stays in the destination. It is
+//!    never mistaken for a copy (nothing reads it), and it is **not** swept by a later call: the
+//!    transfer never deletes anything in the destination, and deleting a file that merely looks
+//!    like ours is not worth that rule.
 //! 2. [`publish`] gives the temporary file its final name **without replacing anything**: the
 //!    name is taken with `File::create_new` (an exclusive creation: it fails when anything, a
 //!    file, a folder, a link, already has that name) and the temporary file is then renamed over
@@ -24,7 +31,7 @@
 //! `std::fs::rename` replaces an existing file on Windows: it is only ever called on the empty
 //! file `publish` just created.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,13 +47,64 @@ pub struct Copied {
     pub hash: String,
 }
 
+/// What the source looked like when it was checked: the copy is of that file or of nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot {
+    pub len: u64,
+    pub modified: SystemTime,
+}
+
+impl Snapshot {
+    /// The snapshot of a file (`None` when the file system gives no modification time).
+    pub fn of(metadata: &Metadata) -> Option<Self> {
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
+
+    /// Whether `metadata` is that of a regular file that still has this size and time.
+    pub fn matches(&self, metadata: &Metadata) -> bool {
+        metadata.file_type().is_file()
+            && metadata.len() == self.len
+            && metadata.modified().ok() == Some(self.modified)
+    }
+}
+
+/// The source is not the file that was checked any more (see [`Snapshot`]): carried by the
+/// `io::Error` of a [`Copier`] and turned into `copy_verification_failed` by [`stage`].
+#[derive(Debug)]
+pub struct SourceChanged;
+
+impl std::fmt::Display for SourceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the source file changed since it was checked")
+    }
+}
+
+impl std::error::Error for SourceChanged {}
+
+impl SourceChanged {
+    /// The error a copier returns for a source that does not match its snapshot.
+    pub fn error() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, Self)
+    }
+
+    fn is(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<SourceChanged>())
+    }
+}
+
 /// Something that copies the bytes of a file into a new file. A trait so that the tests slow
 /// it down or corrupt its result (see `FileCopier` for the real one); the verification is not
 /// part of it.
 pub trait Copier: Sync {
     /// Reads `source` to the end, writes everything to `temp` (empty, open for writing) and
-    /// returns what it read. The source is only opened for reading.
-    fn copy(&self, source: &Path, temp: &mut File) -> io::Result<Copied>;
+    /// returns what it read. The source is only opened for reading, and must still be what
+    /// `expected` says once it is open (else `Err(SourceChanged::error())`).
+    fn copy(&self, source: &Path, temp: &mut File, expected: &Snapshot) -> io::Result<Copied>;
 }
 
 /// The real copy: the source is read in chunks of [`content_hash::CHUNK_SIZE`] (never held
@@ -55,9 +113,14 @@ pub trait Copier: Sync {
 pub struct FileCopier;
 
 impl Copier for FileCopier {
-    fn copy(&self, source: &Path, temp: &mut File) -> io::Result<Copied> {
+    fn copy(&self, source: &Path, temp: &mut File, expected: &Snapshot) -> io::Result<Copied> {
+        let source = File::open(source)?;
+        // What was opened, not what the path says now (the path may lead elsewhere by now).
+        if !expected.matches(&source.metadata()?) {
+            return Err(SourceChanged::error());
+        }
         let mut tee = Tee {
-            source: File::open(source)?,
+            source,
             sink: &mut *temp,
             size: 0,
         };
@@ -120,14 +183,14 @@ fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
     }
 }
 
-/// Copies `source` to a temporary file in `dir` and verifies it (module doc, step 1). `modified`
-/// is the modification time the copy gets (the source's). `Err` is a stable code and leaves
+/// Copies `source` to a temporary file in `dir` and verifies it (module doc, step 1). The copy
+/// gets the modification time of the source (`expected`). `Err` is a stable code and leaves
 /// nothing behind.
 pub(crate) fn stage(
     copier: &dyn Copier,
     source: &Path,
     dir: &Path,
-    modified: SystemTime,
+    expected: &Snapshot,
 ) -> Result<Staged, &'static str> {
     let (path, mut file) = create_temp(dir).map_err(|error| super::io_code(&error))?;
     // From here the file is removed whatever happens.
@@ -138,10 +201,14 @@ pub(crate) fn stage(
             hash: String::new(),
         },
     };
-    staged.copied = copier
-        .copy(source, &mut file)
-        .map_err(|error| super::io_code(&error))?;
-    file.set_modified(modified)
+    staged.copied = copier.copy(source, &mut file, expected).map_err(|error| {
+        if SourceChanged::is(&error) {
+            "copy_verification_failed"
+        } else {
+            super::io_code(&error)
+        }
+    })?;
+    file.set_modified(expected.modified)
         .map_err(|error| super::io_code(&error))?;
     file.sync_all().map_err(|error| super::io_code(&error))?;
     drop(file);
@@ -228,6 +295,11 @@ mod tests {
         path
     }
 
+    /// What `source` looks like now.
+    fn snap(source: &Path) -> Snapshot {
+        Snapshot::of(&fs::metadata(source).unwrap()).unwrap()
+    }
+
     fn files(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -247,7 +319,13 @@ mod tests {
             .collect();
         let source = source_in(tmp.path(), &bytes);
         let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
-        let staged = stage(&FileCopier, &source, &out, modified).unwrap();
+        File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let staged = stage(&FileCopier, &source, &out, &snap(&source)).unwrap();
         assert_eq!(staged.copied.size, bytes.len() as u64);
         let temp = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
         assert_eq!(fs::read(&temp).unwrap(), bytes);
@@ -260,8 +338,13 @@ mod tests {
     fn a_copy_that_is_not_the_source_is_refused_and_leaves_nothing() {
         struct Corrupting(&'static str);
         impl Copier for Corrupting {
-            fn copy(&self, source: &Path, temp: &mut File) -> io::Result<Copied> {
-                let copied = FileCopier.copy(source, temp)?;
+            fn copy(
+                &self,
+                source: &Path,
+                temp: &mut File,
+                expected: &Snapshot,
+            ) -> io::Result<Copied> {
+                let copied = FileCopier.copy(source, temp, expected)?;
                 match self.0 {
                     // A byte flipped on the way to the disk.
                     "flip" => {
@@ -279,7 +362,7 @@ mod tests {
             let out = tmp.path().join("out");
             fs::create_dir(&out).unwrap();
             let source = source_in(tmp.path(), b"some photo bytes");
-            let error = stage(&Corrupting(mode), &source, &out, SystemTime::now()).unwrap_err();
+            let error = stage(&Corrupting(mode), &source, &out, &snap(&source)).unwrap_err();
             assert_eq!(error, "copy_verification_failed", "{mode}");
             assert!(files(&out).is_empty(), "{mode}: no partial file");
         }
@@ -292,27 +375,52 @@ mod tests {
         fs::create_dir(&out).unwrap();
         struct Failing;
         impl Copier for Failing {
-            fn copy(&self, _: &Path, temp: &mut File) -> io::Result<Copied> {
+            fn copy(&self, _: &Path, temp: &mut File, _: &Snapshot) -> io::Result<Copied> {
                 temp.write_all(b"half")?;
                 Err(io::Error::other("boom"))
             }
         }
         let source = source_in(tmp.path(), b"x");
         assert_eq!(
-            stage(&Failing, &source, &out, SystemTime::now()).unwrap_err(),
+            stage(&Failing, &source, &out, &snap(&source)).unwrap_err(),
             "copy_failed"
         );
         assert_eq!(
-            stage(
-                &FileCopier,
-                &tmp.path().join("gone"),
-                &out,
-                SystemTime::now()
-            )
-            .unwrap_err(),
+            stage(&FileCopier, &tmp.path().join("gone"), &out, &snap(&source)).unwrap_err(),
             "file_not_found"
         );
         assert!(files(&out).is_empty());
+    }
+
+    #[test]
+    fn a_source_that_is_not_what_was_checked_is_not_copied() {
+        let tmp = dir();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let source = source_in(tmp.path(), b"the bytes that were checked");
+        let checked = snap(&source);
+
+        // The file was edited (size) or touched (time) after it was checked, or was replaced by
+        // a folder (which does not match): whatever the path leads to when it is opened must be what was looked at.
+        fs::write(&source, b"edited").unwrap();
+        assert_eq!(
+            stage(&FileCopier, &source, &out, &checked).unwrap_err(),
+            "copy_verification_failed"
+        );
+        fs::write(&source, b"the bytes that were checked").unwrap();
+        let touched = File::options().write(true).open(&source).unwrap();
+        touched
+            .set_modified(checked.modified + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(touched);
+        assert_eq!(
+            stage(&FileCopier, &source, &out, &checked).unwrap_err(),
+            "copy_verification_failed"
+        );
+        fs::remove_file(&source).unwrap();
+        fs::create_dir(&source).unwrap();
+        assert!(!checked.matches(&fs::metadata(&source).unwrap()));
+        assert!(files(&out).is_empty(), "nothing is left behind");
     }
 
     #[test]
@@ -323,7 +431,7 @@ mod tests {
         fs::write(out.join("a.jpg"), b"theirs").unwrap();
         fs::create_dir(out.join("a (1).jpg")).unwrap();
         let source = source_in(tmp.path(), b"mine");
-        let staged = stage(&FileCopier, &source, &out, SystemTime::now()).unwrap();
+        let staged = stage(&FileCopier, &source, &out, &snap(&source)).unwrap();
 
         // The only name offered is taken: nothing is written, the temporary file goes.
         let taken = publish(staged, &out, ["a.jpg".to_string()]).unwrap();
@@ -332,7 +440,7 @@ mod tests {
         assert_eq!(fs::read(out.join("a.jpg")).unwrap(), b"theirs");
 
         // Several names: the first free one is used (a folder's name is taken too).
-        let staged = stage(&FileCopier, &source, &out, SystemTime::now()).unwrap();
+        let staged = stage(&FileCopier, &source, &out, &snap(&source)).unwrap();
         let names = ["a.jpg", "a (1).jpg", "a (2).jpg"].map(str::to_string);
         let done = publish(staged, &out, names).unwrap();
         assert_eq!(done, Published::Done(out.join("a (2).jpg")));

@@ -12,7 +12,8 @@ pub fn total_physical_bytes() -> Option<u64> {
     }
 }
 
-/// The only `unsafe` code of the library: one call to `GlobalMemoryStatusEx`.
+/// One of the two `unsafe` spots of the library (the other is [`file_id`](super::file_id)): one
+/// call to `GlobalMemoryStatusEx`.
 #[cfg(windows)]
 fn windows_total_physical_bytes() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
