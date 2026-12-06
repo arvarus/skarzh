@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rusqlite::Connection;
 
 use super::*;
-use crate::library::index::{ImageData, ImageRecord, SortKey, index_path};
+use crate::library::index::{CheckedFilter, ImageData, ImageRecord, SortKey, index_path};
 use crate::library::pipeline::Options;
 use crate::library::testutil::{blob_image, write_jpeg};
 use crate::library::{CancelToken, query, run_in_dirs};
@@ -534,12 +534,20 @@ fn the_cluster_sort_lists_clusters_first_then_the_others_and_list_position_and_i
         .map(|(id, _)| *id)
         .collect();
     assert_eq!(sized, listed);
-    let from_query = query::ids(&fixture.cache(), SortKey::Cluster, 2, 3).unwrap();
+    let from_query = query::ids(
+        &fixture.cache(),
+        SortKey::Cluster,
+        &CheckedFilter::none(),
+        2,
+        3,
+    )
+    .unwrap();
     assert_eq!(names(&from_query), listed[2..5]);
     let page = query::list(
         &fixture.cache(),
         &fixture.thumbnails(),
         SortKey::Cluster,
+        &CheckedFilter::none(),
         3,
         2,
     )

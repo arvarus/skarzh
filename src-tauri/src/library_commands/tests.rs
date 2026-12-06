@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::library::cluster::ClusterError;
+use crate::library::index::Stats;
 use crate::library::removal::RemovalError;
 use crate::library::testutil::{blob_image, write_jpeg};
 use crate::library::{Phase, Summary};
@@ -145,10 +146,10 @@ fn scans_the_inputs_of_the_session_and_the_queries_see_the_result() {
     assert_eq!((summary.found, summary.new, summary.failed), (6, 6, 0));
 
     let dirs = fixture.dirs();
-    let counts = stats_in(&fixture.job, &dirs).unwrap();
+    let counts = stats_in(&fixture.job, &dirs, None).unwrap();
     assert_eq!((counts.total, counts.failed, counts.hashed), (6, 0, 6));
 
-    let page = list_in(&fixture.job, &dirs, Sort::Path, 0, 4, None).unwrap();
+    let page = list_in(&fixture.job, &dirs, Sort::Path, 0, 4, None, None).unwrap();
     assert_eq!(page.len(), 4);
     assert!(page[0].record.data.path.ends_with("img000.jpg"));
     for view in &page {
@@ -194,8 +195,8 @@ fn a_scan_cannot_start_twice_at_once() {
     assert_eq!(error_code(fixture.start()), "scan_already_running");
     // The queries work while the job is running.
     let dirs = fixture.dirs();
-    stats_in(&fixture.job, &dirs).unwrap();
-    list_in(&fixture.job, &dirs, Sort::DateTaken, 0, 10, None).unwrap();
+    stats_in(&fixture.job, &dirs, None).unwrap();
+    list_in(&fixture.job, &dirs, Sort::DateTaken, 0, 10, None, None).unwrap();
     hold.release.send(()).unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
 }
@@ -207,9 +208,12 @@ fn the_queries_of_a_session_without_an_index_are_empty() {
     let fixture = Fixture::new(2);
     fixture.create();
     let dirs = fixture.dirs();
-    assert_eq!(stats_in(&fixture.job, &dirs).unwrap(), Counts::default());
+    assert_eq!(
+        stats_in(&fixture.job, &dirs, None).unwrap(),
+        Stats::default()
+    );
     assert!(
-        list_in(&fixture.job, &dirs, Sort::Path, 0, 10, None)
+        list_in(&fixture.job, &dirs, Sort::Path, 0, 10, None, None)
             .unwrap()
             .is_empty()
     );
@@ -225,9 +229,12 @@ fn the_queries_after_a_reset_are_empty_and_recreate_nothing() {
     fixture.create();
     let dirs = fixture.dirs();
     reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
-    assert_eq!(stats_in(&fixture.job, &dirs).unwrap(), Counts::default());
+    assert_eq!(
+        stats_in(&fixture.job, &dirs, None).unwrap(),
+        Stats::default()
+    );
     assert!(
-        list_in(&fixture.job, &dirs, Sort::Path, 0, 10, None)
+        list_in(&fixture.job, &dirs, Sort::Path, 0, 10, None, None)
             .unwrap()
             .is_empty()
     );
@@ -242,11 +249,19 @@ fn scanned(images: u64) -> (Fixture, Vec<i64>) {
     fixture.create();
     fixture.start().unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
-    let ids = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 100, None)
-        .unwrap()
-        .iter()
-        .map(|view| view.record.id)
-        .collect();
+    let ids = list_in(
+        &fixture.job,
+        &fixture.dirs(),
+        Sort::Path,
+        0,
+        100,
+        None,
+        None,
+    )
+    .unwrap()
+    .iter()
+    .map(|view| view.record.id)
+    .collect();
     (fixture, ids)
 }
 
@@ -337,7 +352,7 @@ fn a_reset_cancels_a_preview_that_waits_for_memory() {
     fixture.create();
     fixture.start().unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
-    let id = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1, None).unwrap()[0]
+    let id = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1, None, None).unwrap()[0]
         .record
         .id;
     preview_in(&fixture.job, &fixture.dirs(), id).unwrap();
@@ -596,6 +611,7 @@ fn similar_names(fixture: &Fixture, offset: u64, limit: u64, distance: Option<i6
         offset,
         limit,
         distance,
+        None,
     )
     .unwrap()
     .into_iter()
@@ -646,7 +662,7 @@ fn the_similarity_sort_groups_the_copies_and_puts_unhashed_images_last() {
     paged.extend(similar_names(&fixture, 5, 3, Some(5)));
     assert_eq!(paged, SIMILAR_ORDER);
     // The other sorts are untouched: by path, the broken file comes first.
-    let by_path = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1, None).unwrap();
+    let by_path = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 1, None, None).unwrap();
     assert!(by_path[0].record.data.path.ends_with("aa-broken.jpg"));
 }
 
@@ -662,13 +678,14 @@ fn the_similarity_distance_is_checked_only_for_the_similarity_sort() {
                 Sort::Similarity,
                 0,
                 10,
-                Some(distance)
+                Some(distance),
+                None
             )),
             "invalid_argument"
         );
         // Ignored by the other sorts.
         assert_eq!(
-            list_in(&fixture.job, &dirs, Sort::Path, 0, 10, Some(distance))
+            list_in(&fixture.job, &dirs, Sort::Path, 0, 10, Some(distance), None)
                 .unwrap()
                 .len(),
             6
@@ -820,9 +837,10 @@ fn the_queries_do_not_wait_for_a_preview_stuck_in_a_slow_read() {
     let dirs = fixture.dirs();
     let run_queries = |job: LibraryJob, dirs: Dirs| {
         within_five_seconds(move || {
-            let stats = stats_in(&job, &dirs).map(|counts| counts.total);
-            let list = list_in(&job, &dirs, Sort::Path, 0, 10, None).map(|views| views.len());
-            let similar = list_in(&job, &dirs, Sort::Similarity, 0, 10, None).map(|v| v.len());
+            let stats = stats_in(&job, &dirs, None).map(|counts| counts.total);
+            let list = list_in(&job, &dirs, Sort::Path, 0, 10, None, None).map(|views| views.len());
+            let similar =
+                list_in(&job, &dirs, Sort::Similarity, 0, 10, None, None).map(|v| v.len());
             let one = get_in(&job, &dirs, 1).map(|view| view.is_some());
             (stats, list, similar, one)
         })
@@ -932,17 +950,17 @@ fn the_position_of_an_image_is_its_index_in_every_sort() {
         (Sort::Similarity, Some(0)),
         (Sort::Similarity, Some(64)),
     ] {
-        let page = list_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
+        let page = list_in(&fixture.job, &dirs, sort, 0, 100, distance, None).unwrap();
         assert_eq!(page.len(), 6);
         for (index, view) in page.iter().enumerate() {
             assert_eq!(
-                position_in(&fixture.job, &dirs, view.record.id, sort, distance).unwrap(),
+                position_in(&fixture.job, &dirs, view.record.id, sort, distance, None).unwrap(),
                 Some(index as u64),
                 "{sort:?} {distance:?}"
             );
         }
         assert_eq!(
-            position_in(&fixture.job, &dirs, 9999, sort, distance).unwrap(),
+            position_in(&fixture.job, &dirs, 9999, sort, distance, None).unwrap(),
             None
         );
     }
@@ -952,26 +970,27 @@ fn the_position_of_an_image_is_its_index_in_every_sort() {
             &dirs,
             1,
             Sort::Similarity,
-            Some(65)
+            Some(65),
+            None
         )),
         "invalid_argument"
     );
     // Ignored by the other sorts, like for `list_in`.
-    position_in(&fixture.job, &dirs, 1, Sort::Path, Some(65)).unwrap();
+    position_in(&fixture.job, &dirs, 1, Sort::Path, Some(65), None).unwrap();
 }
 
 #[test]
 fn a_position_follows_a_new_scan_and_is_none_after_a_reset() {
     let fixture = similarity_fixture();
     let dirs = fixture.dirs();
-    let id = list_in(&fixture.job, &dirs, Sort::Path, 5, 1, None).unwrap()[0]
+    let id = list_in(&fixture.job, &dirs, Sort::Path, 5, 1, None, None).unwrap()[0]
         .record
         .id;
     assert_eq!(
-        position_in(&fixture.job, &dirs, id, Sort::Path, None).unwrap(),
+        position_in(&fixture.job, &dirs, id, Sort::Path, None, None).unwrap(),
         Some(5)
     );
-    let similar_before = position_in(&fixture.job, &dirs, id, Sort::Similarity, None)
+    let similar_before = position_in(&fixture.job, &dirs, id, Sort::Similarity, None, None)
         .unwrap()
         .unwrap();
     // An image that sorts first by path (and is not similar to anything) appears: the image moves
@@ -983,14 +1002,14 @@ fn a_position_follows_a_new_scan_and_is_none_after_a_reset() {
     fixture.start().unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
     assert_eq!(
-        position_in(&fixture.job, &dirs, id, Sort::Path, None).unwrap(),
+        position_in(&fixture.job, &dirs, id, Sort::Path, None, None).unwrap(),
         Some(6)
     );
     // In the similarity order it follows the page of the new order, whatever it is.
-    let page = list_in(&fixture.job, &dirs, Sort::Similarity, 0, 100, None).unwrap();
+    let page = list_in(&fixture.job, &dirs, Sort::Similarity, 0, 100, None, None).unwrap();
     let offset = page.iter().position(|view| view.record.id == id).unwrap();
     assert_eq!(
-        position_in(&fixture.job, &dirs, id, Sort::Similarity, None).unwrap(),
+        position_in(&fixture.job, &dirs, id, Sort::Similarity, None, None).unwrap(),
         Some(offset as u64)
     );
     assert!(similar_before < 6 && offset < 7);
@@ -998,7 +1017,7 @@ fn a_position_follows_a_new_scan_and_is_none_after_a_reset() {
     reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
     for sort in [Sort::Path, Sort::DateTaken, Sort::Similarity] {
         assert_eq!(
-            position_in(&fixture.job, &dirs, id, sort, None).unwrap(),
+            position_in(&fixture.job, &dirs, id, sort, None, None).unwrap(),
             None
         );
     }
@@ -1014,11 +1033,19 @@ fn listed_ids(
     limit: u64,
     distance: Option<i64>,
 ) -> Vec<i64> {
-    list_in(&fixture.job, &fixture.dirs(), sort, offset, limit, distance)
-        .unwrap()
-        .iter()
-        .map(|view| view.record.id)
-        .collect()
+    list_in(
+        &fixture.job,
+        &fixture.dirs(),
+        sort,
+        offset,
+        limit,
+        distance,
+        None,
+    )
+    .unwrap()
+    .iter()
+    .map(|view| view.record.id)
+    .collect()
 }
 
 #[test]
@@ -1033,7 +1060,7 @@ fn the_ids_of_a_range_are_the_ids_of_the_pages_in_every_sort() {
         (Sort::Similarity, Some(64)),
     ] {
         for (offset, limit) in [(0, 100), (0, 2), (2, 3), (5, 10), (6, 10), (100, 10)] {
-            let range = ids_in(&fixture.job, &dirs, sort, offset, limit, distance).unwrap();
+            let range = ids_in(&fixture.job, &dirs, sort, offset, limit, distance, None).unwrap();
             assert_eq!(
                 range.iter().map(|image| image.id).collect::<Vec<_>>(),
                 listed_ids(&fixture, sort, offset, limit, distance),
@@ -1041,8 +1068,8 @@ fn the_ids_of_a_range_are_the_ids_of_the_pages_in_every_sort() {
             );
         }
         // The size is the one of the record.
-        let views = list_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
-        let range = ids_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
+        let views = list_in(&fixture.job, &dirs, sort, 0, 100, distance, None).unwrap();
+        let range = ids_in(&fixture.job, &dirs, sort, 0, 100, distance, None).unwrap();
         for (view, image) in views.iter().zip(&range) {
             assert_eq!(view.record.data.size, image.size);
         }
@@ -1061,13 +1088,14 @@ fn the_ids_of_a_range_check_the_distance_only_for_the_similarity_sort() {
                 Sort::Similarity,
                 0,
                 10,
-                Some(distance)
+                Some(distance),
+                None
             )),
             "invalid_argument"
         );
         // Ignored by the other sorts, like for `list_in`.
         assert_eq!(
-            ids_in(&fixture.job, &dirs, Sort::Path, 0, 10, Some(distance))
+            ids_in(&fixture.job, &dirs, Sort::Path, 0, 10, Some(distance), None)
                 .unwrap()
                 .len(),
             6
@@ -1079,7 +1107,7 @@ fn the_ids_of_a_range_check_the_distance_only_for_the_similarity_sort() {
 fn the_ids_of_a_range_follow_a_new_scan_and_are_empty_after_a_reset() {
     let fixture = similarity_fixture();
     let dirs = fixture.dirs();
-    let before = ids_in(&fixture.job, &dirs, Sort::Similarity, 0, 100, None).unwrap();
+    let before = ids_in(&fixture.job, &dirs, Sort::Similarity, 0, 100, None, None).unwrap();
     write_jpeg(
         &fixture.tmp.path().join("photos").join("0-new.jpg"),
         &blob_image(64, 48, 9),
@@ -1087,7 +1115,7 @@ fn the_ids_of_a_range_follow_a_new_scan_and_are_empty_after_a_reset() {
     fixture.start().unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
     for sort in [Sort::Path, Sort::DateTaken, Sort::Similarity] {
-        let range = ids_in(&fixture.job, &dirs, sort, 0, 100, None).unwrap();
+        let range = ids_in(&fixture.job, &dirs, sort, 0, 100, None, None).unwrap();
         assert_eq!(range.len(), 7, "{sort:?}");
         assert_eq!(
             range.iter().map(|image| image.id).collect::<Vec<_>>(),
@@ -1100,7 +1128,7 @@ fn the_ids_of_a_range_follow_a_new_scan_and_are_empty_after_a_reset() {
     reset_session(&fixture.session, &fixture.job, Duration::from_secs(5)).unwrap();
     for sort in [Sort::Path, Sort::DateTaken, Sort::Similarity] {
         assert!(
-            ids_in(&fixture.job, &dirs, sort, 0, 100, None)
+            ids_in(&fixture.job, &dirs, sort, 0, 100, None, None)
                 .unwrap()
                 .is_empty(),
             "{sort:?}"
@@ -1116,7 +1144,7 @@ fn the_ids_of_a_range_wait_for_a_reset_in_progress() {
     for sort in [Sort::Path, Sort::Similarity] {
         let guard = fixture.job.begin_reset(Duration::from_secs(5)).unwrap();
         thread::scope(|scope| {
-            let query = scope.spawn(|| ids_in(&fixture.job, &dirs, sort, 0, 100, None));
+            let query = scope.spawn(|| ids_in(&fixture.job, &dirs, sort, 0, 100, None, None));
             thread::sleep(Duration::from_millis(100));
             assert!(!query.is_finished(), "{sort:?}: the gate is closed");
             drop(guard);
@@ -1129,7 +1157,7 @@ fn the_ids_of_a_range_wait_for_a_reset_in_progress() {
 
 /// The file names of the images of a page, with the cluster each one is in.
 fn clustered(fixture: &Fixture, sort: Sort, distance: Option<i64>) -> Vec<(String, Option<i64>)> {
-    list_in(&fixture.job, &fixture.dirs(), sort, 0, 100, distance)
+    list_in(&fixture.job, &fixture.dirs(), sort, 0, 100, distance, None)
         .unwrap()
         .into_iter()
         .map(|view| {
@@ -1145,7 +1173,16 @@ fn clustered(fixture: &Fixture, sort: Sort, distance: Option<i64>) -> Vec<(Strin
 
 /// The ids of the images with these file names, in the order given.
 fn ids_named(fixture: &Fixture, names: &[&str]) -> Vec<i64> {
-    let views = list_in(&fixture.job, &fixture.dirs(), Sort::Path, 0, 100, None).unwrap();
+    let views = list_in(
+        &fixture.job,
+        &fixture.dirs(),
+        Sort::Path,
+        0,
+        100,
+        None,
+        None,
+    )
+    .unwrap();
     names
         .iter()
         .map(|name| {
@@ -1207,14 +1244,14 @@ fn the_cluster_commands_make_dissolve_and_rename_and_every_sort_sees_them() {
     }
     // List, position and ids agree.
     let listed = listed_ids(&fixture, Sort::Cluster, 0, 100, None);
-    let ranged = ids_in(&fixture.job, &dirs, Sort::Cluster, 0, 100, None).unwrap();
+    let ranged = ids_in(&fixture.job, &dirs, Sort::Cluster, 0, 100, None, None).unwrap();
     assert_eq!(
         ranged.iter().map(|image| image.id).collect::<Vec<_>>(),
         listed
     );
     for (index, id) in listed.iter().enumerate() {
         assert_eq!(
-            position_in(&fixture.job, &dirs, *id, Sort::Cluster, None).unwrap(),
+            position_in(&fixture.job, &dirs, *id, Sort::Cluster, None, None).unwrap(),
             Some(index as u64)
         );
     }
@@ -1232,7 +1269,7 @@ fn the_cluster_commands_make_dissolve_and_rename_and_every_sort_sees_them() {
 
     let renamed = cluster_rename_in(&fixture.job, &dirs, cluster.id, Some(" Trip ")).unwrap();
     assert_eq!(renamed.name.as_deref(), Some("Trip"));
-    let view = &list_in(&fixture.job, &dirs, Sort::Cluster, 0, 1, None).unwrap()[0];
+    let view = &list_in(&fixture.job, &dirs, Sort::Cluster, 0, 1, None, None).unwrap()[0];
     assert_eq!(view.record.cluster_name.as_deref(), Some("Trip"));
     let json = serde_json::to_value(view).unwrap();
     assert_eq!(json["clusterId"], cluster.id);
@@ -1402,7 +1439,7 @@ fn names_of(fixture: &Fixture, sort: Sort, distance: Option<i64>) -> Vec<String>
 }
 
 fn similar_ids(job: &LibraryJob, dirs: &Dirs) -> Vec<i64> {
-    list_in(job, dirs, Sort::Similarity, 0, 100, None)
+    list_in(job, dirs, Sort::Similarity, 0, 100, None, None)
         .unwrap()
         .iter()
         .map(|view| view.record.id)
@@ -1444,7 +1481,7 @@ fn a_removed_image_is_in_no_sort_and_the_similarity_orders_follow_at_once() {
     }
 
     // Stats, get, position, ids and the duplicate groups agree.
-    let stats = stats_in(&fixture.job, &dirs).unwrap();
+    let stats = stats_in(&fixture.job, &dirs, None).unwrap();
     assert_eq!((stats.total, stats.failed), (4, 0));
     for id in &gone {
         assert!(get_in(&fixture.job, &dirs, *id).unwrap().is_none());
@@ -1456,7 +1493,7 @@ fn a_removed_image_is_in_no_sort_and_the_similarity_orders_follow_at_once() {
             (Sort::Similarity, Some(0)),
         ] {
             assert_eq!(
-                position_in(&fixture.job, &dirs, *id, sort, distance).unwrap(),
+                position_in(&fixture.job, &dirs, *id, sort, distance, None).unwrap(),
                 None,
                 "{sort:?}"
             );
@@ -1473,7 +1510,7 @@ fn a_removed_image_is_in_no_sort_and_the_similarity_orders_follow_at_once() {
     ] {
         let listed = listed_ids(&fixture, sort, 0, 100, distance);
         assert_eq!(listed.len(), 4);
-        let ranged = ids_in(&fixture.job, &dirs, sort, 0, 100, distance).unwrap();
+        let ranged = ids_in(&fixture.job, &dirs, sort, 0, 100, distance, None).unwrap();
         assert_eq!(
             ranged.iter().map(|image| image.id).collect::<Vec<_>>(),
             listed,
@@ -1481,7 +1518,7 @@ fn a_removed_image_is_in_no_sort_and_the_similarity_orders_follow_at_once() {
         );
         for (index, id) in listed.iter().enumerate() {
             assert_eq!(
-                position_in(&fixture.job, &dirs, *id, sort, distance).unwrap(),
+                position_in(&fixture.job, &dirs, *id, sort, distance, None).unwrap(),
                 Some(index as u64),
                 "{sort:?}"
             );
@@ -1496,7 +1533,7 @@ fn a_removed_image_is_in_no_sort_and_the_similarity_orders_follow_at_once() {
     assert_eq!(similar_names(&fixture, 0, 100, None), SIMILAR_ORDER);
     assert_eq!(similar_names(&fixture, 0, 100, Some(0)), SIMILAR_ORDER);
     assert_eq!(names_of(&fixture, Sort::Path, None).len(), 6);
-    assert_eq!(stats_in(&fixture.job, &dirs).unwrap().total, 6);
+    assert_eq!(stats_in(&fixture.job, &dirs, None).unwrap().total, 6);
     assert!(get_in(&fixture.job, &dirs, gone[0]).unwrap().is_some());
     // A second undo of the same removal changes nothing.
     assert_eq!(
@@ -1524,7 +1561,7 @@ fn the_removal_commands_check_their_arguments_and_a_refused_call_invalidates_not
         error_code(restore_in(&fixture.job, &dirs, 0)),
         "invalid_argument"
     );
-    assert_eq!(stats_in(&fixture.job, &dirs).unwrap().total, 6);
+    assert_eq!(stats_in(&fixture.job, &dirs, None).unwrap().total, 6);
     assert_eq!(fixture.job.similarity().generation(), generation);
 }
 
@@ -1784,7 +1821,7 @@ fn deleting_moves_the_files_and_every_sort_and_the_similarity_cache_follow() {
     for sort in [Sort::Path, Sort::DateTaken, Sort::Cluster] {
         assert_eq!(names_of(&fixture, sort, None).len(), 4, "{sort:?}");
     }
-    assert_eq!(stats_in(&fixture.job, &dirs).unwrap().total, 4);
+    assert_eq!(stats_in(&fixture.job, &dirs, None).unwrap().total, 4);
     for id in &gone {
         assert!(get_in(&fixture.job, &dirs, *id).unwrap().is_none());
         assert_eq!(
@@ -1862,8 +1899,8 @@ fn a_reset_does_not_wait_for_a_file_that_is_slow_to_move() {
         let (job, dirs) = (fixture.job.clone(), fixture.dirs());
         move || {
             (
-                stats_in(&job, &dirs).map(|counts| counts.total),
-                list_in(&job, &dirs, Sort::Path, 0, 10, None).map(|views| views.len()),
+                stats_in(&job, &dirs, None).map(|counts| counts.total),
+                list_in(&job, &dirs, Sort::Path, 0, 10, None, None).map(|views| views.len()),
             )
         }
     });
@@ -1907,7 +1944,7 @@ fn a_call_that_ends_after_a_reset_and_a_new_session_leaves_the_new_one_alone() {
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
     let dirs = fixture.dirs();
     let listed = |fixture: &Fixture, dirs: &Dirs| -> Vec<i64> {
-        list_in(&fixture.job, dirs, Sort::Path, 0, 100, None)
+        list_in(&fixture.job, dirs, Sort::Path, 0, 100, None, None)
             .unwrap()
             .iter()
             .map(|view| view.record.id)
@@ -2135,4 +2172,460 @@ fn a_rescan_keeps_the_copies_and_follows_a_file_deleted_or_changed_outside() {
     fixture.start().unwrap();
     assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
     assert!(copies_of(&fixture, "img000.jpg").is_empty());
+}
+
+// --- Filter -----------------------------------------------------------------------------------
+
+const FILTER_NAMES: [&str; 6] = [
+    "100%_done.jpeg",
+    "IMG-20240101-WA0001.jpg",
+    "IMG-20240215-WA0002.JPG",
+    "Holiday-Beach.PNG",
+    "zzz.jpg",
+    "aa-broken.jpg",
+];
+
+/// Six scanned files: three with a date taken (the second at 23:59:59 with an offset), a PNG, a
+/// JPEG inside a folder named `holiday` and a file that is not an image (10 bytes, no date).
+fn filter_fixture() -> Fixture {
+    use crate::library::testutil::{ExifSpec, write_jpeg_with_exif, write_png};
+    let fixture = Fixture::new(0);
+    let photos = fixture.tmp.path().join("photos");
+    let dated = |name: &str, seed: u64, date: &str, offset: Option<&str>| {
+        write_jpeg_with_exif(
+            &photos.join(name),
+            &blob_image(64, 48, seed),
+            &ExifSpec {
+                date_original: Some(date),
+                offset_original: offset,
+                ..ExifSpec::default()
+            },
+        );
+    };
+    dated("100%_done.jpeg", 1, "2023:07:14 08:00:00", None);
+    dated("IMG-20240101-WA0001.jpg", 2, "2024:01:01 10:00:00", None);
+    dated(
+        "IMG-20240215-WA0002.JPG",
+        3,
+        "2024:02:15 23:59:59",
+        Some("+02:00"),
+    );
+    write_png(&photos.join("Holiday-Beach.PNG"), &blob_image(64, 48, 4));
+    write_jpeg(
+        &photos.join("holiday").join("zzz.jpg"),
+        &blob_image(64, 48, 5),
+    );
+    fs::write(photos.join("aa-broken.jpg"), b"not a jpeg").unwrap();
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    fixture
+}
+
+fn filter_of(json: serde_json::Value) -> ImageFilter {
+    serde_json::from_value(json).unwrap()
+}
+
+fn file_name(view: &ImageView) -> String {
+    Path::new(&view.record.data.path)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+const SORTS: [Sort; 4] = [Sort::Path, Sort::DateTaken, Sort::Similarity, Sort::Cluster];
+
+fn filtered(fixture: &Fixture, sort: Sort, filter: &ImageFilter) -> Vec<ImageView> {
+    list_in(
+        &fixture.job,
+        &fixture.dirs(),
+        sort,
+        0,
+        100,
+        None,
+        Some(filter),
+    )
+    .unwrap()
+}
+
+#[test]
+fn each_criterion_and_their_combinations_work_on_every_sort_and_the_commands_agree() {
+    use serde_json::json;
+    let fixture = filter_fixture();
+    let dirs = fixture.dirs();
+    // Two clusters, so that the cluster order is not the path order.
+    let whole = |sort| filtered(&fixture, sort, &ImageFilter::default());
+    let by_name = |name: &str| {
+        whole(Sort::Path)
+            .into_iter()
+            .find(|view| file_name(view) == name)
+            .unwrap()
+            .record
+            .id
+    };
+    cluster_create_in(
+        &fixture.job,
+        &dirs,
+        &[by_name("zzz.jpg"), by_name("100%_done.jpeg")],
+    )
+    .unwrap();
+    cluster_create_in(
+        &fixture.job,
+        &dirs,
+        &[by_name("IMG-20240215-WA0002.JPG"), by_name("aa-broken.jpg")],
+    )
+    .unwrap();
+
+    let cases: Vec<(serde_json::Value, Vec<&str>)> = vec![
+        (json!({}), FILTER_NAMES.to_vec()),
+        (
+            json!({ "dateTaken": "present" }),
+            vec![
+                "100%_done.jpeg",
+                "IMG-20240101-WA0001.jpg",
+                "IMG-20240215-WA0002.JPG",
+            ],
+        ),
+        (
+            json!({ "dateTaken": "absent" }),
+            vec!["Holiday-Beach.PNG", "zzz.jpg", "aa-broken.jpg"],
+        ),
+        (
+            json!({ "takenFrom": "2024-01-01", "takenTo": "2024-02-15" }),
+            vec!["IMG-20240101-WA0001.jpg", "IMG-20240215-WA0002.JPG"],
+        ),
+        (json!({ "takenTo": "2023-12-31" }), vec!["100%_done.jpeg"]),
+        (json!({ "takenFrom": "2024-02-16" }), vec![]),
+        (json!({ "maxSize": 10 }), vec!["aa-broken.jpg"]),
+        (json!({ "minSize": 11, "maxSize": 100_000_000 }), {
+            let mut names = FILTER_NAMES.to_vec();
+            names.retain(|name| *name != "aa-broken.jpg");
+            names
+        }),
+        (json!({ "name": "holiday*" }), vec!["Holiday-Beach.PNG"]),
+        (
+            json!({ "name": "img*wa*JPG" }),
+            vec!["IMG-20240101-WA0001.jpg", "IMG-20240215-WA0002.JPG"],
+        ),
+        (json!({ "name": "100%_done.jpeg" }), vec!["100%_done.jpeg"]),
+        (json!({ "name": "100_done.jpeg" }), vec![]),
+        (json!({ "name": "?zz.jpg" }), vec!["zzz.jpg"]),
+        (json!({ "name": "zzz" }), vec![]),
+        (json!({ "extensions": ["png"] }), vec!["Holiday-Beach.PNG"]),
+        (
+            json!({ "extensions": ["JPEG", "png"] }),
+            vec!["100%_done.jpeg", "Holiday-Beach.PNG"],
+        ),
+        (
+            json!({ "extensions": ["jpg"], "dateTaken": "present" }),
+            vec!["IMG-20240101-WA0001.jpg", "IMG-20240215-WA0002.JPG"],
+        ),
+        (
+            json!({ "name": "*", "minSize": 11, "dateTaken": "absent" }),
+            vec!["Holiday-Beach.PNG", "zzz.jpg"],
+        ),
+        (
+            json!({
+                "dateTaken": "present", "takenFrom": "2024-01-01", "takenTo": "2024-12-31",
+                "minSize": 11, "name": "img*", "extensions": ["jpg"]
+            }),
+            vec!["IMG-20240101-WA0001.jpg", "IMG-20240215-WA0002.JPG"],
+        ),
+    ];
+    for sort in SORTS {
+        let everything: Vec<String> = whole(sort).iter().map(file_name).collect();
+        assert_eq!(everything.len(), 6, "{sort:?}");
+        for (json, expected) in &cases {
+            let filter = filter_of(json.clone());
+            let page = filtered(&fixture, sort, &filter);
+            let names: Vec<String> = page.iter().map(file_name).collect();
+            // The images that pass, in the order of the whole library.
+            let in_order: Vec<String> = everything
+                .iter()
+                .filter(|name| expected.contains(&name.as_str()))
+                .cloned()
+                .collect();
+            assert_eq!(names, in_order, "{sort:?} {json}");
+
+            // The ids, the positions and the counts are those of the pages.
+            let ids: Vec<i64> = page.iter().map(|view| view.record.id).collect();
+            let ranged = ids_in(&fixture.job, &dirs, sort, 0, 100, None, Some(&filter)).unwrap();
+            assert_eq!(
+                ranged.iter().map(|image| image.id).collect::<Vec<_>>(),
+                ids,
+                "{sort:?} {json}"
+            );
+            let tail = ids_in(&fixture.job, &dirs, sort, 1, 100, None, Some(&filter)).unwrap();
+            assert_eq!(
+                tail.iter().map(|image| image.id).collect::<Vec<_>>(),
+                ids.iter().skip(1).copied().collect::<Vec<_>>()
+            );
+            for view in whole(sort) {
+                let id = view.record.id;
+                assert_eq!(
+                    position_in(&fixture.job, &dirs, id, sort, None, Some(&filter)).unwrap(),
+                    ids.iter()
+                        .position(|candidate| *candidate == id)
+                        .map(|n| n as u64),
+                    "{sort:?} {json}"
+                );
+            }
+            let stats = stats_in(&fixture.job, &dirs, Some(&filter)).unwrap();
+            assert_eq!(stats.total, ids.len() as u64, "{sort:?} {json}");
+            assert_eq!(stats.library_total, 6);
+        }
+    }
+}
+
+#[test]
+fn a_filtered_page_starts_at_an_offset_of_the_filtered_order() {
+    let fixture = filter_fixture();
+    let filter = filter_of(serde_json::json!({ "extensions": ["jpg", "jpeg"] }));
+    for sort in SORTS {
+        let all = filtered(&fixture, sort, &filter);
+        assert_eq!(all.len(), 5, "{sort:?}");
+        for (offset, limit) in [(0, 2), (2, 2), (4, 2), (1, 100), (5, 3)] {
+            let page = list_in(
+                &fixture.job,
+                &fixture.dirs(),
+                sort,
+                offset,
+                limit,
+                None,
+                Some(&filter),
+            )
+            .unwrap();
+            let expected: Vec<&ImageView> = all
+                .iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect();
+            assert_eq!(
+                page.iter().collect::<Vec<_>>(),
+                expected,
+                "{sort:?} {offset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_stats_say_how_many_images_pass_next_to_how_many_there_are() {
+    let fixture = filter_fixture();
+    let dirs = fixture.dirs();
+    let filter = filter_of(serde_json::json!({ "extensions": ["jpg"] }));
+    let stats = stats_in(&fixture.job, &dirs, Some(&filter)).unwrap();
+    assert_eq!(
+        (stats.total, stats.failed, stats.hashed, stats.library_total),
+        (4, 1, 3, 6)
+    );
+    // Without a filter, or with one that keeps everything, `total` is `libraryTotal`.
+    for filter in [None, Some(ImageFilter::default())] {
+        let stats = stats_in(&fixture.job, &dirs, filter.as_ref()).unwrap();
+        assert_eq!(
+            (stats.total, stats.failed, stats.hashed, stats.library_total),
+            (6, 1, 5, 6)
+        );
+    }
+    // The wire shape the front end reads.
+    assert_eq!(
+        serde_json::to_value(stats_in(&fixture.job, &dirs, Some(&filter)).unwrap()).unwrap(),
+        serde_json::json!({ "total": 4, "failed": 1, "hashed": 3, "libraryTotal": 6 })
+    );
+    // Without an index: all zero.
+    let empty = Fixture::new(1);
+    empty.create();
+    assert_eq!(
+        stats_in(&empty.job, &empty.dirs(), Some(&filter)).unwrap(),
+        Stats::default()
+    );
+}
+
+#[test]
+fn invalid_filters_are_invalid_arguments_on_every_command_and_sort() {
+    use serde_json::json;
+    let fixture = filter_fixture();
+    let dirs = fixture.dirs();
+    let long_pattern = "x".repeat(256);
+    let many: Vec<String> = (0..65).map(|n| format!("e{n}")).collect();
+    let bad = [
+        json!({ "takenFrom": "2024-13-01" }),
+        json!({ "takenFrom": "2024-02-30" }),
+        json!({ "takenTo": "yesterday" }),
+        json!({ "takenFrom": "2024-02-02", "takenTo": "2024-02-01" }),
+        json!({ "minSize": -1 }),
+        json!({ "maxSize": -1 }),
+        json!({ "minSize": 10, "maxSize": 9 }),
+        json!({ "name": long_pattern }),
+        json!({ "name": "tab\there" }),
+        json!({ "extensions": many }),
+        json!({ "extensions": [".jpg"] }),
+        json!({ "extensions": [""] }),
+        json!({ "extensions": ["tar.gz"] }),
+    ];
+    for json in bad {
+        let filter = filter_of(json.clone());
+        assert_eq!(
+            error_code(stats_in(&fixture.job, &dirs, Some(&filter))),
+            "invalid_argument",
+            "{json}"
+        );
+        for sort in SORTS {
+            assert_eq!(
+                error_code(list_in(
+                    &fixture.job,
+                    &dirs,
+                    sort,
+                    0,
+                    10,
+                    None,
+                    Some(&filter)
+                )),
+                "invalid_argument",
+                "{sort:?} {json}"
+            );
+            assert_eq!(
+                error_code(ids_in(
+                    &fixture.job,
+                    &dirs,
+                    sort,
+                    0,
+                    10,
+                    None,
+                    Some(&filter)
+                )),
+                "invalid_argument",
+                "{sort:?} {json}"
+            );
+            assert_eq!(
+                error_code(position_in(
+                    &fixture.job,
+                    &dirs,
+                    1,
+                    sort,
+                    None,
+                    Some(&filter)
+                )),
+                "invalid_argument",
+                "{sort:?} {json}"
+            );
+        }
+    }
+    // The limits themselves are fine.
+    let edge = filter_of(json!({
+        "name": "x".repeat(255),
+        "extensions": (0..64).map(|n| format!("e{n}")).collect::<Vec<_>>(),
+        "minSize": 0, "maxSize": 0, "takenFrom": "2024-01-01", "takenTo": "2024-01-01"
+    }));
+    assert!(stats_in(&fixture.job, &dirs, Some(&edge)).is_ok());
+    // A value that is not of the type of the wire never reaches the commands: serde refuses it.
+    assert!(serde_json::from_value::<ImageFilter>(json!({ "dateTaken": "sometimes" })).is_err());
+    assert!(serde_json::from_value::<ImageFilter>(json!({ "minSize": "ten" })).is_err());
+}
+
+#[test]
+fn the_extensions_of_the_library_follow_removals_and_their_undo() {
+    let fixture = filter_fixture();
+    let dirs = fixture.dirs();
+    let listed = |fixture: &Fixture| -> Vec<(String, u64)> {
+        extensions_in(&fixture.job, &fixture.dirs())
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.extension, entry.count))
+            .collect()
+    };
+    let expected = |pairs: &[(&str, u64)]| -> Vec<(String, u64)> {
+        pairs.iter().map(|(e, n)| (e.to_string(), *n)).collect()
+    };
+    // `.JPG` and `.jpg` are `jpg`; the file that is not an image is indexed (with an error) too.
+    assert_eq!(
+        listed(&fixture),
+        expected(&[("jpeg", 1), ("jpg", 4), ("png", 1)])
+    );
+    assert_eq!(
+        serde_json::to_value(extensions_in(&fixture.job, &dirs).unwrap()).unwrap(),
+        serde_json::json!([
+            { "extension": "jpeg", "count": 1 },
+            { "extension": "jpg", "count": 4 },
+            { "extension": "png", "count": 1 }
+        ])
+    );
+    let png = filtered(
+        &fixture,
+        Sort::Path,
+        &filter_of(serde_json::json!({ "extensions": ["png"] })),
+    );
+    let removal = remove_in(&fixture.job, &dirs, &[png[0].record.id]).unwrap();
+    assert_eq!(listed(&fixture), expected(&[("jpeg", 1), ("jpg", 4)]));
+    // The removed image is out of the filtered reads, the library total is smaller.
+    let filter = filter_of(serde_json::json!({ "extensions": ["png"] }));
+    assert!(filtered(&fixture, Sort::Similarity, &filter).is_empty());
+    let stats = stats_in(&fixture.job, &dirs, Some(&filter)).unwrap();
+    assert_eq!((stats.total, stats.library_total), (0, 5));
+    restore_in(&fixture.job, &dirs, removal.removal_id).unwrap();
+    assert_eq!(
+        listed(&fixture),
+        expected(&[("jpeg", 1), ("jpg", 4), ("png", 1)])
+    );
+    assert_eq!(filtered(&fixture, Sort::Similarity, &filter).len(), 1);
+}
+
+#[test]
+fn the_extensions_without_an_index_or_after_a_reset_are_empty() {
+    let fixture = Fixture::new(2);
+    fixture.create();
+    let dirs = fixture.dirs();
+    assert!(extensions_in(&fixture.job, &dirs).unwrap().is_empty());
+    assert!(!dirs.cache.join("index.db").exists());
+    let scanned = filter_fixture();
+    assert!(
+        !extensions_in(&scanned.job, &scanned.dirs())
+            .unwrap()
+            .is_empty()
+    );
+    let dirs = scanned.dirs();
+    reset_session(&scanned.session, &scanned.job, Duration::from_secs(5)).unwrap();
+    assert!(extensions_in(&scanned.job, &dirs).unwrap().is_empty());
+    assert!(!scanned.session_dir().exists());
+}
+
+#[test]
+fn a_filtered_similarity_page_follows_a_removal_without_a_hole() {
+    let fixture = filter_fixture();
+    let dirs = fixture.dirs();
+    let filter = filter_of(serde_json::json!({ "extensions": ["jpg"] }));
+    let before = filtered(&fixture, Sort::Similarity, &filter);
+    assert_eq!(before.len(), 4);
+    // The first one goes (the order was cached: the removal bumps it, and the filter is the live set).
+    remove_in(&fixture.job, &dirs, &[before[0].record.id]).unwrap();
+    let after = filtered(&fixture, Sort::Similarity, &filter);
+    assert_eq!(
+        after.iter().map(file_name).collect::<Vec<_>>(),
+        before.iter().skip(1).map(file_name).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        position_in(
+            &fixture.job,
+            &dirs,
+            after[0].record.id,
+            Sort::Similarity,
+            None,
+            Some(&filter)
+        )
+        .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        position_in(
+            &fixture.job,
+            &dirs,
+            before[0].record.id,
+            Sort::Similarity,
+            None,
+            Some(&filter)
+        )
+        .unwrap(),
+        None
+    );
 }

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::library::index::ImageData;
+use crate::library::index::{ImageData, ImageFilter, Stats};
 use crate::library::thumbnail;
 
 const NAME_A: &str = "0123456789abcdef0123456789abcdef.jpg";
@@ -47,8 +47,19 @@ fn data(path: &str, date: Option<&str>, hash: Option<u64>, thumb: Option<&str>) 
 #[test]
 fn without_an_index_everything_is_empty_and_nothing_is_created() {
     let fixture = Fixture::new();
-    assert_eq!(stats(&fixture.cache).unwrap(), Counts::default());
-    let page = list(&fixture.cache, &fixture.thumbnails, SortKey::Path, 0, 10).unwrap();
+    assert_eq!(
+        stats(&fixture.cache, &CheckedFilter::none()).unwrap(),
+        Stats::default()
+    );
+    let page = list(
+        &fixture.cache,
+        &fixture.thumbnails,
+        SortKey::Path,
+        &CheckedFilter::none(),
+        0,
+        10,
+    )
+    .unwrap();
     assert!(page.is_empty());
     assert_eq!(get(&fixture.cache, &fixture.thumbnails, 1).unwrap(), None);
     assert!(duplicate_groups(&fixture.cache, None).unwrap().is_empty());
@@ -70,11 +81,12 @@ fn stats_count_total_failed_and_hashed() {
     broken.error = Some("decode: bad".into());
     store.upsert(&broken).unwrap();
     assert_eq!(
-        stats(&fixture.cache).unwrap(),
-        Counts {
+        stats(&fixture.cache, &CheckedFilter::none()).unwrap(),
+        Stats {
             total: 3,
             failed: 1,
-            hashed: 1
+            hashed: 1,
+            library_total: 3
         }
     );
 }
@@ -91,11 +103,18 @@ fn lists_pages_in_the_requested_order() {
         .unwrap();
     store.upsert(&data(r"C:\c.jpg", None, None, None)).unwrap();
     let paths = |sort, offset, limit| -> Vec<String> {
-        list(&fixture.cache, &fixture.thumbnails, sort, offset, limit)
-            .unwrap()
-            .into_iter()
-            .map(|view| view.record.data.path)
-            .collect()
+        list(
+            &fixture.cache,
+            &fixture.thumbnails,
+            sort,
+            &CheckedFilter::none(),
+            offset,
+            limit,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|view| view.record.data.path)
+        .collect()
     };
     assert_eq!(
         paths(SortKey::Path, 0, 10),
@@ -114,7 +133,10 @@ fn lists_pages_in_the_requested_order() {
 #[test]
 fn the_position_of_an_image_is_its_offset_in_the_list() {
     let fixture = Fixture::new();
-    assert_eq!(position(&fixture.cache, SortKey::Path, 1).unwrap(), None);
+    assert_eq!(
+        position(&fixture.cache, SortKey::Path, &CheckedFilter::none(), 1).unwrap(),
+        None
+    );
     assert!(
         !fixture.cache.exists(),
         "a query must never create the cache folder"
@@ -128,15 +150,26 @@ fn the_position_of_an_image_is_its_offset_in_the_list() {
         .unwrap();
     store.upsert(&data(r"C:\c.jpg", None, None, None)).unwrap();
     for sort in [SortKey::Path, SortKey::DateTaken] {
-        let page = list(&fixture.cache, &fixture.thumbnails, sort, 0, 10).unwrap();
+        let page = list(
+            &fixture.cache,
+            &fixture.thumbnails,
+            sort,
+            &CheckedFilter::none(),
+            0,
+            10,
+        )
+        .unwrap();
         for (offset, view) in page.iter().enumerate() {
             assert_eq!(
-                position(&fixture.cache, sort, view.record.id).unwrap(),
+                position(&fixture.cache, sort, &CheckedFilter::none(), view.record.id).unwrap(),
                 Some(offset as u64),
                 "{sort:?}"
             );
         }
-        assert_eq!(position(&fixture.cache, sort, 9999).unwrap(), None);
+        assert_eq!(
+            position(&fixture.cache, sort, &CheckedFilter::none(), 9999).unwrap(),
+            None
+        );
     }
 }
 
@@ -144,7 +177,7 @@ fn the_position_of_an_image_is_its_offset_in_the_list() {
 fn the_ids_of_a_range_follow_the_list_with_their_sizes() {
     let fixture = Fixture::new();
     assert!(
-        ids(&fixture.cache, SortKey::Path, 0, 10)
+        ids(&fixture.cache, SortKey::Path, &CheckedFilter::none(), 0, 10)
             .unwrap()
             .is_empty()
     );
@@ -166,7 +199,15 @@ fn the_ids_of_a_range_follow_the_list_with_their_sizes() {
             .unwrap();
     }
     for sort in [SortKey::Path, SortKey::DateTaken] {
-        let listed = list(&fixture.cache, &fixture.thumbnails, sort, 0, 10).unwrap();
+        let listed = list(
+            &fixture.cache,
+            &fixture.thumbnails,
+            sort,
+            &CheckedFilter::none(),
+            0,
+            10,
+        )
+        .unwrap();
         let expected: Vec<ImageRef> = listed
             .iter()
             .map(|view| ImageRef {
@@ -174,15 +215,36 @@ fn the_ids_of_a_range_follow_the_list_with_their_sizes() {
                 size: view.record.data.size,
             })
             .collect();
-        assert_eq!(ids(&fixture.cache, sort, 0, 10).unwrap(), expected);
-        assert_eq!(ids(&fixture.cache, sort, 1, 1).unwrap(), expected[1..2]);
-        assert_eq!(ids(&fixture.cache, sort, 2, 10).unwrap(), expected[2..]);
+        assert_eq!(
+            ids(&fixture.cache, sort, &CheckedFilter::none(), 0, 10).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ids(&fixture.cache, sort, &CheckedFilter::none(), 1, 1).unwrap(),
+            expected[1..2]
+        );
+        assert_eq!(
+            ids(&fixture.cache, sort, &CheckedFilter::none(), 2, 10).unwrap(),
+            expected[2..]
+        );
         // Beyond the end, and an empty range.
-        assert!(ids(&fixture.cache, sort, 3, 10).unwrap().is_empty());
-        assert!(ids(&fixture.cache, sort, 100, 10).unwrap().is_empty());
-        assert!(ids(&fixture.cache, sort, 0, 0).unwrap().is_empty());
+        assert!(
+            ids(&fixture.cache, sort, &CheckedFilter::none(), 3, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ids(&fixture.cache, sort, &CheckedFilter::none(), 100, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ids(&fixture.cache, sort, &CheckedFilter::none(), 0, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
-    let sizes: Vec<u64> = ids(&fixture.cache, SortKey::Path, 0, 10)
+    let sizes: Vec<u64> = ids(&fixture.cache, SortKey::Path, &CheckedFilter::none(), 0, 10)
         .unwrap()
         .iter()
         .map(|image| image.size)
@@ -202,9 +264,23 @@ fn the_ids_of_a_range_are_capped() {
             Ok(())
         })
         .unwrap();
-    let first = ids(&fixture.cache, SortKey::Path, 0, u64::MAX).unwrap();
+    let first = ids(
+        &fixture.cache,
+        SortKey::Path,
+        &CheckedFilter::none(),
+        0,
+        u64::MAX,
+    )
+    .unwrap();
     assert_eq!(first.len() as u64, MAX_IDS_PAGE);
-    let rest = ids(&fixture.cache, SortKey::Path, MAX_IDS_PAGE, u64::MAX).unwrap();
+    let rest = ids(
+        &fixture.cache,
+        SortKey::Path,
+        &CheckedFilter::none(),
+        MAX_IDS_PAGE,
+        u64::MAX,
+    )
+    .unwrap();
     assert_eq!(rest.len(), 5);
     assert!(first.iter().chain(&rest).all(|image| image.size == 10));
 }
@@ -225,6 +301,7 @@ fn the_page_size_is_capped() {
         &fixture.cache,
         &fixture.thumbnails,
         SortKey::Path,
+        &CheckedFilter::none(),
         0,
         50_000,
     )
@@ -234,6 +311,7 @@ fn the_page_size_is_capped() {
         &fixture.cache,
         &fixture.thumbnails,
         SortKey::Path,
+        &CheckedFilter::none(),
         MAX_PAGE_SIZE,
         u64::MAX,
     )
@@ -252,11 +330,17 @@ fn queries_work_while_a_writer_has_the_index_open() {
         .transaction(|store| {
             store.upsert(&data(r"C:\b.jpg", None, Some(2), None))?;
             // The write is not committed yet: a reader sees the committed state.
-            assert_eq!(stats(&fixture.cache).unwrap().total, 1);
+            assert_eq!(
+                stats(&fixture.cache, &CheckedFilter::none()).unwrap().total,
+                1
+            );
             Ok(())
         })
         .unwrap();
-    assert_eq!(stats(&fixture.cache).unwrap().total, 2);
+    assert_eq!(
+        stats(&fixture.cache, &CheckedFilter::none()).unwrap().total,
+        2
+    );
 }
 
 #[test]
@@ -277,7 +361,15 @@ fn an_image_gets_the_absolute_path_of_its_thumbnail() {
     );
     assert!(PathBuf::from(view.thumbnail_path.unwrap()).is_absolute());
 
-    let page = list(&fixture.cache, &fixture.thumbnails, SortKey::Path, 0, 10).unwrap();
+    let page = list(
+        &fixture.cache,
+        &fixture.thumbnails,
+        SortKey::Path,
+        &CheckedFilter::none(),
+        0,
+        10,
+    )
+    .unwrap();
     assert!(page[0].thumbnail_path.is_some());
     assert_eq!(page[1].thumbnail_path, None);
     assert_eq!(
@@ -447,4 +539,111 @@ fn a_distance_out_of_range_is_refused() {
 fn library_errors_keep_their_code() {
     let error = QueryError::from(LibraryError::Io("x".into()));
     assert_eq!(error.code(), "io");
+}
+
+// --- Filter -----------------------------------------------------------------------------------
+
+fn filter_named(pattern: &str) -> CheckedFilter {
+    ImageFilter {
+        name: Some(pattern.to_string()),
+        ..ImageFilter::default()
+    }
+    .check()
+    .unwrap()
+}
+
+#[test]
+fn a_filter_is_checked_into_an_invalid_argument_or_kept_empty() {
+    assert!(parse_filter(None).unwrap().is_empty());
+    assert!(
+        parse_filter(Some(&ImageFilter::default()))
+            .unwrap()
+            .is_empty()
+    );
+    let bad = ImageFilter {
+        min_size: Some(2),
+        max_size: Some(1),
+        ..ImageFilter::default()
+    };
+    let error = parse_filter(Some(&bad)).unwrap_err();
+    assert_eq!(error.code(), "invalid_argument");
+    assert!(error.to_string().contains("minSize"));
+}
+
+#[test]
+fn the_filtered_reads_agree_and_the_stats_keep_the_whole_total() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    for (path, date) in [
+        (r"C:\p\b.jpg", None),
+        (r"C:\p\A.jpg", Some("2024-01-01T00:00:00")),
+        (r"C:\p\c.png", Some("2023-05-05T00:00:00")),
+        (r"C:\p\d.jpg", None),
+    ] {
+        store.upsert(&data(path, date, Some(1), None)).unwrap();
+    }
+    drop(store);
+    let filter = filter_named("*.jpg");
+    for sort in [SortKey::Path, SortKey::DateTaken, SortKey::Cluster] {
+        let page = list(&fixture.cache, &fixture.thumbnails, sort, &filter, 1, 10).unwrap();
+        let ranged = ids(&fixture.cache, sort, &filter, 1, 10).unwrap();
+        assert_eq!(page.len(), 2, "{sort:?}");
+        assert_eq!(
+            ranged.iter().map(|image| image.id).collect::<Vec<_>>(),
+            page.iter().map(|view| view.record.id).collect::<Vec<_>>()
+        );
+        for (offset, view) in page.iter().enumerate() {
+            assert_eq!(
+                position(&fixture.cache, sort, &filter, view.record.id).unwrap(),
+                Some(offset as u64 + 1)
+            );
+        }
+        // The one that does not pass has no position.
+        assert_eq!(position(&fixture.cache, sort, &filter, 3).unwrap(), None);
+    }
+    let stats = stats(&fixture.cache, &filter).unwrap();
+    assert_eq!((stats.total, stats.hashed, stats.library_total), (3, 3, 4));
+}
+
+#[test]
+fn the_extensions_are_listed_and_the_filtered_reads_of_a_session_without_an_index_are_empty() {
+    let fixture = Fixture::new();
+    let filter = filter_named("*");
+    assert!(extensions(&fixture.cache).unwrap().is_empty());
+    assert!(
+        list(
+            &fixture.cache,
+            &fixture.thumbnails,
+            SortKey::Path,
+            &filter,
+            0,
+            10
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        ids(&fixture.cache, SortKey::Path, &filter, 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        position(&fixture.cache, SortKey::Path, &filter, 1).unwrap(),
+        None
+    );
+    assert_eq!(stats(&fixture.cache, &filter).unwrap(), Stats::default());
+    // Nothing was created.
+    assert!(!fixture.cache.exists());
+
+    let store = fixture.store();
+    for path in [r"C:\a.JPG", r"C:\b.jpg", r"C:\c.png", r"C:\noext"] {
+        store.upsert(&data(path, None, None, None)).unwrap();
+    }
+    drop(store);
+    let listed: Vec<(String, u64)> = extensions(&fixture.cache)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.extension, entry.count))
+        .collect();
+    assert_eq!(listed, [("jpg".to_string(), 2), ("png".to_string(), 1)]);
 }

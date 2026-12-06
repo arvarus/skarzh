@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use super::error::LibraryError;
 use super::hash::{self, DEFAULT_MAX_DISTANCE};
-use super::index::{self, Counts, ImageRecord, IndexStore, SortKey};
+use super::index::{
+    self, CheckedFilter, ExtensionCount, FilterError, ImageFilter, ImageRecord, IndexStore,
+    SortKey, Stats,
+};
 use super::thumbnail;
 
 /// The most images a page may hold; a bigger `limit` is lowered to this.
@@ -34,6 +37,12 @@ pub enum QueryError {
     InvalidArgument(String),
     #[error(transparent)]
     Library(#[from] LibraryError),
+}
+
+impl From<FilterError> for QueryError {
+    fn from(error: FilterError) -> Self {
+        Self::InvalidArgument(error.to_string())
+    }
 }
 
 impl QueryError {
@@ -142,27 +151,48 @@ pub(super) fn view(record: ImageRecord, thumbnails_dir: &Path) -> ImageView {
     }
 }
 
-/// Row counts; all zero when there is no index.
-pub fn stats(cache_dir: &Path) -> Result<Counts, LibraryError> {
+/// The filter a command received, checked: none (or an empty one) keeps every image, a filter that
+/// is not valid is an `invalid_argument` error (see [`ImageFilter::check`]).
+pub fn parse_filter(filter: Option<&ImageFilter>) -> Result<CheckedFilter, QueryError> {
+    Ok(filter
+        .map(ImageFilter::check)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// Row counts of the images that pass `filter` and the size of the whole library (see [`Stats`]);
+/// all zero when there is no index.
+pub fn stats(cache_dir: &Path, filter: &CheckedFilter) -> Result<Stats, LibraryError> {
     match IndexStore::open_read_only(cache_dir)? {
-        Some(index) => index.counts(),
-        None => Ok(Counts::default()),
+        Some(index) => index.stats(filter),
+        None => Ok(Stats::default()),
     }
 }
 
-/// A page of images: `limit` (at most [`MAX_PAGE_SIZE`]) images after the first `offset`, in the
-/// given order. Empty when there is no index.
+/// The extensions of the visible images with their number of images, by extension (lower case,
+/// without the dot); empty when there is no index. The whole library, whatever filter the front
+/// end shows.
+pub fn extensions(cache_dir: &Path) -> Result<Vec<ExtensionCount>, LibraryError> {
+    match IndexStore::open_read_only(cache_dir)? {
+        Some(index) => index.extension_counts(),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// A page of the images that pass `filter`: `limit` (at most [`MAX_PAGE_SIZE`]) images after the
+/// first `offset` of the filtered order, in the given order. Empty when there is no index.
 pub fn list(
     cache_dir: &Path,
     thumbnails_dir: &Path,
     sort: SortKey,
+    filter: &CheckedFilter,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<ImageView>, LibraryError> {
     let Some(index) = IndexStore::open_read_only(cache_dir)? else {
         return Ok(Vec::new());
     };
-    let records = index.list(sort, offset, limit.min(MAX_PAGE_SIZE))?;
+    let records = index.list_matching(sort, filter, offset, limit.min(MAX_PAGE_SIZE))?;
     Ok(records
         .into_iter()
         .map(|record| view(record, thumbnails_dir))
@@ -170,12 +200,13 @@ pub fn list(
 }
 
 /// The ids (with the sizes) of `limit` (at most [`MAX_IDS_PAGE`]) images after the first `offset`,
-/// in the order of [`list`]: what a selection range needs, without the records. Empty past the
-/// end and when there is no index. Not meant for [`Sort::Similarity`], see
+/// in the order of [`list`] (same `filter`): what a selection range needs, without the records.
+/// Empty past the end and when there is no index. Not meant for [`Sort::Similarity`], see
 /// [`similarity::list_ids`](super::similarity::list_ids).
 pub fn ids(
     cache_dir: &Path,
     sort: SortKey,
+    filter: &CheckedFilter,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<ImageRef>, LibraryError> {
@@ -183,7 +214,7 @@ pub fn ids(
         return Ok(Vec::new());
     };
     Ok(index
-        .list_sizes(sort, offset, limit.min(MAX_IDS_PAGE))?
+        .list_sizes_matching(sort, filter, offset, limit.min(MAX_IDS_PAGE))?
         .into_iter()
         .map(ImageRef::from)
         .collect())
@@ -201,12 +232,18 @@ pub fn get(
     Ok(index.get(id)?.map(|record| view(record, thumbnails_dir)))
 }
 
-/// The position (0-based) of an image in the order of [`list`], the `offset` at which `list`
-/// returns it; `None` when there is no such image or no index. Not meant for
-/// [`Sort::Similarity`], see [`similarity::position`](super::similarity::position).
-pub fn position(cache_dir: &Path, sort: SortKey, id: i64) -> Result<Option<u64>, LibraryError> {
+/// The position (0-based) of an image in the order of [`list`] (same `filter`), the `offset` at
+/// which `list` returns it; `None` when there is no such image, when it does not pass the filter,
+/// or when there is no index. Not meant for [`Sort::Similarity`], see
+/// [`similarity::position`](super::similarity::position).
+pub fn position(
+    cache_dir: &Path,
+    sort: SortKey,
+    filter: &CheckedFilter,
+    id: i64,
+) -> Result<Option<u64>, LibraryError> {
     match IndexStore::open_read_only(cache_dir)? {
-        Some(index) => index.position(sort, id),
+        Some(index) => index.position_matching(sort, filter, id),
         None => Ok(None),
     }
 }

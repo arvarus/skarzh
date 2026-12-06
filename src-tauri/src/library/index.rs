@@ -28,6 +28,14 @@
 //! It is not part of [`ImageData`]: the pipeline writes it with
 //! [`IndexStore::upsert_with_content_hash`] or [`IndexStore::set_content_hash`], and no list needs it.
 //!
+//! Since schema version 5 every row carries the folded file name `name_key` and the folded extension
+//! `extension` (see [`filter`]), derived from its path by [`IndexStore::upsert`] and, for the rows
+//! that exist when an older index is migrated, by the migration itself. They are what the filter of
+//! the library ([`ImageFilter`]) matches names and extensions on; every read that follows a filter
+//! ([`IndexStore::list_matching`], [`IndexStore::position_matching`], [`IndexStore::list_sizes_matching`],
+//! [`IndexStore::stats`], [`IndexStore::matching_ids`]) puts the condition of the same
+//! [`CheckedFilter`] in the `WHERE` of the same [`FROM_IMAGES`].
+//!
 //! An image whose file was moved to the Recycle Bin (see [`deletion`](super::deletion)) is forgotten
 //! for good by [`IndexStore::purge_paths`] (see [`purge`]): its row, its cluster membership and its
 //! exclusion all go, by path.
@@ -37,7 +45,8 @@ use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter};
 use serde::{Serialize, Serializer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -46,19 +55,24 @@ use super::error::LibraryError;
 
 mod clusters;
 mod exclusions;
+mod filter;
 mod purge;
 
 pub use clusters::ClusterInfo;
 pub use exclusions::Removal;
+pub use filter::{
+    CheckedFilter, DateTaken, FilterError, ImageFilter, MAX_EXTENSION_CHARS, MAX_EXTENSIONS,
+    MAX_NAME_PATTERN_CHARS,
+};
 pub use purge::PurgedRow;
 
 /// Current schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 /// Name of the database file inside the session cache directory.
 pub const INDEX_FILE_NAME: &str = "index.db";
 
 /// Migration `n` upgrades a database from version `n` to version `n + 1`.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     "
     CREATE TABLE images (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,7 +118,19 @@ const MIGRATIONS: [&str; 4] = [
     ALTER TABLE images ADD COLUMN content_hash TEXT;
     CREATE INDEX images_content_hash ON images (content_hash);
 ",
+    // The two columns are filled for the existing rows by `fill_name_columns`, in the same
+    // transaction (SQL cannot fold a file name the way Rust does).
+    "
+    ALTER TABLE images ADD COLUMN name_key TEXT;
+    ALTER TABLE images ADD COLUMN extension TEXT;
+",
 ];
+
+/// The version whose migration is followed by [`IndexStore::fill_name_columns`].
+const NAME_COLUMNS_VERSION: usize = 5;
+
+/// How many rows the migration to version 5 reads and updates at a time.
+const BACKFILL_CHUNK: i64 = 5000;
 
 /// The most copies [`IndexStore::identical_to`] (and so `library_identical`) returns; a bigger
 /// `limit` is lowered to this.
@@ -252,6 +278,32 @@ pub struct Counts {
     pub hashed: u64,
 }
 
+/// What `library_stats` answers (serialised camelCase): the counts of the images that pass the
+/// filter of the request (all of them without one) and the size of the whole library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    /// Images that pass the filter: the length of the order the front end shows.
+    pub total: u64,
+    /// Of those, the ones with an error.
+    pub failed: u64,
+    /// Of those, the ones with a perceptual hash.
+    pub hashed: u64,
+    /// Images of the whole library (the removed ones are not counted), whatever the filter:
+    /// `total` is "N" and this is "M" of "N of M".
+    pub library_total: u64,
+}
+
+/// One extension of the library and how many visible images have it, as `library_extensions`
+/// answers (serialised camelCase).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionCount {
+    /// Lower case, without the dot (`jpg`).
+    pub extension: String,
+    pub count: u64,
+}
+
 /// What the incremental scan needs to know about an existing row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingRow {
@@ -361,12 +413,50 @@ impl IndexStore {
             });
         }
         for (from, migration) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-            self.conn.execute_batch(&format!(
-                "BEGIN;\n{migration}\nPRAGMA user_version = {};\nCOMMIT;",
-                from + 1
-            ))?;
+            let version = from + 1;
+            let result = (|| -> Result<(), LibraryError> {
+                self.conn.execute_batch(&format!("BEGIN;\n{migration}"))?;
+                if version == NAME_COLUMNS_VERSION {
+                    self.fill_name_columns()?;
+                }
+                self.conn
+                    .execute_batch(&format!("PRAGMA user_version = {version};\nCOMMIT;"))?;
+                Ok(())
+            })();
+            if result.is_err() {
+                // Leave the file at the version it had: nothing of this migration stays.
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            result?;
         }
         Ok(())
+    }
+
+    /// Gives every existing row its `name_key` and `extension` (the migration to version 5), from
+    /// its path, a chunk of rows at a time. Nothing else of the rows changes, so no thumbnail, hash
+    /// or scan time is recomputed.
+    fn fill_name_columns(&self) -> Result<(), LibraryError> {
+        let mut after = 0i64;
+        loop {
+            let rows: Vec<(i64, String)> = self
+                .conn
+                .prepare_cached("SELECT id, path FROM images WHERE id > ?1 ORDER BY id LIMIT ?2")?
+                .query_map(params![after, BACKFILL_CHUNK], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let Some((last, _)) = rows.last() else {
+                return Ok(());
+            };
+            after = *last;
+            let mut update = self
+                .conn
+                .prepare_cached("UPDATE images SET name_key = ?1, extension = ?2 WHERE id = ?3")?;
+            for (id, path) in &rows {
+                let (name_key, extension) = filter::file_name_parts(path);
+                update.execute(params![name_key, extension, id])?;
+            }
+        }
     }
 
     /// The schema version of the open database.
@@ -417,8 +507,9 @@ impl IndexStore {
         let scanned_at = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_default();
+        let (name_key, extension) = filter::file_name_parts(&image.path);
         let mut statement = self.conn.prepare_cached(
-            "INSERT INTO images (path, size, mtime_ns, width, height, format, date_taken,                  camera_make, camera_model, orientation, thumbnail, dhash, error, scanned_at,                  content_hash)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)              ON CONFLICT(path) DO UPDATE SET                  size = excluded.size, mtime_ns = excluded.mtime_ns, width = excluded.width,                  height = excluded.height, format = excluded.format,                  date_taken = excluded.date_taken, camera_make = excluded.camera_make,                  camera_model = excluded.camera_model, orientation = excluded.orientation,                  thumbnail = excluded.thumbnail, dhash = excluded.dhash,                  error = excluded.error, scanned_at = excluded.scanned_at,                  content_hash = excluded.content_hash              RETURNING id",
+            "INSERT INTO images (path, size, mtime_ns, width, height, format, date_taken,                  camera_make, camera_model, orientation, thumbnail, dhash, error, scanned_at,                  content_hash, name_key, extension)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)              ON CONFLICT(path) DO UPDATE SET                  size = excluded.size, mtime_ns = excluded.mtime_ns, width = excluded.width,                  height = excluded.height, format = excluded.format,                  date_taken = excluded.date_taken, camera_make = excluded.camera_make,                  camera_model = excluded.camera_model, orientation = excluded.orientation,                  thumbnail = excluded.thumbnail, dhash = excluded.dhash,                  error = excluded.error, scanned_at = excluded.scanned_at,                  content_hash = excluded.content_hash, name_key = excluded.name_key,                  extension = excluded.extension              RETURNING id",
         )?;
         let id = statement.query_row(
             params![
@@ -437,6 +528,8 @@ impl IndexStore {
                 image.error,
                 scanned_at,
                 content_hash,
+                name_key,
+                extension,
             ],
             |row| row.get(0),
         )?;
@@ -506,22 +599,33 @@ impl IndexStore {
         Ok(statement.query_row([path], read_record).optional()?)
     }
 
-    /// A page of rows: `limit` rows after the first `offset`, in the given order.
+    /// A page of rows: `limit` rows after the first `offset`, in the given order (of the whole
+    /// library, see [`list_matching`](Self::list_matching) to filter it).
     pub fn list(
         &self,
         sort: SortKey,
         offset: u64,
         limit: u64,
     ) -> Result<Vec<ImageRecord>, LibraryError> {
+        self.list_matching(sort, &CheckedFilter::none(), offset, limit)
+    }
+
+    /// [`list`](Self::list) of the images that pass `filter`: `offset` counts the images of the
+    /// filtered order, so the pages of a filtered library are the pages of a smaller library.
+    pub fn list_matching(
+        &self,
+        sort: SortKey,
+        filter: &CheckedFilter,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<ImageRecord>, LibraryError> {
         let order = sort.order_by();
+        let condition = filter.condition();
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM {FROM_IMAGES} ORDER BY {order} LIMIT ?1 OFFSET ?2"
+            "SELECT {COLUMNS} FROM {FROM_IMAGES} WHERE {condition} ORDER BY {order} LIMIT ? OFFSET ?"
         ))?;
         let rows = statement.query_map(
-            params![
-                i64::try_from(limit).unwrap_or(i64::MAX),
-                i64::try_from(offset).unwrap_or(i64::MAX)
-            ],
+            params_from_iter(filter.bind(page_values(offset, limit))),
             read_record,
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -535,17 +639,55 @@ impl IndexStore {
         offset: u64,
         limit: u64,
     ) -> Result<Vec<(i64, u64)>, LibraryError> {
+        self.list_sizes_matching(sort, &CheckedFilter::none(), offset, limit)
+    }
+
+    /// [`list_sizes`](Self::list_sizes) of the images that pass `filter`, in the order of
+    /// [`list_matching`](Self::list_matching) (the same condition, the same `ORDER BY`).
+    pub fn list_sizes_matching(
+        &self,
+        sort: SortKey,
+        filter: &CheckedFilter,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<(i64, u64)>, LibraryError> {
         let order = sort.order_by();
+        let condition = filter.condition();
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT i.id, i.size FROM {FROM_IMAGES} ORDER BY {order} LIMIT ?1 OFFSET ?2"
+            "SELECT i.id, i.size FROM {FROM_IMAGES} WHERE {condition} ORDER BY {order} LIMIT ? OFFSET ?"
         ))?;
         let rows = statement.query_map(
-            params![
-                i64::try_from(limit).unwrap_or(i64::MAX),
-                i64::try_from(offset).unwrap_or(i64::MAX)
-            ],
+            params_from_iter(filter.bind(page_values(offset, limit))),
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u64)),
         )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The ids of the visible images that pass `filter`, in no particular order: what the
+    /// similarity order is cut with (it is made for the whole library and cannot be filtered by
+    /// the database).
+    pub fn matching_ids(&self, filter: &CheckedFilter) -> Result<HashSet<i64>, LibraryError> {
+        let condition = filter.condition();
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT i.id FROM {VISIBLE_IMAGES} AS i WHERE {condition}"
+        ))?;
+        let rows = statement.query_map(params_from_iter(filter.bind([])), |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The visible extensions with their number of images, by extension (a stable order); the
+    /// images without an extension are not listed (no filter can ask for them).
+    pub fn extension_counts(&self) -> Result<Vec<ExtensionCount>, LibraryError> {
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT i.extension, COUNT(*) FROM {VISIBLE_IMAGES} AS i \
+             WHERE i.extension IS NOT NULL GROUP BY i.extension ORDER BY i.extension"
+        ))?;
+        let rows = statement.query_map([], |row| {
+            Ok(ExtensionCount {
+                extension: row.get(0)?,
+                count: row.get::<_, i64>(1)? as u64,
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -580,14 +722,31 @@ impl IndexStore {
     /// cannot disagree; the cost is that of one page of `list` (the rows are sorted, there is no
     /// index on the order).
     pub fn position(&self, sort: SortKey, id: i64) -> Result<Option<u64>, LibraryError> {
+        self.position_matching(sort, &CheckedFilter::none(), id)
+    }
+
+    /// [`position`](Self::position) in the order of [`list_matching`](Self::list_matching): the
+    /// rows that pass `filter` are numbered, so the answer is the `offset` of the filtered pages,
+    /// and `None` when the image is not there or does not pass the filter.
+    pub fn position_matching(
+        &self,
+        sort: SortKey,
+        filter: &CheckedFilter,
+        id: i64,
+    ) -> Result<Option<u64>, LibraryError> {
         let order = sort.order_by();
+        let condition = filter.condition();
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT position FROM ( \
                  SELECT i.id AS id, ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS position \
-                 FROM {FROM_IMAGES} \
-             ) WHERE id = ?1"
+                 FROM {FROM_IMAGES} WHERE {condition} \
+             ) WHERE id = ?"
         ))?;
-        let position: Option<i64> = statement.query_row([id], |row| row.get(0)).optional()?;
+        let position: Option<i64> = statement
+            .query_row(params_from_iter(filter.bind([Value::Integer(id)])), |row| {
+                row.get(0)
+            })
+            .optional()?;
         Ok(position.map(|position| position as u64))
     }
 
@@ -639,6 +798,31 @@ impl IndexStore {
             },
         )?;
         Ok(counts)
+    }
+
+    /// What `library_stats` answers: the counts of the images that pass `filter` and the number
+    /// of images of the whole library (the removed ones are in neither), in **one statement**, so
+    /// the two are of the same moment. Without a criterion the counts are those of
+    /// [`counts`](Self::counts).
+    pub fn stats(&self, filter: &CheckedFilter) -> Result<Stats, LibraryError> {
+        let condition = filter.condition();
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT COUNT(*), COALESCE(SUM(m), 0), COALESCE(SUM(m AND f), 0), \
+                    COALESCE(SUM(m AND h), 0) \
+             FROM (SELECT ({condition}) AS m, i.error IS NOT NULL AS f, \
+                          i.dhash IS NOT NULL AS h \
+                   FROM {VISIBLE_IMAGES} AS i)"
+        ))?;
+        Ok(
+            statement.query_row(params_from_iter(filter.bind([])), |row| {
+                Ok(Stats {
+                    library_total: row.get::<_, i64>(0)? as u64,
+                    total: row.get::<_, i64>(1)? as u64,
+                    failed: row.get::<_, i64>(2)? as u64,
+                    hashed: row.get::<_, i64>(3)? as u64,
+                })
+            })?,
+        )
     }
 
     /// Number of images of the session (the removed ones are not counted).
@@ -701,6 +885,14 @@ impl IndexStore {
         }
         Ok(deleted)
     }
+}
+
+/// The `LIMIT` and `OFFSET` of a page, the last two placeholders of the statements that have them.
+fn page_values(offset: u64, limit: u64) -> [Value; 2] {
+    [
+        Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+        Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)),
+    ]
 }
 
 fn read_record(row: &Row<'_>) -> rusqlite::Result<ImageRecord> {
@@ -1412,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn a_version_3_index_is_migrated_to_version_4_without_losing_a_row() {
+    fn a_version_3_index_is_migrated_without_losing_a_row() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("index.db");
         // Build a version 3 database from the first three migrations, with data in every table.
@@ -1448,7 +1640,7 @@ mod tests {
         );
 
         let store = IndexStore::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let a = store.get_by_path("a.jpg").unwrap().unwrap();
         assert_eq!(a.thumbnail.as_deref(), Some("t.jpg"));
         assert_eq!(a.dhash, Some(5));
