@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { createRawSnippet } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -188,5 +189,50 @@ describe("details list", () => {
       record: imageRecord(3, { cameraMake: null, cameraModel: null }),
     });
     expect(screen.getByText("Not available")).toBeInTheDocument();
+  });
+});
+
+describe("without the preview (the image display shows it itself)", () => {
+  function renderDetailsOnly(
+    props: { preview?: PreviewState; record?: ImageRecord } = {},
+  ) {
+    return render(PreviewPanel, {
+      record: props.record ?? imageRecord(3),
+      preview: props.preview ?? { kind: "loading" },
+      showPreview: false,
+    });
+  }
+
+  it("keeps the heading and the details but no preview block, status or close button", () => {
+    renderDetailsOnly();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "img-3.jpg" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Canon EOS R5")).toBeInTheDocument();
+    expect(document.querySelector(".stage")).toBeNull();
+    expect(document.querySelector("img")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Close the panel" }),
+    ).toBeNull();
+  });
+
+  it("leaves the errors of the preview to the display", () => {
+    renderDetailsOnly({
+      preview: { kind: "error", error: { code: "decode", message: "raw" } },
+      record: imageRecord(3, { error: "decode: raw" }),
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("still shows what its owner puts under the details", () => {
+    render(PreviewPanel, {
+      record: imageRecord(3),
+      preview: { kind: "idle" },
+      showPreview: false,
+      children: createRawSnippet(() => ({ render: () => "<p>actions</p>" })),
+    });
+    expect(screen.getByText("actions")).toBeInTheDocument();
   });
 });

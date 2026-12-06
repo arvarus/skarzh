@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { focusOnMount } from "#lib/actions.ts";
+  import {
+    DISPLAY_MODES,
+    rememberDisplayMode,
+    rememberedDisplayMode,
+  } from "#lib/display-mode.ts";
   import { t, tn } from "#lib/i18n/index.ts";
   import { LibraryView } from "#lib/library-view.svelte.ts";
   import {
@@ -14,7 +19,9 @@
   import DeleteActions from "./DeleteActions.svelte";
   import DeleteNotice from "./DeleteNotice.svelte";
   import ErrorAlert from "./ErrorAlert.svelte";
+  import Filmstrip from "./Filmstrip.svelte";
   import IdenticalImages from "./IdenticalImages.svelte";
+  import ImageStage from "./ImageStage.svelte";
   import PreviewPanel from "./PreviewPanel.svelte";
   import RemovalNotice from "./RemovalNotice.svelte";
   import RemoveActions from "./RemoveActions.svelte";
@@ -26,18 +33,30 @@
 
   let { session }: { session: Session } = $props();
 
-  const view = new LibraryView();
+  // The mode chosen last stays for the run of the application (in memory only).
+  const view = new LibraryView({
+    displayMode: rememberedDisplayMode(),
+    onDisplayModeChange: rememberDisplayMode,
+  });
   const scan = view.scan;
   const pages = view.pages;
   const viewer = view.viewer;
 
-  let grid = $state<ThumbnailGrid>();
+  let grid = $state<ThumbnailGrid | null>();
+  let filmstrip = $state<Filmstrip | null>();
   let heading = $state<HTMLElement>();
+  let imageDisplay = $state<HTMLElement>();
 
-  /** The keyboard goes to the grid, or to the title while there is no grid (an empty library). */
+  /** Gives the keyboard to the images: the grid, or the strip in the image display. */
+  function focusImages(): void {
+    if (view.displayMode === "image") filmstrip?.focus();
+    else grid?.focus();
+  }
+
+  /** The keyboard goes to the images, or to the title while there are none (an empty library). */
   async function focusLibrary(): Promise<void> {
     await tick();
-    if (grid) grid.focus();
+    if (grid || filmstrip) focusImages();
     else heading?.focus();
   }
 
@@ -45,8 +64,18 @@
   // back to the library. Not to Undo: a held Enter would press it at once.
   async function removeSelected(): Promise<boolean> {
     const done = await view.removeSelection();
-    if (done) await focusLibrary();
+    if (done) {
+      await focusLibrary();
+      focusImagesAfterQuestion();
+    }
     return done;
+  }
+
+  // In the image display the panel stays after a removal or a move to the Recycle Bin (it shows the
+  // next image), so the button that opened the question still exists and the question gives the
+  // focus back to it once it closes, after the code above ran: the keyboard goes to the strip then.
+  function focusImagesAfterQuestion(): void {
+    if (view.displayMode === "image") setTimeout(focusImages, 0);
   }
 
   async function undoRemoval(): Promise<void> {
@@ -63,7 +92,10 @@
   // dialog gives the focus back to the button that opened it.
   async function deleteSelected(): Promise<boolean> {
     const moved = await view.deleteSelection();
-    if (moved) await focusLibrary();
+    if (moved) {
+      await focusLibrary();
+      focusImagesAfterQuestion();
+    }
     return moved;
   }
 
@@ -89,6 +121,9 @@
   // The neighbours of the image in the full screen view are preloaded (the viewer decides which).
   $effect(() => viewer.syncPreload());
 
+  // The image display always shows an image while the library has some.
+  $effect(() => view.ensureImageSelected());
+
   // However the full screen view ends (button, Escape, a library that shrank), the keyboard goes
   // back to the grid, on the image the view stopped on.
   let viewerWasOpen = false;
@@ -108,12 +143,41 @@
   // when it was inside it (a select or a button elsewhere keeps it). The full screen view takes
   // its own Escape: it closes alone and leaves the panel open.
   function onwindowkeydown(event: KeyboardEvent): void {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (event.defaultPrevented) return;
+    if (view.displayMode === "image") {
+      stepFromImage(event);
+      return;
+    }
+    if (event.key !== "Escape") return;
     if (viewer.open) return;
     if (!view.hasSelection) return;
     if (panelHasFocus()) closePanel();
     else view.clearSelection();
   }
+
+  // In the image display Left and Right change the image from anywhere in the display (the large
+  // image, its buttons), not from the panel (fields, buttons of the actions), the header or an open
+  // dialog. The strip handles its own keys and cancels them, so they are not seen here. Escape
+  // does nothing there: the display always has an image, there is no panel to close.
+  function stepFromImage(event: KeyboardEvent): void {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+      return;
+    if (!(event.target instanceof Element)) return;
+    const target = event.target;
+    const inDisplay =
+      target === document.body || imageDisplay?.contains(target) === true;
+    if (!inDisplay || target.closest("[data-side-panel], dialog") !== null) {
+      return;
+    }
+    event.preventDefault();
+    view.stepImage(event.key === "ArrowLeft" ? -1 : 1);
+  }
+
+  const modeLabels = {
+    grid: "library.display.grid",
+    image: "library.display.image",
+  } as const;
 
   function panelHasFocus(): boolean {
     return document.activeElement?.closest("[data-side-panel]") != null;
@@ -172,7 +236,7 @@
       cluster ? view.renameCluster(cluster.id, name) : Promise.resolve(false)}
     onDissolve={() =>
       cluster ? view.dissolveCluster(cluster.id) : Promise.resolve(false)}
-    onFocusLost={() => grid?.focus()}
+    onFocusLost={focusImages}
   />
 {/snippet}
 
@@ -206,6 +270,18 @@
       </h1>
       <span class="count muted">{tn("library.count", total)}</span>
       <div class="sorting">
+        <div class="modes" role="group" aria-label={t("library.display.label")}>
+          {#each DISPLAY_MODES as mode (mode)}
+            <button
+              type="button"
+              class="mode"
+              aria-pressed={view.displayMode === mode}
+              onclick={() => view.setDisplayMode(mode)}
+            >
+              {t(modeLabels[mode])}
+            </button>
+          {/each}
+        </div>
         <label class="sort">
           <span class="muted">{t("library.sort.label")}</span>
           <select
@@ -284,7 +360,43 @@
 
   <DeleteNotice outcome={view.deleteOutcome} onDismiss={dismissDeleteNotice} />
 
-  {#if total > 0}
+  {#if total > 0 && view.displayMode === "image"}
+    <div class="main" bind:this={imageDisplay}>
+      <div class="center">
+        <ImageStage
+          record={view.selectedRecord}
+          preview={view.preview.state}
+          position={view.selectedIndex === null ? 0 : view.selectedIndex + 1}
+          {total}
+          hasPrevious={view.hasPreviousImage}
+          hasNext={view.hasNextImage}
+          onPrevious={() => view.stepImage(-1)}
+          onNext={() => view.stepImage(1)}
+          onRetry={() => view.preview.retry()}
+        />
+        <Filmstrip
+          bind:this={filmstrip}
+          count={total}
+          getItem={(index) => pages.get(index)}
+          onRange={(start, end) => pages.setWindow(start, end)}
+          resetKey={view.generation}
+          selected={view.selectedIndex}
+          revealKey={view.revealKey}
+          onSelect={(index) => view.select(index)}
+        />
+      </div>
+      <PreviewPanel
+        record={view.selectedRecord}
+        preview={view.preview.state}
+        showPreview={false}
+      >
+        {#if view.selectedRecord}
+          <IdenticalImages identical={view.identical.state} />
+          {@render selectionActions(clusterOf(view.selectedRecord), false)}
+        {/if}
+      </PreviewPanel>
+    </div>
+  {:else if total > 0}
     <div class="main">
       <ThumbnailGrid
         bind:this={grid}
@@ -399,6 +511,31 @@
     gap: 8px;
   }
 
+  .modes {
+    display: flex;
+  }
+
+  .mode {
+    min-height: 32px;
+    padding: 4px 12px;
+    border-radius: 0;
+  }
+
+  .mode:first-child {
+    border-radius: var(--radius) 0 0 var(--radius);
+  }
+
+  .mode:last-child {
+    margin-left: -1px;
+    border-radius: 0 var(--radius) var(--radius) 0;
+  }
+
+  .mode[aria-pressed="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
+  }
+
   .visually-hidden {
     position: absolute;
     width: 1px;
@@ -440,6 +577,13 @@
     flex: 1;
     min-height: 0;
     display: flex;
+  }
+
+  .center {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
   }
 
   .empty {

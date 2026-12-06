@@ -1,3 +1,5 @@
+import { untrack } from "svelte";
+import { DEFAULT_DISPLAY_MODE, type DisplayMode } from "./display-mode";
 import { ImagePages, type ImagePagesOptions } from "./image-pages.svelte";
 import {
   IdenticalImages,
@@ -100,6 +102,10 @@ export interface LibraryViewOptions {
   viewer?: ImageViewerOptions;
   /** Minimum time between two readings of the number of images while a scan runs. */
   statsRefreshMs?: number;
+  /** How the screen starts: the grid unless told otherwise. */
+  displayMode?: DisplayMode;
+  /** Called with the new mode whenever `setDisplayMode` changes it (to remember it). */
+  onDisplayModeChange?: (mode: DisplayMode) => void;
 }
 
 /**
@@ -216,6 +222,22 @@ function refOf(record: ImageRecord): ImageRef {
  * `force`: the end of a scan, which fills the hashes, a removal, a deletion, an undo), so a
  * removed copy leaves the list and a restored one comes back.
  *
+ * **Display modes** (`displayMode`, `setDisplayMode`): the same selection is shown by the grid
+ * (`"grid"`, the default) or by the image display (`"image"`: the selected image large, with a
+ * strip of every image under it). Nothing is reloaded when the mode changes: the pages, the scan,
+ * the selection and the preview belong to this class. The image display is **single selection
+ * only**: switching to it keeps the focused image and drops the others (and selects the first
+ * image, or the one the selection was last on, when nothing is selected), `toggle`, `selectRange`,
+ * `selectAll` and `selectCluster` do nothing there, and it **never ends without an image** while
+ * the library has some: `ensureImageSelected()` (the screen calls it from an effect, like
+ * `viewer.syncPreload()`) selects one again after the selection was cleared (the position the
+ * selection was last on, the first image after a change of order), once no command runs. The
+ * image that goes (removal, move to the Recycle Bin) is replaced by its neighbour exactly as in the
+ * full screen view (`#neighbourOf`, `#dropViewed`); when that cannot be told, the selection is
+ * emptied and `ensureImageSelected()` takes the image that is at the same position afterwards.
+ * `stepImage(step)` moves to the previous or next image (Left and Right from the large image).
+ * Switching back to the grid keeps the selected image selected (the grid scrolls to it).
+ *
  * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
  * level is kept for the life of the screen. Changing the sort, or the level while the sort is
  * `similarity`, drops the pages, the selection and the scroll position.
@@ -232,6 +254,15 @@ export class LibraryView {
   statsError = $state.raw<AppError | null>(null);
   /** Changes with the sort: the grid goes back to its top when it does. */
   generation = $state(0);
+
+  /** How the images are shown, see `setDisplayMode`. */
+  displayMode = $state<DisplayMode>(DEFAULT_DISPLAY_MODE);
+  readonly #onDisplayModeChange: ((mode: DisplayMode) => void) | undefined;
+  /**
+   * Where the selection was when it was emptied in the image display: the position the next
+   * `ensureImageSelected()` selects (clamped); `null` for the first image.
+   */
+  #reselectAt: number | null = null;
 
   /** Level of the `similarity` sort; only used while that sort is active. */
   similarityLevel = $state<SimilarityLevel>(DEFAULT_SIMILARITY_LEVEL);
@@ -329,6 +360,8 @@ export class LibraryView {
   #statsRequest = 0;
 
   constructor(options: LibraryViewOptions = {}) {
+    this.displayMode = options.displayMode ?? DEFAULT_DISPLAY_MODE;
+    this.#onDisplayModeChange = options.onDisplayModeChange;
     this.pages = new ImagePages(options.pages);
     this.preview = new ImagePreview(options.preview);
     this.identical = new IdenticalImages(options.identical);
@@ -491,6 +524,7 @@ export class LibraryView {
    * focused one, as a plain selection would.
    */
   toggle(index: number): void {
+    if (this.displayMode === "image") return;
     if (!Number.isInteger(index) || index < 0 || index >= this.total) return;
     const record = this.pages.getFresh(index);
     if (!record) return;
@@ -515,6 +549,7 @@ export class LibraryView {
    * selection changed meanwhile.
    */
   selectRange(index: number): void {
+    if (this.displayMode === "image") return;
     if (!Number.isInteger(index) || index < 0 || index >= this.total) return;
     const anchor = this.selectedIndex;
     if (anchor === null) {
@@ -539,7 +574,7 @@ export class LibraryView {
    * as `ceil(total / MAX_IDS_PAGE)`; the focused image, if any, stays the anchor.
    */
   selectAll(): void {
-    if (this.total === 0) return;
+    if (this.total === 0 || this.displayMode === "image") return;
     void this.#applyRange(this.#touch(), 0, this.total - 1);
   }
 
@@ -574,6 +609,7 @@ export class LibraryView {
    * focused image stays where it was when it is one of them. `true` when it was done.
    */
   async selectCluster(id: number): Promise<boolean> {
+    if (this.displayMode === "image") return false;
     if (this.commandBusy || this.#dissolved.has(id)) return false;
     const op = this.#touch();
     return this.#clusterCommand(async () => {
@@ -633,6 +669,9 @@ export class LibraryView {
     if (ids.length === 0 || ids.length > MAX_REMOVED_IMAGES) return false;
     // Numbers the action: a range read asked before it is not applied after it.
     this.#touch();
+    // In the image display the image removed is replaced by its neighbour (see `#followsImage`).
+    const following = this.#followsImage(ids);
+    const target = following ? this.#neighbourOf(ids[0]!) : null;
     this.removalBusy = true;
     try {
       const removal = await removeImages(ids);
@@ -642,10 +681,12 @@ export class LibraryView {
         count: removal.removed,
       };
       this.lastUndo = null;
-      this.#dropRemoved(ids);
+      if (following) this.#dropViewed(ids[0]!, target, ids);
+      else this.#dropRemoved(ids);
       this.#forgetClusters();
       // Forced: the pages are asked again even when a scan hid the change in the count.
       await this.refreshStats(true);
+      if (following && !this.#destroyed) this.#probeWhole();
       return true;
     } catch (error) {
       if (this.#destroyed) return false;
@@ -707,6 +748,15 @@ export class LibraryView {
     if (this.commandBusy) return Promise.resolve(false);
     const ids = this.#selection.ids();
     if (ids.length === 0) return Promise.resolve(false);
+    // In the image display the image moved is replaced by its neighbour, as in the full screen view.
+    if (this.#followsImage(ids)) {
+      const id = ids[0]!;
+      const target = this.#neighbourOf(id);
+      return this.#deleteIds(ids, {
+        drop: (deleted) => this.#dropViewed(id, target, deleted),
+        settled: () => this.#probeWhole(),
+      });
+    }
     return this.#deleteIds(ids, {
       drop: (deleted) => this.#dropRemoved(deleted),
     });
@@ -717,11 +767,31 @@ export class LibraryView {
    * is open, exactly that one image is selected and its record is known. `null` otherwise.
    */
   get viewedImageId(): number | null {
-    if (!this.viewer.open || this.#selection.count !== 1) return null;
+    return this.viewer.open ? this.#singleImageId() : null;
+  }
+
+  /**
+   * The id of the one image that is selected and focused, when its record is known; `null`
+   * otherwise (nothing, several images, or an image not loaded yet).
+   */
+  #singleImageId(): number | null {
+    if (this.#selection.count !== 1) return null;
     const id = this.#selectedId;
     return id !== null && this.#selection.has(id) && this.selectedRecord
       ? id
       : null;
+  }
+
+  /**
+   * Whether the removal or deletion of `ids` is the one of the image the image display shows (it
+   * is then replaced by its neighbour, like in the full screen view).
+   */
+  #followsImage(ids: number[]): boolean {
+    return (
+      this.displayMode === "image" &&
+      ids.length === 1 &&
+      this.#singleImageId() === ids[0]
+    );
   }
 
   /**
@@ -867,8 +937,97 @@ export class LibraryView {
     this.removalFailure = null;
   }
 
+  /**
+   * Shows the images as a grid or as one large image with a strip (see the class comment). Only
+   * the way they are shown changes: the library is not read again. Going to the image display
+   * closes the full screen view, keeps the focused image alone when several were selected, and
+   * selects one when nothing is (`ensureImageSelected`).
+   */
+  setDisplayMode(mode: DisplayMode): void {
+    if (mode === this.displayMode) return;
+    this.displayMode = mode;
+    this.#onDisplayModeChange?.(mode);
+    if (mode !== "image") return;
+    this.viewer.close();
+    if (this.isMultiple) this.#keepFocusedImageOnly();
+    this.ensureImageSelected();
+  }
+
+  /**
+   * The focused image alone stays selected (a selection of several images is not shown by the
+   * image display); without a focused image to keep, the selection is emptied.
+   */
+  #keepFocusedImageOnly(): void {
+    const id = this.#selectedId;
+    const record = this.selectedRecord;
+    if (id === null || !record) {
+      this.clearSelection();
+      return;
+    }
+    this.#touch();
+    this.#selection.replace([refOf(record)]);
+    this.#seen.clear();
+    this.#seen.set(id, record);
+    this.#probeWhole();
+  }
+
+  /**
+   * In the image display, makes sure an image is selected while the library has some: the first
+   * one, or (after the selection was emptied by a removal that could not be followed) the one at
+   * the position it was last on. A selection that is only a position (its page was not loaded)
+   * gets its image as soon as that page is. Does nothing in the grid, with an empty library, or
+   * while a command runs (the library is about to be read again). The screen calls it from an
+   * effect, so it reads what decides it.
+   */
+  ensureImageSelected(): void {
+    if (this.displayMode !== "image" || this.#destroyed) return;
+    if (this.total === 0 || this.commandBusy) return;
+    if (!this.hasSelection) {
+      const at = Math.min(this.#reselectAt ?? 0, this.total - 1);
+      untrack(() => {
+        this.#reselectAt = null;
+        this.select(at);
+      });
+      return;
+    }
+    if (
+      this.#hasFocus &&
+      this.#selectedId === null &&
+      this.pages.getFresh(this.#knownPosition)
+    ) {
+      untrack(() => this.#syncFocus());
+    }
+  }
+
+  /** There is an image before the selected one (the image display can step back). */
+  get hasPreviousImage(): boolean {
+    const index = this.selectedIndex;
+    return index !== null && index > 0;
+  }
+
+  /** There is an image after the selected one. */
+  get hasNextImage(): boolean {
+    const index = this.selectedIndex;
+    return index !== null && index < this.total - 1;
+  }
+
+  /** Selects the previous (`-1`) or next (`1`) image of the order, in the image display only. */
+  stepImage(step: 1 | -1): void {
+    if (this.displayMode !== "image") return;
+    const index = this.selectedIndex;
+    if (index === null) return;
+    const target = index + step;
+    if (target < 0 || target >= this.total) return;
+    this.select(target);
+  }
+
   /** Empties the selection: closes the side panel (and the full screen view, which needs one). */
   clearSelection(): void {
+    // In the image display the screen selects an image again: where the selection was tells which.
+    this.#reselectAt =
+      this.displayMode === "image" && this.#hasFocus
+        ? (this.#focusedIndex ?? this.#knownPosition)
+        : null;
     this.#touch();
     this.#lookup++;
     this.#hasFocus = false;
@@ -950,6 +1109,8 @@ export class LibraryView {
     if (sort === this.pages.sort) return;
     this.pages.setSort(sort);
     this.clearSelection();
+    // A new order starts again from its first image.
+    this.#reselectAt = null;
     this.generation++;
   }
 
@@ -966,6 +1127,7 @@ export class LibraryView {
     this.pages.setSimilarityDistance(SIMILARITY_DISTANCES[level]);
     if (active) {
       this.clearSelection();
+      this.#reselectAt = null;
       this.generation++;
     }
   }
@@ -1021,7 +1183,8 @@ export class LibraryView {
   }
 
   /**
-   * The moved image of the full screen view leaves the selection and, in the same step, its
+   * The moved (or removed) image of the full screen view or of the image display leaves the
+   * selection and, in the same step, its
    * neighbour becomes the selection and the focus, so the view stays open on it (a refresh then
    * finds where it is, like for any selected image). When that cannot be done (no neighbour, the
    * selection is no longer that image, the view closed) it is a plain removal from the selection.
@@ -1035,7 +1198,7 @@ export class LibraryView {
       target !== null &&
       deleted.length === 1 &&
       deleted[0] === id &&
-      this.viewedImageId === id;
+      this.#singleImageId() === id;
     if (!stillViewed) {
       this.#dropRemoved(deleted);
       return;

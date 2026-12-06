@@ -14,6 +14,7 @@
   let {
     record,
     preview,
+    showPreview = true,
     onClose,
     onRetry,
     children,
@@ -22,8 +23,14 @@
     record: ImageRecord | undefined;
     /** The large preview of that image, see {@link ImagePreview}. */
     preview: PreviewState;
-    onClose: () => void;
-    onRetry: () => void;
+    /**
+     * Whether the panel shows the large preview (the block, its status and its errors). The image
+     * display shows the preview itself and leaves the panel with the details and the actions.
+     */
+    showPreview?: boolean;
+    /** Closes the panel; without it the panel has no close button (it is always there). */
+    onClose?: () => void;
+    onRetry?: () => void;
     /** What goes under the details (the cluster actions). */
     children?: Snippet;
   } = $props();
@@ -53,78 +60,84 @@
     <h2 tabindex="-1" title={name || undefined}>
       {record ? name : t("panel.loadingDetails")}
     </h2>
-    <button
-      type="button"
-      class="close"
-      aria-label={t("panel.close")}
-      title={t("panel.close")}
-      onclick={onClose}
-    >
-      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-        <path
-          d="M6 6l12 12M18 6L6 18"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-        />
-      </svg>
-    </button>
-  </header>
-
-  <div class="stage" aria-busy={pending ? "true" : undefined}>
-    {#if showThumbnail}
-      <img
-        class="thumb"
-        class:blurred={pending}
-        src={thumbnail}
-        alt=""
-        draggable="false"
-        onerror={() => (failedThumbnail = thumbnail)}
-      />
-    {/if}
-    {#if previewSrc && !displayFailed}
-      <img
-        class="large"
-        class:shown
-        src={previewSrc}
-        alt={name}
-        draggable="false"
-        onload={() => (loadedUrl = previewSrc)}
-        onerror={() => (failedUrl = previewSrc)}
-      />
-    {/if}
-    {#if record && !showThumbnail && !shown}
-      <div class="placeholder" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="40" height="40">
+    {#if onClose}
+      <button
+        type="button"
+        class="close"
+        aria-label={t("panel.close")}
+        title={t("panel.close")}
+        onclick={onClose}
+      >
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
           <path
-            d="M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9.5v.01"
+            d="M6 6l12 12M18 6L6 18"
             fill="none"
             stroke="currentColor"
-            stroke-width="1.6"
+            stroke-width="2"
             stroke-linecap="round"
-            stroke-linejoin="round"
           />
         </svg>
-      </div>
+      </button>
     {/if}
-  </div>
+  </header>
 
-  <div class="status" role="status" aria-live="polite">
-    {#if pending}
-      <span class="muted">{t("panel.preview.loading")}</span>
-    {/if}
-  </div>
-
-  {#if record?.error}
-    <p class="alert" role="alert">{t(imageErrorKey(record.error))}</p>
-  {:else if preview.kind === "error"}
-    <div class="alert" role="alert">
-      <span>{t(previewErrorKey(preview.error))}</span>
-      <button type="button" onclick={onRetry}>{t("common.retry")}</button>
+  {#if showPreview}
+    <div class="stage" aria-busy={pending ? "true" : undefined}>
+      {#if showThumbnail}
+        <img
+          class="thumb"
+          class:blurred={pending}
+          src={thumbnail}
+          alt=""
+          draggable="false"
+          onerror={() => (failedThumbnail = thumbnail)}
+        />
+      {/if}
+      {#if previewSrc && !displayFailed}
+        <img
+          class="large"
+          class:shown
+          src={previewSrc}
+          alt={name}
+          draggable="false"
+          onload={() => (loadedUrl = previewSrc)}
+          onerror={() => (failedUrl = previewSrc)}
+        />
+      {/if}
+      {#if record && !showThumbnail && !shown}
+        <div class="placeholder" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="40" height="40">
+            <path
+              d="M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9.5v.01"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </div>
+      {/if}
     </div>
-  {:else if displayFailed}
-    <p class="alert" role="alert">{t("panel.preview.displayFailed")}</p>
+
+    <div class="status" role="status" aria-live="polite">
+      {#if pending}
+        <span class="muted">{t("panel.preview.loading")}</span>
+      {/if}
+    </div>
+
+    {#if record?.error}
+      <p class="alert" role="alert">{t(imageErrorKey(record.error))}</p>
+    {:else if preview.kind === "error"}
+      <div class="alert" role="alert">
+        <span>{t(previewErrorKey(preview.error))}</span>
+        <button type="button" onclick={() => onRetry?.()}>
+          {t("common.retry")}
+        </button>
+      </div>
+    {:else if displayFailed}
+      <p class="alert" role="alert">{t("panel.preview.displayFailed")}</p>
+    {/if}
   {/if}
 
   {#if record}

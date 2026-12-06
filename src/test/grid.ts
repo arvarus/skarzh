@@ -2,7 +2,8 @@ import { tick } from "svelte";
 import { vi } from "vitest";
 
 /**
- * jsdom does no layout: this gives the thumbnail grid (the element with `role="grid"`) a size, and
+ * jsdom does no layout: this gives the thumbnail grid (the element with `role="grid"`) and the
+ * filmstrip (`role="listbox"`) a size, and
  * a `ResizeObserver` whose callbacks the test triggers with `resize()`. Call `restore()` after the
  * test.
  */
@@ -10,8 +11,10 @@ export function stubGridViewport(initial: { width: number; height: number }) {
   const size = { ...initial };
   const callbacks = new Set<() => void>();
 
+  // The thumbnail grid and the filmstrip (a listbox) are the scrolling areas of the library.
   const isGrid = (element: Element): boolean =>
-    element.getAttribute("role") === "grid";
+    element.getAttribute("role") === "grid" ||
+    element.getAttribute("role") === "listbox";
   const widthDescriptor = Object.getOwnPropertyDescriptor(
     HTMLElement.prototype,
     "clientWidth",

@@ -10,7 +10,9 @@
 
   let {
     id,
+    role = "gridcell",
     colIndex,
+    setSize,
     index,
     record,
     active,
@@ -18,8 +20,15 @@
   }: {
     /** DOM id, for `aria-activedescendant` of the grid. */
     id: string;
-    /** 1-based column, for `aria-colindex`. */
-    colIndex: number;
+    /**
+     * `gridcell` in the thumbnail grid; `option` in the filmstrip, a listbox (which also gives
+     * `setSize`, as the options are virtualised, and has no columns).
+     */
+    role?: "gridcell" | "option";
+    /** 1-based column, for `aria-colindex` of a grid cell. */
+    colIndex?: number;
+    /** Number of options of the listbox, for `aria-setsize`/`aria-posinset` (an option only). */
+    setSize?: number;
     /** Position in the grid, read back by the grid on click. */
     index: number;
     /** `undefined` while the page of this image is not loaded: a skeleton is shown. */
@@ -62,8 +71,12 @@
   class:active
   class:selected
   class:skeleton={record === undefined}
-  role="gridcell"
-  aria-colindex={colIndex}
+  {role}
+  aria-colindex={role === "gridcell" ? colIndex : undefined}
+  aria-setsize={role === "option" ? setSize : undefined}
+  aria-posinset={role === "option" && setSize !== undefined
+    ? index + 1
+    : undefined}
   aria-selected={selected ? "true" : "false"}
   aria-busy={record === undefined ? "true" : undefined}
   aria-label={record === undefined ? t("grid.cell.loading") : undefined}
