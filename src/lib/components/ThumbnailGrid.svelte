@@ -268,7 +268,21 @@
     }
   }
 
+  // A press on a cell gives the grid the focus (it is the one tab stop) before the click happens.
+  // The cursor is only brought back into view when the keyboard (or a script) gives the focus: a
+  // pointer press is on something already on screen, and scrolling to the cursor (the first image
+  // until a cell was chosen) would send the grid back to the top under the pointer. The flag only
+  // lives for the task of the press, so a press that took no focus (the grid had it already)
+  // cannot swallow a later keyboard focus.
+  let pointerPress = false;
+
+  function onpointerdown(): void {
+    pointerPress = true;
+    setTimeout(() => (pointerPress = false), 0);
+  }
+
   function onfocus(): void {
+    if (pointerPress) return;
     if (active >= 0) reveal(active);
   }
 
@@ -308,6 +322,7 @@
   style:--cell-size="{config.cellSize}px"
   {onscroll}
   {onkeydown}
+  {onpointerdown}
   {onfocus}
   {onclick}
   {ondblclick}
