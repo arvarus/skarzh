@@ -11,7 +11,8 @@
 //! - no empty segment (`a//b`, trailing separator) and no `.` or `..` segment;
 //! - literal text cannot contain characters invalid on Windows (`<>:"|?*` and control
 //!   characters), cannot end with a dot or a space, and a literal segment cannot be a reserved
-//!   Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, also with an
+//!   Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, the
+//!   superscript forms `COM¹`-`COM³` and `LPT¹`-`LPT³`, `CONIN$`, `CONOUT$`, also with an
 //!   extension such as `CON.txt`);
 //! - `{filename}` appears exactly once, in the last segment (it may be combined with other text,
 //!   e.g. `{year}_{filename}`);
@@ -33,9 +34,40 @@ pub const UNKNOWN_CAMERA: &str = "unknown-camera";
 /// Characters invalid in a Windows file name, besides the separators and control characters.
 const INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-const RESERVED_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+/// The device names Windows reserves, with or without an extension: the classic ones, the
+/// superscript forms `COM¹`, `COM²`, `COM³`, `LPT¹`, `LPT²`, `LPT³`, and the console handles
+/// `CONIN$` and `CONOUT$`.
+const RESERVED_NAMES: [&str; 30] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "COM\u{B9}",
+    "COM\u{B2}",
+    "COM\u{B3}",
+    "LPT\u{B9}",
+    "LPT\u{B2}",
+    "LPT\u{B3}",
+    "CONIN$",
+    "CONOUT$",
 ];
 
 /// Why a template is rejected.
@@ -602,6 +634,26 @@ mod tests {
         s.filename = "NUL.txt".into();
         let template = validate("{camera}/{filename}").unwrap();
         assert_eq!(template.render(&s), "_con/_NUL.txt");
+    }
+
+    #[test]
+    fn the_console_handles_and_superscript_ports_are_reserved_too() {
+        let mut s = sample();
+        s.camera = "conin$".into();
+        s.original_folder = "COM\u{B9}".into();
+        s.filename = "lpt\u{B3}.txt".into();
+        let template = validate("{camera}/{original_folder}/{filename}").unwrap();
+        assert_eq!(template.render(&s), "_conin$/_COM\u{B9}/_lpt\u{B3}.txt");
+        for name in ["CONIN$", "conout$", "COM\u{B2}", "lpt\u{B9}.log"] {
+            let stem = name.split('.').next().unwrap();
+            assert_eq!(
+                err(&format!("{name}/{{filename}}")),
+                TemplateError::ReservedName(stem.to_uppercase()),
+                "{name}"
+            );
+        }
+        assert!(validate("CONIN/{filename}").is_ok());
+        assert!(validate("COM\u{B4}/{filename}").is_ok());
     }
 
     #[test]

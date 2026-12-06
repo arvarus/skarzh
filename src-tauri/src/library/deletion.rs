@@ -1,9 +1,10 @@
 //! Moving the files of images to the Recycle Bin ("Move to the Recycle Bin" on a selection).
 //!
-//! **This is the only place that changes a file of the user**, and only by moving it to the
+//! **This is the only place that removes a file of the user**, and only by moving it to the
 //! Windows Recycle Bin (see [`recycle_bin`](super::recycle_bin): never a permanent delete, so the
 //! user restores a file from Explorer). It is an explicit user action on chosen images; nothing
-//! else in the application writes in an input folder, and the output folder is never touched.
+//! else in the application writes in an input folder (the output folder is only written by
+//! [`transfer`](super::transfer), which never deletes: it moves a source here, through this module).
 //!
 //! # What is accepted
 //!
@@ -95,6 +96,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use super::CancelToken;
 use super::error::LibraryError;
 use super::index::{INDEX_FILE_NAME, ImageRecord, IndexStore, PurgedRow};
 use super::job::LibraryJob;
@@ -224,12 +226,7 @@ pub fn delete(
         match outcome {
             Ok(()) => {
                 answer.deleted.push(id);
-                moved.push(PurgedRow {
-                    path: record.data.path,
-                    size: record.data.size,
-                    mtime_ns: record.data.mtime_ns,
-                    thumbnail: record.data.thumbnail,
-                });
+                moved.push(purged_row(record));
             }
             Err(code) => answer.failed.push(DeleteFailure { id, code }),
         }
@@ -239,6 +236,23 @@ pub fn delete(
     }
 
     // 3. Under the gate again: forget the images whose file is in the Recycle Bin.
+    forget_moved(job, folders, &cancel, &moved)?;
+    Ok(answer)
+}
+
+/// The third step of [`delete`], shared with the transfer that moves its sources (see
+/// [`transfer`](super::transfer)): under the read side of the gate, checks that no reset began
+/// since `cancel` was taken (`Err(Cancelled)` and nothing written otherwise), forgets the images
+/// whose file went to the Recycle Bin (rows, cluster membership, exclusions, in one transaction),
+/// bumps the similarity cache and removes their derived files. A failed index write is **not** an
+/// error: the files are in the bin whatever the index says (module doc), the rows stay until the
+/// next scan.
+pub(crate) fn forget_moved(
+    job: &LibraryJob,
+    folders: &Folders<'_>,
+    cancel: &CancelToken,
+    moved: &[PurgedRow],
+) -> Result<(), DeletionError> {
     let _access = job.read_access();
     if cancel.is_cancelled() || !folders.cache.join(INDEX_FILE_NAME).is_file() {
         return Err(DeletionError::Cancelled);
@@ -251,11 +265,22 @@ pub fn delete(
     // The files are in the Recycle Bin whatever the index says (module doc): a failed write only
     // leaves the rows (and their derived files) for the next scan.
     if forgotten.is_ok() {
-        for row in &moved {
+        for row in moved {
             remove_derived_files(folders, row);
         }
     }
-    Ok(answer)
+    Ok(())
+}
+
+/// What the index knew about the image of `record`, to forget it after its file moved: named from
+/// the row read **before** the move.
+pub(crate) fn purged_row(record: ImageRecord) -> PurgedRow {
+    PurgedRow {
+        path: record.data.path,
+        size: record.data.size,
+        mtime_ns: record.data.mtime_ns,
+        thumbnail: record.data.thumbnail,
+    }
 }
 
 /// Deletes the rows of the paths in one transaction; `Ok` when there is no index of the current
@@ -272,6 +297,27 @@ fn forget(cache_dir: &Path, paths: &[String]) -> Result<(), LibraryError> {
 /// the module doc). The returned path is the resolved folder plus the file name. The shell
 /// resolves the parent again when it moves the file, so check and move are not atomic.
 fn checked_path(recorded: &str, inputs: &[PathBuf]) -> Result<PathBuf, &'static str> {
+    checked_file(recorded, inputs).map(|file| file.path)
+}
+
+/// A file of an input folder that passed the checks of the module doc.
+#[derive(Debug)]
+pub(crate) struct CheckedFile {
+    /// The resolved folder plus the file name.
+    pub path: PathBuf,
+    /// The resolved folder (links, junctions, `..` and case settled by the file system).
+    pub folder: PathBuf,
+    /// The metadata of the entry itself (not of what a link would lead to) when it was checked.
+    pub metadata: fs::Metadata,
+}
+
+/// The checks of the module doc, shared with the transfer (see [`transfer`](super::transfer)):
+/// the recorded path, once resolved, is a regular file of an input folder (`inputs` resolved by
+/// [`paths::resolve`]), not in a system folder.
+pub(crate) fn checked_file(
+    recorded: &str,
+    inputs: &[PathBuf],
+) -> Result<CheckedFile, &'static str> {
     let recorded = Path::new(recorded);
     if !recorded.is_absolute() {
         return Err("outside_input_folders");
@@ -290,11 +336,15 @@ fn checked_path(recorded: &str, inputs: &[PathBuf]) -> Result<PathBuf, &'static 
     {
         return Err("outside_input_folders");
     }
-    let target = folder.join(name);
-    let metadata = fs::symlink_metadata(&target).map_err(|error| io_code(&error))?;
+    let path = folder.join(name);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| io_code(&error))?;
     // `is_file` of the entry itself: false for a symbolic link, a junction and a folder.
     if metadata.file_type().is_file() {
-        Ok(target)
+        Ok(CheckedFile {
+            path,
+            folder,
+            metadata,
+        })
     } else {
         Err("not_a_regular_file")
     }

@@ -715,6 +715,29 @@ impl IndexStore {
             .collect())
     }
 
+    /// The content hash (see [`content_hash`](super::content_hash)) of the visible rows with these
+    /// ids that have one; an id with no row, a removed one, or a row not hashed yet is absent from
+    /// the map. Reads by chunks of [`IDS_PER_QUERY`]. What the transfer plan compares with the
+    /// files it finds in the destination.
+    pub fn content_hashes_of(&self, ids: &[i64]) -> Result<HashMap<i64, String>, LibraryError> {
+        let mut found: HashMap<i64, String> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(IDS_PER_QUERY) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT i.id, i.content_hash FROM {VISIBLE_IMAGES} AS i \
+                 WHERE i.content_hash IS NOT NULL AND i.id IN ({placeholders})"
+            ))?;
+            let rows = statement.query_map(rusqlite::params_from_iter(chunk), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, hash) = row?;
+                found.insert(id, hash);
+            }
+        }
+        Ok(found)
+    }
+
     /// The position (0-based) of the row with this id in the order of [`list`](Self::list), that
     /// is the `offset` at which `list` returns it; `None` when there is no such row.
     ///
