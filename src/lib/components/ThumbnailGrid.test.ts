@@ -225,7 +225,8 @@ describe("scrolling", () => {
     await viewport.scrollTo(grid(), layout.totalHeight);
     expect(indexOf(cells().at(-1)!)).toBe(COUNT - 1);
     expect(most).toBeLessThanOrEqual(40);
-  });
+    // Takes about 1.5 s alone but runs past the default 5 s when every test file runs at once.
+  }, 20_000);
 
   it("recomputes the columns when the container is resized", async () => {
     renderGrid();
