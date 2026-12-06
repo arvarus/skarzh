@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -490,6 +491,76 @@ describe("selection", () => {
     const { component } = renderGrid();
     (component as unknown as { focus: () => void }).focus();
     expect(grid()).toHaveFocus();
+  });
+});
+
+describe("focus taken by a pointer press", () => {
+  const activeIndex = () => {
+    const id = grid().getAttribute("aria-activedescendant");
+    return id ? indexOf(document.getElementById(id)!) : null;
+  };
+  const offsetOf = (index: number): number => {
+    const cell = cells().find((candidate) => indexOf(candidate) === index);
+    expect(cell, `cell ${index} is rendered`).toBeDefined();
+    return (
+      parseFloat((cell!.parentElement as HTMLElement).style.top) -
+      grid().scrollTop
+    );
+  };
+
+  it("does not scroll back to the cursor when the first click gives the grid the focus", async () => {
+    const user = userEvent.setup();
+    const { onSelect } = renderGrid();
+    await viewport.scrollTo(grid(), 20_000);
+    const target = cells().find((cell) => indexOf(cell) === 462)!;
+    const before = offsetOf(462);
+
+    // The press moves the focus to the grid (it was elsewhere) before the click happens.
+    expect(grid()).not.toHaveFocus();
+    await user.click(target);
+
+    expect(grid()).toHaveFocus();
+    expect(grid().scrollTop).toBe(20_000);
+    expect(offsetOf(462)).toBe(before);
+    expect(onSelect).toHaveBeenCalledWith(462);
+  });
+
+  it("keeps the clicked image where it is when the same click opens the panel", async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderGrid();
+    await viewport.scrollTo(grid(), 20_000);
+    const before = offsetOf(462);
+    await user.click(cells().find((cell) => indexOf(cell) === 462)!);
+
+    // The owner selects the image (an action: new reveal key) and the panel narrows the grid.
+    await rerender({ selected: 462, revealKey: 1 });
+    await viewport.resize(400, 600);
+
+    expect(grid()).toHaveAttribute("aria-colcount", "2");
+    expect(offsetOf(462)).toBe(before);
+  });
+
+  it("still brings the cursor back when the keyboard gives the grid the focus", async () => {
+    const user = userEvent.setup();
+    renderGrid();
+    await viewport.scrollTo(grid(), 100_000);
+    await user.tab();
+    expect(grid()).toHaveFocus();
+    expect(grid().scrollTop).toBe(0);
+    expect(activeIndex()).toBe(0);
+  });
+
+  it("does not let a press that took no focus swallow the next keyboard focus", async () => {
+    const user = userEvent.setup();
+    renderGrid();
+    await user.click(cells()[0]); // takes the focus
+    await user.click(cells()[1]); // already focused: no focus event
+    await user.tab(); // leaves the grid
+    expect(grid()).not.toHaveFocus();
+    await viewport.scrollTo(grid(), 100_000);
+    await user.tab({ shift: true }); // back by keyboard
+    expect(grid()).toHaveFocus();
+    expect(grid().scrollTop).toBe(0);
   });
 });
 

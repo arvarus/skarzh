@@ -974,6 +974,28 @@ describe("while the scan adds images", () => {
     expect(previewCalls()).toEqual([2]);
   });
 
+  it("keeps the grid where it is when the first click, which takes the focus, opens the panel", async () => {
+    const user = userEvent.setup();
+    await openLibrary();
+    await viewport.scrollTo(grid(), 100);
+    // Distance between the top of the clicked image and the top of the viewport.
+    const offset = (): number =>
+      parseFloat((cell(10).parentElement as HTMLElement).style.top) -
+      grid().scrollTop;
+    const before = offset();
+    expect(grid()).not.toHaveFocus();
+
+    await user.click(cell(10));
+    await screen.findByRole("complementary");
+    // The panel narrows the grid, as the browser does.
+    await viewport.resize(400, 600);
+
+    expect(grid()).toHaveFocus();
+    expect(cell(10)).toHaveAttribute("aria-selected", "true");
+    expect(grid().scrollTop).toBeGreaterThan(0);
+    expect(offset()).toBe(before);
+  });
+
   it("neither scrolls the grid nor jumps the keyboard cursor, and the arrows go on from the image", async () => {
     await openLibrary();
     await viewport.scrollTo(grid(), 100);
