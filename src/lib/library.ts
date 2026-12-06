@@ -60,13 +60,99 @@ export type ScanStatus =
   | { state: "failed"; error: AppError }
   | { state: "cancelled"; summary: ScanSummary };
 
-/** Row counts of the index (`library_stats`). */
+/**
+ * Row counts of the index (`library_stats`). Under a filter `total`, `failed` and `hashed` count
+ * the images that pass it (`total` is the length of the order the screen shows).
+ */
 export interface LibraryStats {
   total: number;
   /** Images that could not be processed (`error` is set). */
   failed: number;
   /** Images with a perceptual hash. */
   hashed: number;
+  /** Images of the whole library, whatever the filter (the "M" of "N of M"). */
+  libraryTotal: number;
+}
+
+/** Which images a filter keeps by their date taken: all, only the dated ones, or the undated ones. */
+export type DateTakenFilter = "any" | "present" | "absent";
+
+/**
+ * Which images of the library the lists, ranges, positions and counts take into account
+ * (`filter` of `library_list`, `library_ids`, `library_position` and `library_stats`). Every field
+ * is optional and the criteria combine with AND; see "Filters" in the README. The wrappers send it
+ * through {@link normaliseFilter}: the backend takes a filter with empty values as no criterion,
+ * but a request without one is cheaper.
+ */
+export interface ImageFilter {
+  /** `present` and `absent` keep the images with and without a date taken (default `any`). */
+  dateTaken?: DateTakenFilter;
+  /** First day kept, `YYYY-MM-DD`, inclusive; an image without a date is out. */
+  takenFrom?: string;
+  /** Last day kept, `YYYY-MM-DD`, inclusive; an image without a date is out. */
+  takenTo?: string;
+  /** Smallest file size kept, in bytes, inclusive. */
+  minSize?: number;
+  /** Largest file size kept, in bytes, inclusive. */
+  maxSize?: number;
+  /** Pattern for the whole file name: `*` any run of characters, `?` one character. */
+  name?: string;
+  /** Extensions kept, lower case, without the dot. */
+  extensions?: string[];
+}
+
+/** The longest name pattern, in characters (the backend refuses a longer one). */
+export const MAX_FILTER_NAME_LENGTH = 255;
+
+/** The most extensions a filter lists (the backend refuses more). */
+export const MAX_FILTER_EXTENSIONS = 64;
+
+/**
+ * The filter as it goes on the wire, or `undefined` when it keeps every image: no `any`, no empty
+ * name, no empty list; extensions sorted and each once (so that two filters that keep the same
+ * images compare equal). Never changes `filter`.
+ */
+export function normaliseFilter(
+  filter: ImageFilter | null | undefined,
+): ImageFilter | undefined {
+  if (!filter) return undefined;
+  const wire: ImageFilter = {};
+  if (filter.dateTaken === "present" || filter.dateTaken === "absent") {
+    wire.dateTaken = filter.dateTaken;
+  }
+  if (filter.takenFrom) wire.takenFrom = filter.takenFrom;
+  if (filter.takenTo) wire.takenTo = filter.takenTo;
+  if (typeof filter.minSize === "number") wire.minSize = filter.minSize;
+  if (typeof filter.maxSize === "number") wire.maxSize = filter.maxSize;
+  if (filter.name) wire.name = filter.name;
+  if (filter.extensions && filter.extensions.length > 0) {
+    wire.extensions = [...new Set(filter.extensions)].sort();
+  }
+  return Object.keys(wire).length > 0 ? wire : undefined;
+}
+
+/** Whether the filter keeps every image (nothing set, or only values that are no criterion). */
+export function isEmptyFilter(filter: ImageFilter | null | undefined): boolean {
+  return normaliseFilter(filter) === undefined;
+}
+
+/** Whether two filters keep the same images (after {@link normaliseFilter}). */
+export function sameFilter(
+  a: ImageFilter | null | undefined,
+  b: ImageFilter | null | undefined,
+): boolean {
+  return (
+    JSON.stringify(normaliseFilter(a) ?? {}) ===
+    JSON.stringify(normaliseFilter(b) ?? {})
+  );
+}
+
+/** An extension of the library with its number of images (`library_extensions`). */
+export interface ExtensionCount {
+  /** Lower case, without the dot. */
+  extension: string;
+  /** Visible images of the library with that extension. */
+  count: number;
 }
 
 /** An indexed image (`library_list`, `library_get`). */
@@ -200,9 +286,26 @@ export function getScanStatus(): Promise<ScanStatus> {
   return invokeCommand<ScanStatus>("scan_status");
 }
 
-/** Number of images in the index (all zero before the first scan). */
-export function getLibraryStats(): Promise<LibraryStats> {
-  return invokeCommand<LibraryStats>("library_stats");
+/**
+ * Number of images in the index (all zero before the first scan). With a `filter` that keeps some
+ * images out, `total`, `failed` and `hashed` count the images that pass it and `libraryTotal`
+ * still counts the whole library.
+ */
+export function getLibraryStats(filter?: ImageFilter): Promise<LibraryStats> {
+  const wire = normaliseFilter(filter);
+  return invokeCommand<LibraryStats>(
+    "library_stats",
+    wire ? { filter: wire } : undefined,
+  );
+}
+
+/**
+ * The extensions of the images of the whole library (not of a filtered set: the checkboxes of the
+ * filter list what exists), lower case without the dot, with their number of images, by
+ * extension. Images without an extension are not listed; empty before the first scan.
+ */
+export function listExtensions(): Promise<ExtensionCount[]> {
+  return invokeCommand<ExtensionCount[]>("library_extensions");
 }
 
 /**
@@ -211,7 +314,9 @@ export function getLibraryStats(): Promise<LibraryStats> {
  * `similarityDistance` (0 to 64, see {@link SIMILARITY_DISTANCES}) is only sent for the
  * `similarity` sort, which uses the backend default (5) without it; a value out of range fails
  * with `invalid_argument`. While a scan runs a `similarity` page can hold fewer than `limit`
- * images.
+ * images. With a `filter` (sent only when it keeps some images out, see {@link normaliseFilter})
+ * `offset` and `limit` count the images that pass it; an invalid one fails with
+ * `invalid_argument`.
  */
 export function listImages(
   options: {
@@ -219,14 +324,16 @@ export function listImages(
     offset?: number;
     limit?: number;
     similarityDistance?: number;
+    filter?: ImageFilter;
   } = {},
 ): Promise<ImageRecord[]> {
-  const { sort, offset, limit, similarityDistance } = options;
+  const { sort, offset, limit, similarityDistance, filter } = options;
   return invokeCommand<ImageRecord[]>("library_list", {
     sort,
     offset,
     limit,
     similarityDistance: sort === "similarity" ? similarityDistance : undefined,
+    filter: normaliseFilter(filter),
   });
 }
 
@@ -243,7 +350,8 @@ export interface ImageRef {
  * way to select a range of images, or all of them, whether their pages are loaded or not. `limit`
  * is capped at {@link MAX_IDS_PAGE} per call (ask again from `offset + limit` for the rest). Empty
  * past the end of the order; for the `similarity` sort the answer can be shorter than `limit`
- * while a scan runs.
+ * while a scan runs. With a `filter` the range counts the images that pass it, like
+ * {@link listImages}.
  */
 export function listImageIds(
   options: {
@@ -251,14 +359,16 @@ export function listImageIds(
     offset?: number;
     limit?: number;
     similarityDistance?: number;
+    filter?: ImageFilter;
   } = {},
 ): Promise<ImageRef[]> {
-  const { sort, offset, limit, similarityDistance } = options;
+  const { sort, offset, limit, similarityDistance, filter } = options;
   return invokeCommand<ImageRef[]>("library_ids", {
     sort,
     offset,
     limit,
     similarityDistance: sort === "similarity" ? similarityDistance : undefined,
+    filter: normaliseFilter(filter),
   });
 }
 
@@ -268,20 +378,26 @@ export function getImage(id: number): Promise<ImageRecord | null> {
 }
 
 /**
- * Where an image is in the order of {@link listImages} for the same `sort` and
- * `similarityDistance`: the `offset` at which a page returns it, or `null` when it is not in the
- * library. For the `similarity` sort `null` is also what a library that changes under the request
- * gives, so ask {@link getImage} before concluding that the image is gone.
+ * Where an image is in the order of {@link listImages} for the same `sort`, `similarityDistance`
+ * and `filter`: the `offset` at which a page returns it, or `null` when it is not in the library
+ * or does not pass the filter. For the `similarity` sort `null` is also what a library that
+ * changes under the request gives, so ask {@link getImage} (which has no filter) before
+ * concluding that the image is gone.
  */
 export function getImagePosition(
   id: number,
-  options: { sort?: ImageSort; similarityDistance?: number } = {},
+  options: {
+    sort?: ImageSort;
+    similarityDistance?: number;
+    filter?: ImageFilter;
+  } = {},
 ): Promise<number | null> {
-  const { sort, similarityDistance } = options;
+  const { sort, similarityDistance, filter } = options;
   return invokeCommand<number | null>("library_position", {
     id,
     sort,
     similarityDistance: sort === "similarity" ? similarityDistance : undefined,
+    filter: normaliseFilter(filter),
   });
 }
 

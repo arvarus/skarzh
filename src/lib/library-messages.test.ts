@@ -4,6 +4,7 @@ import { en } from "./i18n/locales/en";
 import {
   clusterDisplayName,
   clusterOf,
+  FILTER_ERROR_KEYS,
   fileName,
   folderOf,
   IMAGE_ERROR_KEYS,
@@ -219,5 +220,24 @@ describe("clusterOf", () => {
     });
     expect(clusterOf({ clusterId: null, clusterName: null })).toBeNull();
     expect(clusterOf(undefined)).toBeNull();
+  });
+});
+
+describe("FILTER_ERROR_KEYS", () => {
+  it("gives every way a filter field can be wrong a message of the catalogue", () => {
+    const codes = Object.keys(FILTER_ERROR_KEYS);
+    expect(codes).toEqual([
+      "date",
+      "dateIncomplete",
+      "dateOrder",
+      "size",
+      "sizeOrder",
+      "nameTooLong",
+      "nameControl",
+      "tooManyExtensions",
+    ]);
+    for (const key of Object.values(FILTER_ERROR_KEYS)) {
+      expect(en[key]).toEqual(expect.any(String));
+    }
   });
 });

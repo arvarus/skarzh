@@ -2562,3 +2562,350 @@ describe("the image display", () => {
     });
   });
 });
+
+describe("the filter bar", () => {
+  /** The images the fake backend has: ids 0 to `all - 1`, `png` when odd, `jpg` when even. */
+  let all: number;
+  const extOf = (id: number) => (id % 2 === 0 ? "jpg" : "png");
+  const recordOf = (id: number) =>
+    imageRecord(id, {
+      path: `C:\\photos\\2024\\img-${id}.${extOf(id)}`,
+      size: 1000 + id,
+    });
+  const calls = (command: string) =>
+    invokeMock.mock.calls.filter(([c]) => c === command);
+  const filterOf = (args: unknown) =>
+    (args as { filter?: { name?: string; extensions?: string[] } } | undefined)
+      ?.filter;
+  const passes = (id: number, filter: ReturnType<typeof filterOf>): boolean => {
+    if (!filter) return true;
+    if (filter.extensions && !filter.extensions.includes(extOf(id))) {
+      return false;
+    }
+    if (filter.name) {
+      const source = filter.name
+        .split("*")
+        .map((part) => part.replace(/[.+^$(){}|[\]\\?]/g, "\\$&"))
+        .join(".*");
+      if (!new RegExp(`^${source}$`, "i").test(`img-${id}.${extOf(id)}`)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const shown = (filter: ReturnType<typeof filterOf>) =>
+    Array.from({ length: all }, (_, i) => i).filter((id) => passes(id, filter));
+
+  beforeEach(() => {
+    all = TOTAL;
+    records = recordOf;
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        switch (command) {
+          case "library_stats":
+            return {
+              total: shown(filterOf(args)).length,
+              failed: 0,
+              hashed: 0,
+              libraryTotal: all,
+            };
+          case "library_extensions":
+            return all === 0
+              ? []
+              : [
+                  { extension: "jpg", count: Math.ceil(all / 2) },
+                  { extension: "png", count: Math.floor(all / 2) },
+                ];
+          case "library_list": {
+            const { offset, limit } = args as { offset: number; limit: number };
+            return shown(filterOf(args))
+              .slice(offset, offset + limit)
+              .map((id) => recordOf(id));
+          }
+          case "library_ids": {
+            const { offset, limit } = args as { offset: number; limit: number };
+            return shown(filterOf(args))
+              .slice(offset, offset + limit)
+              .map((id) => ({ id, size: 1000 + id }));
+          }
+          case "library_position": {
+            const index = shown(filterOf(args)).indexOf(
+              (args as { id: number }).id,
+            );
+            return index < 0 ? null : index;
+          }
+          default:
+            return base(command, args);
+        }
+      },
+    );
+  });
+
+  const bar = () => screen.getByRole("region", { name: "Filters" });
+  const toggle = () => screen.getByRole("button", { name: /^Filters/ });
+  const clearButtons = () =>
+    screen.getAllByRole("button", { name: "Clear filters" });
+  const nameField = () => screen.getByRole("textbox", { name: "File name" });
+  const liveRegion = () =>
+    document.querySelector<HTMLElement>(".library header [role=status]")!;
+  const count = () => document.querySelector<HTMLElement>(".count")!;
+  const imageButton = () =>
+    within(screen.getByRole("group", { name: "Display" })).getByRole("button", {
+      name: "Image",
+    });
+
+  async function expandBar() {
+    await fireEvent.click(toggle());
+    await screen.findByRole("textbox", { name: "File name" });
+  }
+
+  /** Types a name pattern and leaves the field, which applies it at once. */
+  async function filterByName(pattern: string) {
+    await expandBar();
+    await userEvent.type(nameField(), pattern);
+    await userEvent.tab();
+  }
+
+  it("starts collapsed, with the plain count and a Clear filters button that waits", async () => {
+    await openLibrary();
+    expect(bar()).toBeInTheDocument();
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("textbox", { name: "File name" })).toBeNull();
+    expect(count()).toHaveTextContent("50 images");
+    expect(clearButtons()[0]).toBeDisabled();
+    expect(liveRegion().textContent?.trim()).toBe("");
+    expect(calls("library_extensions")).toHaveLength(1);
+  });
+
+  it("offers the extensions of the library as checkboxes", async () => {
+    await openLibrary();
+    await expandBar();
+    expect(
+      await screen.findByRole("checkbox", { name: ".jpg (25)" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: ".png (25)" })).toBeVisible();
+  });
+
+  it("shows the images that pass, with 'N of M' and an announcement of the settled count", async () => {
+    await openLibrary();
+    await filterByName("img-1*");
+
+    // 1 and 10 to 19.
+    await waitFor(() => expect(count()).toHaveTextContent("11 of 50 images"));
+    expect(toggle()).toHaveTextContent("Filters (1 active)");
+    expect(grid()).toHaveAttribute("aria-rowcount", "3");
+    expect(await screen.findByAltText("img-10.jpg")).toBeInTheDocument();
+    expect(screen.queryByAltText("img-2.jpg")).toBeNull();
+    expect(liveRegion()).toHaveAttribute("aria-live", "polite");
+    expect(liveRegion()).toHaveTextContent("Showing 11 of 50 images");
+    expect(clearButtons()[0]).toBeEnabled();
+    // The request carries the filter.
+    expect(
+      (calls("library_list").at(-1)![1] as { filter: unknown }).filter,
+    ).toEqual({ name: "img-1*" });
+  });
+
+  it("applies an extension tick at once", async () => {
+    await openLibrary();
+    await expandBar();
+    await fireEvent.click(
+      await screen.findByRole("checkbox", { name: ".png (25)" }),
+    );
+    await waitFor(() => expect(count()).toHaveTextContent("25 of 50 images"));
+    expect(await screen.findByAltText("img-1.png")).toBeInTheDocument();
+    expect(screen.queryByAltText("img-0.jpg")).toBeNull();
+  });
+
+  it("closes the side panel and the selection, and brings the grid back to its top", async () => {
+    await openLibrary();
+    await fireEvent.click(cell(2));
+    await screen.findByRole("complementary");
+    await filterByName("img-1*");
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(grid().scrollTop).toBe(0);
+  });
+
+  describe("typing in the bar does not drive the library", () => {
+    it("keeps Ctrl+A for the text of the field", async () => {
+      await openLibrary();
+      await expandBar();
+      await userEvent.type(nameField(), "abc");
+      await userEvent.keyboard("{Control>}a{/Control}");
+      expect(panel()).toBeNull();
+      expect(calls("library_ids")).toHaveLength(0);
+      expect(nameField()).toHaveFocus();
+      expect((nameField() as HTMLInputElement).value).toBe("abc");
+    });
+
+    it("keeps Escape for the field: the selection stays", async () => {
+      await openLibrary();
+      await fireEvent.click(cell(2));
+      await screen.findByRole("complementary");
+      await expandBar();
+      nameField().focus();
+      await userEvent.keyboard("{Escape}");
+      expect(panel()).not.toBeNull();
+      expect(cell(2)).toHaveAttribute("aria-selected", "true");
+      // On the grid it still closes the panel.
+      grid().focus();
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(panel()).toBeNull());
+    });
+
+    it("keeps the arrows, Space and Enter for the fields, in the grid display", async () => {
+      await openLibrary();
+      await fireEvent.click(cell(2));
+      await screen.findByRole("complementary");
+      await expandBar();
+      nameField().focus();
+      await userEvent.keyboard("{ArrowRight}{ArrowDown}{ }{Enter}");
+      expect(
+        await screen.findByRole("heading", { level: 2, name: "img-2.jpg" }),
+      ).toBeInTheDocument();
+      expect(viewer()).toBeNull();
+    });
+
+    it("keeps Left and Right for the fields in the image display", async () => {
+      await openLibrary();
+      await fireEvent.click(imageButton());
+      await screen.findByRole("listbox");
+      await screen.findByRole("heading", { level: 2, name: "img-0.jpg" });
+      await expandBar();
+      nameField().focus();
+      await userEvent.keyboard("{ArrowLeft}{ArrowRight}{ArrowRight}");
+      expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(
+        "img-0.jpg",
+      );
+      // And from the body they still step.
+      (document.activeElement as HTMLElement).blur();
+      await userEvent.keyboard("{ArrowRight}");
+      await screen.findByRole("heading", { level: 2, name: "img-1.png" });
+    });
+
+    it("does not move the focus when the filter applies", async () => {
+      await openLibrary();
+      await expandBar();
+      await userEvent.type(nameField(), "img-1*");
+      await waitFor(() => expect(count()).toHaveTextContent("11 of 50"));
+      expect(nameField()).toHaveFocus();
+    });
+  });
+
+  describe("when nothing matches", () => {
+    async function noMatch() {
+      await openLibrary();
+      await filterByName("zzz*");
+      return screen.findByRole("heading", {
+        name: "No image matches the filters",
+      });
+    }
+
+    it("says so instead of that the library is empty, keeps the bar, and offers to clear", async () => {
+      await noMatch();
+      expect(screen.queryByText("No image found")).toBeNull();
+      expect(screen.queryByRole("grid")).toBeNull();
+      expect(count()).toHaveTextContent("0 of 50 images");
+      expect(liveRegion()).toHaveTextContent("No image matches the filters.");
+      expect(bar()).toBeInTheDocument();
+      expect(
+        screen.getByText(/Change the filters, or clear them/),
+      ).toBeInTheDocument();
+      expect(clearButtons()).toHaveLength(2);
+    });
+
+    it("brings the images back with the button of the message, the keyboard going to the bar", async () => {
+      await noMatch();
+      const inMessage = clearButtons().find(
+        (button) => !bar().contains(button),
+      )!;
+      inMessage.focus();
+      await userEvent.keyboard("{Enter}");
+
+      await screen.findByRole("grid");
+      expect(count()).toHaveTextContent("50 images");
+      expect(
+        screen.queryByRole("heading", { name: /No image matches/ }),
+      ).toBeNull();
+      await waitFor(() => expect(toggle()).toHaveFocus());
+      expect(liveRegion()).toHaveTextContent(
+        "Showing all 50 images of the library",
+      );
+      expect((nameField() as HTMLInputElement).value).toBe("");
+    });
+
+    it("shows it in the image display too, with no strip", async () => {
+      await openLibrary();
+      await fireEvent.click(imageButton());
+      await screen.findByRole("listbox");
+      await filterByName("zzz*");
+      await screen.findByRole("heading", {
+        name: "No image matches the filters",
+      });
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.queryByRole("region", { name: "Image view" })).toBeNull();
+
+      await fireEvent.click(clearButtons()[0]!);
+      await screen.findByRole("listbox");
+      await screen.findByRole("heading", { level: 2, name: "img-0.jpg" });
+    });
+  });
+
+  describe("Clear filters in the bar", () => {
+    it("empties the fields and brings every image back, the keyboard staying on the toggle", async () => {
+      await openLibrary();
+      await filterByName("img-1*");
+      await waitFor(() => expect(count()).toHaveTextContent("11 of 50"));
+
+      clearButtons()[0]!.focus();
+      await userEvent.keyboard("{Enter}");
+
+      await waitFor(() => expect(count()).toHaveTextContent("50 images"));
+      expect((nameField() as HTMLInputElement).value).toBe("");
+      await waitFor(() => expect(toggle()).toHaveFocus());
+      expect(clearButtons()[0]).toBeDisabled();
+      expect(toggle()).toHaveTextContent(/^Filters$/);
+    });
+
+    it("also clears a form that holds a mistake, which applied nothing", async () => {
+      await openLibrary();
+      await expandBar();
+      await userEvent.type(
+        screen.getByRole("textbox", { name: "At least" }),
+        "abc",
+      );
+      await userEvent.tab();
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+      expect(count()).toHaveTextContent("50 images");
+      expect(clearButtons()[0]).toBeEnabled();
+
+      await fireEvent.click(clearButtons()[0]!);
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      expect(clearButtons()[0]).toBeDisabled();
+    });
+  });
+
+  it("is not there for a library with no image", async () => {
+    all = 0;
+    render(LibraryScreen, { session });
+    await waitFor(() => expect(calls("library_stats")).toHaveLength(1));
+    await waitFor(() => expect(calls("library_extensions")).toHaveLength(0));
+    expect(screen.queryByRole("region", { name: "Filters" })).toBeNull();
+    expect(screen.queryByRole("grid")).toBeNull();
+  });
+
+  it("works on the images shown: select all takes the filtered ones", async () => {
+    await openLibrary();
+    await filterByName("img-1*");
+    await waitFor(() => expect(count()).toHaveTextContent("11 of 50"));
+    await fireEvent.click(cell(0));
+    grid().focus();
+    await userEvent.keyboard("{Control>}a{/Control}");
+    await waitFor(() =>
+      expect(screen.getByRole("complementary")).toHaveTextContent("11 images"),
+    );
+    expect(
+      (calls("library_ids").at(-1)![1] as { filter: unknown }).filter,
+    ).toEqual({ name: "img-1*" });
+  });
+});

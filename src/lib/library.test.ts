@@ -25,11 +25,14 @@ import {
   getLibraryStats,
   getPreview,
   getScanStatus,
+  isEmptyFilter,
+  listExtensions,
   listImageIds,
   listImages,
   MAX_DELETED_IMAGES,
   MAX_IDENTICAL_IMAGES,
   MAX_REMOVED_IMAGES,
+  normaliseFilter,
   onScanFailed,
   onScanFinished,
   onScanProgress,
@@ -37,6 +40,7 @@ import {
   removeImages,
   renameCluster,
   restoreRemoval,
+  sameFilter,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
   startScan,
@@ -115,7 +119,12 @@ describe("command wrappers", () => {
     };
     routeInvoke(invokeMock, {
       scan_status: () => status,
-      library_stats: () => ({ total: 10, failed: 1, hashed: 9 }),
+      library_stats: () => ({
+        total: 10,
+        failed: 1,
+        hashed: 9,
+        libraryTotal: 12,
+      }),
       library_get: (args) => (args?.id === 7 ? image : null),
       duplicate_groups: () => [
         [1, 2],
@@ -127,6 +136,7 @@ describe("command wrappers", () => {
       total: 10,
       failed: 1,
       hashed: 9,
+      libraryTotal: 12,
     });
     expect(await getImage(7)).toEqual(image);
     expect(await getImage(8)).toBeNull();
@@ -486,5 +496,195 @@ describe("event subscriptions", () => {
   it("throws a failing subscription as AppFailure", async () => {
     listenMock.mockRejectedValue(new Error("no event system"));
     await expect(onScanProgress(() => {})).rejects.toBeInstanceOf(AppFailure);
+  });
+});
+
+describe("filters", () => {
+  it("normaliseFilter drops what is no criterion and keeps the rest", () => {
+    expect(normaliseFilter(undefined)).toBeUndefined();
+    expect(normaliseFilter(null)).toBeUndefined();
+    expect(normaliseFilter({})).toBeUndefined();
+    expect(
+      normaliseFilter({
+        dateTaken: "any",
+        takenFrom: "",
+        takenTo: "",
+        name: "",
+        extensions: [],
+      }),
+    ).toBeUndefined();
+    expect(
+      normaliseFilter({
+        dateTaken: "absent",
+        takenFrom: "2024-01-02",
+        takenTo: "2024-02-03",
+        minSize: 0,
+        maxSize: 1000,
+        name: "IMG*",
+        extensions: ["png", "jpg", "png"],
+      }),
+    ).toEqual({
+      dateTaken: "absent",
+      takenFrom: "2024-01-02",
+      takenTo: "2024-02-03",
+      minSize: 0,
+      maxSize: 1000,
+      name: "IMG*",
+      extensions: ["jpg", "png"],
+    });
+  });
+
+  it("a size of 0 is a criterion", () => {
+    expect(isEmptyFilter({ minSize: 0 })).toBe(false);
+    expect(isEmptyFilter({ dateTaken: "any" })).toBe(true);
+  });
+
+  it("sameFilter compares what the filters keep, not how they are written", () => {
+    expect(sameFilter({}, undefined)).toBe(true);
+    expect(sameFilter({ dateTaken: "any", name: "" }, {})).toBe(true);
+    expect(
+      sameFilter(
+        { extensions: ["png", "jpg"] },
+        { extensions: ["jpg", "png"] },
+      ),
+    ).toBe(true);
+    expect(sameFilter({ name: "a" }, { name: "b" })).toBe(false);
+    expect(sameFilter({ minSize: 0 }, {})).toBe(false);
+  });
+
+  it("sends the filter to the list, ids and position commands only when it keeps some images out", async () => {
+    invokeMock.mockResolvedValue([]);
+    await listImages({ filter: {} });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: undefined,
+      offset: undefined,
+      limit: undefined,
+      similarityDistance: undefined,
+      filter: undefined,
+    });
+    await listImages({
+      filter: { dateTaken: "any", name: "", extensions: [] },
+    });
+    expect(invokeMock.mock.lastCall?.[1]).toHaveProperty("filter", undefined);
+
+    const filter = { minSize: 1024, extensions: ["jpg"] };
+    await listImages({ sort: "dateTaken", offset: 5, limit: 10, filter });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: "dateTaken",
+      offset: 5,
+      limit: 10,
+      similarityDistance: undefined,
+      filter,
+    });
+    await listImageIds({ sort: "path", offset: 0, limit: 7, filter });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_ids", {
+      sort: "path",
+      offset: 0,
+      limit: 7,
+      similarityDistance: undefined,
+      filter,
+    });
+    invokeMock.mockResolvedValue(3);
+    await getImagePosition(9, { sort: "cluster", filter });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_position", {
+      id: 9,
+      sort: "cluster",
+      similarityDistance: undefined,
+      filter,
+    });
+  });
+
+  it("sends the filter and the distance together for the similarity sort", async () => {
+    invokeMock.mockResolvedValue([]);
+    const filter = { name: "IMG*" };
+    await listImages({ sort: "similarity", similarityDistance: 2, filter });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: "similarity",
+      offset: undefined,
+      limit: undefined,
+      similarityDistance: 2,
+      filter,
+    });
+    await listImageIds({ sort: "similarity", similarityDistance: 10, filter });
+    expect(invokeMock.mock.lastCall?.[1]).toMatchObject({
+      similarityDistance: 10,
+      filter,
+    });
+    invokeMock.mockResolvedValue(null);
+    await getImagePosition(1, {
+      sort: "similarity",
+      similarityDistance: 5,
+      filter,
+    });
+    expect(invokeMock.mock.lastCall?.[1]).toMatchObject({
+      similarityDistance: 5,
+      filter,
+    });
+  });
+
+  it("sends a normalised filter: no 'any', no empty name, sorted extensions", async () => {
+    invokeMock.mockResolvedValue([]);
+    await listImages({
+      filter: {
+        dateTaken: "any",
+        name: "",
+        extensions: ["png", "jpg"],
+        minSize: 5,
+      },
+    });
+    expect(invokeMock.mock.lastCall?.[1]).toHaveProperty("filter", {
+      minSize: 5,
+      extensions: ["jpg", "png"],
+    });
+  });
+
+  it("getLibraryStats sends the filter as the only argument, and nothing without one", async () => {
+    invokeMock.mockResolvedValue({
+      total: 3,
+      failed: 0,
+      hashed: 3,
+      libraryTotal: 10,
+    });
+    await getLibraryStats();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_stats", undefined);
+    await getLibraryStats({});
+    expect(invokeMock).toHaveBeenLastCalledWith("library_stats", undefined);
+    await getLibraryStats({ dateTaken: "any" });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_stats", undefined);
+    const stats = await getLibraryStats({ dateTaken: "present" });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_stats", {
+      filter: { dateTaken: "present" },
+    });
+    expect(stats.libraryTotal).toBe(10);
+  });
+
+  it("listExtensions calls library_extensions without arguments", async () => {
+    invokeMock.mockResolvedValue([
+      { extension: "jpg", count: 4 },
+      { extension: "png", count: 1 },
+    ]);
+    expect(await listExtensions()).toEqual([
+      { extension: "jpg", count: 4 },
+      { extension: "png", count: 1 },
+    ]);
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "library_extensions",
+      undefined,
+    );
+  });
+
+  it("throws a failing filtered read as an AppFailure carrying the code", async () => {
+    invokeMock.mockRejectedValue(backendError("invalid_argument", "minSize"));
+    await expect(listImages({ filter: { minSize: -1 } })).rejects.toMatchObject(
+      {
+        code: "invalid_argument",
+      },
+    );
+    await expect(getLibraryStats({ minSize: -1 })).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+    await expect(listExtensions()).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
   });
 });
