@@ -319,6 +319,66 @@ describe("sort change", () => {
   });
 });
 
+describe("filter change", () => {
+  it("sends no filter until one is set", () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    expect(requests[0].request.filter).toBeUndefined();
+    expect(pages.filter).toEqual({});
+  });
+
+  it("drops everything and loads the window again with the filter", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    requests.forEach((r) => r.resolve());
+    await flush();
+    expect(pages.get(0)).toBeDefined();
+    const versionBefore = pages.version;
+
+    pages.setFilter({ minSize: 10 });
+
+    expect(pages.get(0)).toBeUndefined();
+    expect(pages.cachedPageCount).toBe(0);
+    expect(pages.version).toBeGreaterThan(versionBefore);
+    expect(requests.slice(2).map((r) => r.request.filter)).toEqual([
+      { minSize: 10 },
+      { minSize: 10 },
+    ]);
+  });
+
+  it("ignores the answer of a request made before the filter changed", async () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    pages.setFilter({ name: "IMG*" });
+    // The two requests of the old filter answer after the change.
+    requests[0].resolve([record(77)]);
+    requests[1].resolve([record(78)]);
+    await flush();
+    expect(pages.get(0)).toBeUndefined();
+    requests[2].resolve();
+    await flush();
+    expect(pages.get(0)?.id).toBe(0);
+  });
+
+  it("does nothing for a filter that keeps the same images", () => {
+    const { pages, fetchPage } = setup(1000);
+    pages.setWindow(0, 50);
+    pages.setFilter({ minSize: 10 });
+    const calls = fetchPage.mock.calls.length;
+    pages.setFilter({ minSize: 10, dateTaken: "any", extensions: [] });
+    expect(fetchPage.mock.calls.length).toBe(calls);
+    expect(pages.filter).toEqual({ minSize: 10 });
+  });
+
+  it("an empty filter after a filter goes back to requests without one", () => {
+    const { pages, requests } = setup(1000);
+    pages.setWindow(0, 50);
+    pages.setFilter({ minSize: 10 });
+    pages.setFilter({});
+    expect(requests.at(-1)!.request.filter).toBeUndefined();
+  });
+});
+
 describe("similarity distance", () => {
   it("is given to every request (listImages only sends it for the similarity sort)", () => {
     const { pages, requests } = setup(1000);
@@ -740,6 +800,21 @@ describe("default fetcher", () => {
     });
     expect(pages.get(4)?.id).toBe(4);
     expect(pages.get(5)).toBeUndefined();
+  });
+
+  it("sends the filter, and nothing when there is none", async () => {
+    routeInvoke(invokeMock, { library_list: () => [record(0)] });
+    const pages = new ImagePages({ pageSize: 300 });
+    pages.setTotal(1);
+    pages.setFilter({ extensions: ["png", "jpg"], name: "a*" });
+    pages.setWindow(0, 1);
+    await flush();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_list", {
+      sort: "path",
+      offset: 0,
+      limit: 300,
+      filter: { name: "a*", extensions: ["jpg", "png"] },
+    });
   });
 
   it("sends the distance with the similarity sort only", async () => {

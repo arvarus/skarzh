@@ -1,7 +1,10 @@
 /* eslint-disable svelte/prefer-svelte-reactivity -- the maps and sets are internal bookkeeping: readers depend on `version`, not on them */
 import {
   DEFAULT_MAX_DISTANCE,
+  isEmptyFilter,
   listImages,
+  sameFilter,
+  type ImageFilter,
   type ImageRecord,
   type ImageSort,
 } from "./library";
@@ -9,13 +12,15 @@ import { toAppError, type AppError } from "./session";
 
 /**
  * One request of {@link ImagePages}: `limit` images after the first `offset`, in `sort` order.
- * `similarityDistance` is only set for the `similarity` sort.
+ * `similarityDistance` is only set for the `similarity` sort, `filter` is the applied filter
+ * (`offset` and `limit` count the images that pass it).
  */
 export interface PageRequest {
   sort: ImageSort;
   offset: number;
   limit: number;
   similarityDistance?: number;
+  filter?: ImageFilter;
 }
 
 export type PageFetcher = (request: PageRequest) => Promise<ImageRecord[]>;
@@ -64,7 +69,8 @@ const defaultFetchPage: PageFetcher = (request) => listImages(request);
  *   window).
  * - `invalidate()` (the library grew) keeps the pages it has and serves them until the fresh ones
  *   arrive, so the visible cells do not flash. `setSort`, `setSimilarityDistance` (while the
- *   sort is `similarity`) and `reset` drop everything; the answers still in flight are ignored.
+ *   sort is `similarity`), `setFilter` and `reset` drop everything; the answers still in flight
+ *   are ignored.
  * - A page can come back shorter than asked while the library changes (the `similarity` order is
  *   up to a second old and skips the images that vanished since). It is stored as it is: the
  *   missing cells stay empty, nothing is requested again by itself (no loop), and the next
@@ -82,7 +88,9 @@ export class ImagePages {
   sort = $state<ImageSort>("path");
   /** Largest Hamming distance of a group of the `similarity` sort (ignored by the other sorts). */
   similarityDistance = $state(DEFAULT_MAX_DISTANCE);
-  /** Number of images in the library: the size of the grid. */
+  /** The filter the pages are of (empty: every image); changing it with `setFilter` starts from scratch. */
+  filter = $state.raw<ImageFilter>({});
+  /** Number of images of the order shown (the filtered library): the size of the grid. */
   total = $state(0);
   /** Changes whenever the records changed: reading it makes `get` reactive. */
   version = $state(0);
@@ -245,6 +253,17 @@ export class ImagePages {
     if (this.sort === "similarity") this.reset();
   }
 
+  /**
+   * Changes which images the pages are of: everything loaded is dropped and the window is loaded
+   * again (with the size the grid still has until `setTotal` brings the new one). An equivalent
+   * filter does nothing.
+   */
+  setFilter(filter: ImageFilter): void {
+    if (sameFilter(filter, this.filter)) return;
+    this.filter = filter;
+    this.reset();
+  }
+
   /** Drops the pages and ignores every request in flight. */
   reset(): void {
     this.#epoch++;
@@ -314,6 +333,7 @@ export class ImagePages {
       offset: page * this.pageSize,
       limit: this.pageSize,
       similarityDistance: this.similarityDistance,
+      filter: isEmptyFilter(this.filter) ? undefined : this.filter,
     };
     // A fetcher that throws synchronously is a failed request like any other.
     let result: Promise<ImageRecord[]>;

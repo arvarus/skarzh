@@ -19,6 +19,7 @@
   import DeleteActions from "./DeleteActions.svelte";
   import DeleteNotice from "./DeleteNotice.svelte";
   import ErrorAlert from "./ErrorAlert.svelte";
+  import FilterBar from "./FilterBar.svelte";
   import Filmstrip from "./Filmstrip.svelte";
   import IdenticalImages from "./IdenticalImages.svelte";
   import ImageStage from "./ImageStage.svelte";
@@ -45,6 +46,9 @@
   let grid = $state<ThumbnailGrid | null>();
   let filmstrip = $state<Filmstrip | null>();
   let heading = $state<HTMLElement>();
+  let filterBar = $state<FilterBar | null>();
+  /** Whether the fields of the filter bar are shown (the screen's own state, not the filter's). */
+  let filterExpanded = $state(false);
   let imageDisplay = $state<HTMLElement>();
 
   /** Gives the keyboard to the images: the grid, or the strip in the image display. */
@@ -144,6 +148,13 @@
   // its own Escape: it closes alone and leaves the panel open.
   function onwindowkeydown(event: KeyboardEvent): void {
     if (event.defaultPrevented) return;
+    // The filter bar is typed in: its keys (Escape included) are its own, never the library's.
+    if (
+      event.target instanceof Element &&
+      event.target.closest("[data-filter-bar]")
+    ) {
+      return;
+    }
     if (view.displayMode === "image") {
       stepFromImage(event);
       return;
@@ -207,6 +218,32 @@
   } as const;
 
   const total = $derived(view.total);
+
+  /** The filter bar is there while the library has images, or while a filter is to be cleared. */
+  const showFilterBar = $derived(
+    view.libraryTotal > 0 || view.filterActive || view.filterForm.dirty,
+  );
+
+  /** What the live region says of the count: only a value that settled, once a filter was used. */
+  const countAnnouncement = $derived.by(() => {
+    const counts = view.settledCounts;
+    if (!view.filterUsed || counts === null) return "";
+    if (!counts.filtered) {
+      return tn("library.filter.announce.all", counts.libraryTotal);
+    }
+    if (counts.total === 0) return t("library.filter.announce.none");
+    return tn("library.filter.announce.some", counts.total, {
+      libraryTotal: counts.libraryTotal,
+    });
+  });
+
+  // "Clear filters" of the no-match message: the button goes with the message, the keyboard goes
+  // to the bar (the filter bar does the same for its own button).
+  async function clearFilterFromMessage(): Promise<void> {
+    view.clearFilter();
+    await tick();
+    filterBar?.focus();
+  }
   const ended = $derived(
     scan.kind === "finished" ||
       scan.kind === "cancelled" ||
@@ -268,7 +305,18 @@
       <h1 tabindex="-1" use:focusOnMount bind:this={heading}>
         {t("library.title")}
       </h1>
-      <span class="count muted">{tn("library.count", total)}</span>
+      <span class="count muted">
+        {#if view.filterActive}
+          {tn("library.count.filtered", total, {
+            libraryTotal: view.libraryTotal,
+          })}
+        {:else}
+          {tn("library.count", total)}
+        {/if}
+      </span>
+      <div class="visually-hidden" role="status" aria-live="polite">
+        {countAnnouncement}
+      </div>
       <div class="sorting">
         <div class="modes" role="group" aria-label={t("library.display.label")}>
           {#each DISPLAY_MODES as mode (mode)}
@@ -317,6 +365,19 @@
         {/if}
       </div>
     </div>
+
+    {#if showFilterBar}
+      <FilterBar
+        bind:this={filterBar}
+        bind:expanded={filterExpanded}
+        form={view.filterForm}
+        extensions={view.extensions}
+        extensionsFailed={view.extensionsError !== null}
+        criteria={view.filterCriteria}
+        canClear={view.filterActive || view.filterForm.dirty}
+        onClear={() => view.clearFilter()}
+      />
+    {/if}
 
     <ScanHeader
       {scan}
@@ -435,6 +496,14 @@
           {/if}
         </PreviewPanel>
       {/if}
+    </div>
+  {:else if view.noMatch}
+    <div class="empty">
+      <h2>{t("library.filter.empty.title")}</h2>
+      <p class="muted">{t("library.filter.empty.hint")}</p>
+      <button type="button" onclick={() => void clearFilterFromMessage()}>
+        {t("library.filter.clear")}
+      </button>
     </div>
   {:else if ended && scan.kind !== "failed"}
     <div class="empty" role="status">

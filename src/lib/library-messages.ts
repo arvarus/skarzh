@@ -1,6 +1,7 @@
 import { t, type SimpleKey } from "#lib/i18n/index.ts";
 import { errorMessageKey } from "./errors";
 import type { ImageRecord, ScanWarning } from "./library";
+import type { FilterErrorCode } from "./library-filter.svelte";
 import type { AppError } from "./session";
 
 /**
@@ -99,3 +100,15 @@ export function clusterOf(
     ? { id: record.clusterId, name: record.clusterName }
     : null;
 }
+
+/** Message key of each way a field of the filter can be wrong. */
+export const FILTER_ERROR_KEYS: Record<FilterErrorCode, SimpleKey> = {
+  date: "library.filter.error.date",
+  dateIncomplete: "library.filter.error.dateIncomplete",
+  dateOrder: "library.filter.error.dateOrder",
+  size: "library.filter.error.size",
+  sizeOrder: "library.filter.error.sizeOrder",
+  nameTooLong: "library.filter.error.nameTooLong",
+  nameControl: "library.filter.error.nameControl",
+  tooManyExtensions: "library.filter.error.tooManyExtensions",
+};

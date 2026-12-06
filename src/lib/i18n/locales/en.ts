@@ -138,6 +138,70 @@ export const en = {
   "library.empty.failed": "There is nothing to show yet.",
   "library.statsError": "The number of images could not be read.",
   "library.pagesError": "Some images could not be loaded.",
+  "library.count.filtered": {
+    one: "{count} of {libraryTotal} images",
+    other: "{count} of {libraryTotal} images",
+  },
+
+  // Library screen: the filter bar
+  "library.filter.region": "Filters",
+  "library.filter.toggle": "Filters",
+  "library.filter.toggle.active": {
+    one: "Filters ({count} active)",
+    other: "Filters ({count} active)",
+  },
+  "library.filter.clear": "Clear filters",
+  "library.filter.pending":
+    "Some fields are not valid. The filters are not applied until they are corrected.",
+  "library.filter.date.legend": "Date taken",
+  "library.filter.date.any": "All images",
+  "library.filter.date.present": "With a date",
+  "library.filter.date.absent": "Without a date",
+  "library.filter.date.from": "From",
+  "library.filter.date.to": "To",
+  "library.filter.date.hint":
+    "A date range keeps only the images that have a date taken, both days included.",
+  "library.filter.date.absentHint":
+    "The date range is ignored while “Without a date” is chosen.",
+  "library.filter.size.legend": "File size",
+  "library.filter.size.min": "At least",
+  "library.filter.size.max": "At most",
+  "library.filter.size.unit.min": "Unit of the minimum size",
+  "library.filter.size.unit.max": "Unit of the maximum size",
+  "library.filter.size.hint":
+    "1 KB is 1,024 bytes, like the sizes shown elsewhere. Leave a field empty for no limit.",
+  "library.filter.name.label": "File name",
+  "library.filter.name.hint":
+    "Use * for any characters and ? for one character, for example IMG*WA*jpg. The whole name counts, extension included, and the case does not matter.",
+  "library.filter.extensions.legend": "Extension",
+  "library.filter.extensions.option": ".{extension} ({count})",
+  "library.filter.extensions.gone": ".{extension} (no image left)",
+  "library.filter.extensions.none": "No extension to choose from yet.",
+  "library.filter.extensions.error":
+    "The list of extensions could not be read.",
+  "library.filter.error.date": "Enter a real date.",
+  "library.filter.error.dateIncomplete":
+    "Finish the date (day, month and year).",
+  "library.filter.error.dateOrder": "The end date is before the start date.",
+  "library.filter.error.size": "Enter a number, for example 1.5.",
+  "library.filter.error.sizeOrder": "The maximum is smaller than the minimum.",
+  "library.filter.error.nameTooLong":
+    "The pattern is too long (255 characters at most).",
+  "library.filter.error.nameControl":
+    "The pattern cannot contain control characters.",
+  "library.filter.error.tooManyExtensions": "Choose 64 extensions at most.",
+  "library.filter.announce.all": {
+    one: "Showing the {count} image of the library",
+    other: "Showing all {count} images of the library",
+  },
+  "library.filter.announce.some": {
+    one: "Showing {count} of {libraryTotal} images",
+    other: "Showing {count} of {libraryTotal} images",
+  },
+  "library.filter.announce.none": "No image matches the filters.",
+  "library.filter.empty.title": "No image matches the filters",
+  "library.filter.empty.hint":
+    "Change the filters, or clear them to see the images again.",
 
   // Scan progress and result
   "scan.checking": "Checking the library…",

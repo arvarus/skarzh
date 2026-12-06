@@ -8,6 +8,7 @@ import {
 import { ImagePreview, type ImagePreviewOptions } from "./image-preview.svelte";
 import { ImageSelection, type SelectedImages } from "./image-selection.svelte";
 import { ImageViewer, type ImageViewerOptions } from "./image-viewer.svelte";
+import { countCriteria, FilterForm } from "./library-filter.svelte";
 import {
   createCluster,
   DEFAULT_SIMILARITY_LEVEL,
@@ -17,6 +18,8 @@ import {
   getImage,
   getImagePosition,
   getLibraryStats,
+  isEmptyFilter,
+  listExtensions,
   listImageIds,
   MAX_CLUSTER_IMAGES,
   MAX_DELETED_IMAGES,
@@ -24,12 +27,16 @@ import {
   MAX_REMOVED_IMAGES,
   removeImages,
   renameCluster,
+  normaliseFilter,
   restoreRemoval,
+  sameFilter,
   SIMILARITY_DISTANCES,
   SIMILARITY_LEVELS,
   type Cluster,
   type ClusterMembers,
   type DeleteResult,
+  type ExtensionCount,
+  type ImageFilter,
   type ImageRecord,
   type ImageRef,
   type ImageSort,
@@ -102,6 +109,8 @@ export interface LibraryViewOptions {
   viewer?: ImageViewerOptions;
   /** Minimum time between two readings of the number of images while a scan runs. */
   statsRefreshMs?: number;
+  /** The pause after the last keystroke of a filter text field before it is applied. */
+  filterDebounceMs?: number;
   /** How the screen starts: the grid unless told otherwise. */
   displayMode?: DisplayMode;
   /** Called with the new mode whenever `setDisplayMode` changes it (to remember it). */
@@ -123,6 +132,20 @@ function isCompleteCluster(id: number, found: ClusterMembers): boolean {
     seen.add(image.id);
   }
   return true;
+}
+
+/** Whether two lists of extensions are the same (so an unchanged answer redraws nothing). */
+function sameExtensions(
+  a: readonly ExtensionCount[],
+  b: readonly ExtensionCount[],
+): boolean {
+  return (
+    a.length === b.length &&
+    a.every(
+      (one, i) =>
+        one.extension === b[i]!.extension && one.count === b[i]!.count,
+    )
+  );
 }
 
 /** What a selection keeps of an image. */
@@ -241,6 +264,19 @@ function refOf(record: ImageRecord): ImageRef {
  * The order is the sort and, for the `similarity` sort, its level (strict, standard or wide); the
  * level is kept for the life of the screen. Changing the sort, or the level while the sort is
  * `similarity`, drops the pages, the selection and the scroll position.
+ *
+ * **Filter** (`filter`, `filterForm`, `setFilter`, `clearFilter`): which images of the library
+ * the screen is about, by date taken, size, file name and extension. It lives for the screen only
+ * and is never stored. `filterForm` holds what the user types (debounced, validated: an invalid
+ * form applies nothing, the last valid filter stays) and calls `setFilter` with a filter the
+ * backend takes. A new filter behaves like a change of sort: the pages, the selection (and so the
+ * full screen view) are dropped and `generation` goes up, then the number of images is read
+ * under it. Everything that asks the backend for the order sends the filter: the pages, the
+ * ranges of ids (Shift+click, Ctrl+A, the prune), the position lookups and the stats, so the
+ * order, `total` (the images that pass) and `libraryTotal` (the whole library, "N of M") agree;
+ * selecting, clustering, removing and moving to the Recycle Bin work on the images shown.
+ * `extensions` is the list of the library's extensions (the checkboxes), read when the screen
+ * opens and again whenever the library is read again after a change.
  */
 export class LibraryView {
   readonly scan: ScanState;
@@ -266,6 +302,27 @@ export class LibraryView {
 
   /** Level of the `similarity` sort; only used while that sort is active. */
   similarityLevel = $state<SimilarityLevel>(DEFAULT_SIMILARITY_LEVEL);
+
+  /** What the user types in the filter bar; it applies itself to the library (`setFilter`). */
+  readonly filterForm: FilterForm;
+  /** The extensions of the library with their number of images, for the filter's checkboxes. */
+  extensions = $state.raw<readonly ExtensionCount[]>([]);
+  /** The last list of the extensions could not be read (the previous list is kept). */
+  extensionsError = $state.raw<AppError | null>(null);
+  /** The filter was changed at least once on this screen (the count is announced from then on). */
+  filterUsed = $state(false);
+  /**
+   * The counts the live region of the filter says: what the library last said when no scan ran
+   * (or right after the filter changed), so the progress of a scan does not make it talk.
+   */
+  settledCounts = $state.raw<{
+    total: number;
+    libraryTotal: number;
+    /** The count was read under a filter that keeps some images out. */
+    filtered: boolean;
+  } | null>(null);
+  /** Readings of the extensions are numbered so that a late answer cannot override a newer one. */
+  #extensionsRequest = 0;
 
   /** Changes at every move of the focus made by an action: the grid scrolls to it then. */
   revealKey = $state(0);
@@ -363,6 +420,10 @@ export class LibraryView {
     this.displayMode = options.displayMode ?? DEFAULT_DISPLAY_MODE;
     this.#onDisplayModeChange = options.onDisplayModeChange;
     this.pages = new ImagePages(options.pages);
+    this.filterForm = new FilterForm({
+      onApply: (filter) => this.setFilter(filter),
+      debounceMs: options.filterDebounceMs,
+    });
     this.preview = new ImagePreview(options.preview);
     this.identical = new IdenticalImages(options.identical);
     this.viewer = new ImageViewer(
@@ -388,8 +449,42 @@ export class LibraryView {
     );
   }
 
+  /** The images of the order shown: those of the library that pass the filter. */
   get total(): number {
     return this.stats?.total ?? 0;
+  }
+
+  /** The images of the whole library, whatever the filter (the total again before it is known). */
+  get libraryTotal(): number {
+    return this.stats?.libraryTotal ?? this.total;
+  }
+
+  /** The filter in force (empty: every image); change it with `filterForm` or `setFilter`. */
+  get filter(): ImageFilter {
+    return this.pages.filter;
+  }
+
+  /** Whether the filter keeps some images out. */
+  get filterActive(): boolean {
+    return !isEmptyFilter(this.pages.filter);
+  }
+
+  /** How many of the four criteria (date, size, name, extension) the filter in force uses. */
+  get filterCriteria(): number {
+    return countCriteria(this.pages.filter);
+  }
+
+  /**
+   * The filter keeps nothing while the library has images: the screen says "no image matches"
+   * (and not "the library is empty"), with a way to clear the filter.
+   */
+  get noMatch(): boolean {
+    return (
+      this.filterActive &&
+      this.stats !== null &&
+      this.total === 0 &&
+      this.libraryTotal > 0
+    );
   }
 
   get sort(): ImageSort {
@@ -619,9 +714,26 @@ export class LibraryView {
         this.clusterError = { code: "internal_error", message: "" };
         return false;
       }
-      this.#selection.replace(found.images);
+      // Under a filter only the images shown can be selected: the cluster's images that pass it
+      // (the whole order is read, checked like any range, to tell which).
+      let images = found.images;
+      if (this.filterActive) {
+        if (this.total === 0) return false;
+        const read = await this.#readReliably(op, 0, this.total - 1);
+        if (this.#destroyed || read.status === "stale") return false;
+        if (read.status === "unreliable") {
+          this.clusterError = { code: "internal_error", message: "" };
+          return false;
+        }
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, not state
+        const shown = new Set(read.images.map((image) => image.id));
+        images = found.images.filter((image) => shown.has(image.id));
+        if (images.length === 0) return false;
+      }
+      this.#selection.replace(images);
       this.#reconcile();
-      this.#wholeCluster = found.cluster;
+      this.#wholeCluster =
+        images.length === found.images.length ? found.cluster : null;
       return true;
     });
   }
@@ -1043,6 +1155,7 @@ export class LibraryView {
   /** Reads the number of images already indexed, then follows (or starts) the scan. */
   async open(): Promise<void> {
     // The grid shows what a previous run indexed while this one is checked or running.
+    // The first count also reads the extensions (the library went from nothing to something).
     const stats = this.refreshStats(false);
     await this.scan.attach();
     await stats;
@@ -1051,6 +1164,7 @@ export class LibraryView {
   /** Stops listening and timers. The screen calls it when it goes away. */
   destroy(): void {
     this.#destroyed = true;
+    this.filterForm.destroy();
     this.#refreshStatsThrottled.cancel();
     this.scan.destroy();
     this.preview.destroy();
@@ -1062,15 +1176,27 @@ export class LibraryView {
    * Reads the number of images. The loaded pages are refreshed when it changed, or when `force`
    * is set (the end of a scan can change rows without changing the count).
    */
-  async refreshStats(force: boolean): Promise<void> {
+  async refreshStats(force: boolean, filterChanged = false): Promise<void> {
     const request = ++this.#statsRequest;
+    // The count is read under the filter in force now; one that changes meanwhile numbers a newer
+    // request, which makes this answer stale.
+    const filter = this.pages.filter;
     try {
-      const stats = await getLibraryStats();
+      const stats = await getLibraryStats(filter);
       if (this.#destroyed || request !== this.#statsRequest) return;
       const before = this.total;
+      const libraryBefore = this.libraryTotal;
       const changed = stats.total !== before;
       this.stats = stats;
       this.statsError = null;
+      // The live region only hears of a count that settled: not the progress of a scan.
+      if (filterChanged || !this.scan.running) {
+        this.settledCounts = {
+          total: stats.total,
+          libraryTotal: this.libraryTotal,
+          filtered: !isEmptyFilter(filter),
+        };
+      }
       this.pages.setTotal(stats.total);
       this.#syncFocus();
       if (stats.total === 0) {
@@ -1082,8 +1208,16 @@ export class LibraryView {
       ) {
         this.#dropFocus();
       }
+      // The extensions the library has change with the library, not with the filter.
+      if (
+        !filterChanged &&
+        (changed || force || this.libraryTotal !== libraryBefore)
+      ) {
+        void this.refreshExtensions();
+      }
       if (changed || force) {
-        this.pages.invalidate();
+        // After a change of filter the pages were just dropped: they are already asked for.
+        if (!filterChanged) this.pages.invalidate();
         this.#forgetClusters();
         this.#wantLookup();
         // The copies of the selected image may have come or gone, or just been hashed.
@@ -1129,6 +1263,47 @@ export class LibraryView {
       this.clearSelection();
       this.#reselectAt = null;
       this.generation++;
+    }
+  }
+
+  /**
+   * Changes which images the screen is about, like a change of sort: the loaded pages, the
+   * selection (so the full screen view too) and the scroll position are dropped, then the number
+   * of images is read under the new filter. `filter` is what the backend takes (the form of
+   * `filterForm` builds it: use that for anything the user types); a filter that keeps the same
+   * images as the one in force does nothing.
+   */
+  setFilter(filter: ImageFilter): void {
+    const next = normaliseFilter(filter) ?? {};
+    if (sameFilter(next, this.pages.filter)) return;
+    this.filterUsed = true;
+    this.pages.setFilter(next);
+    this.clearSelection();
+    // A new set of images starts again from its first image.
+    this.#reselectAt = null;
+    this.generation++;
+    void this.refreshStats(false, true);
+  }
+
+  /** Empties the filter form and applies the empty filter at once (the "Clear filters" buttons). */
+  clearFilter(): void {
+    this.filterForm.reset();
+  }
+
+  /**
+   * Reads the extensions of the library again (the checkboxes of the filter). A failure keeps the
+   * list it had and is kept in `extensionsError`; the next refresh of the library asks again.
+   */
+  async refreshExtensions(): Promise<void> {
+    const request = ++this.#extensionsRequest;
+    try {
+      const found = await listExtensions();
+      if (this.#destroyed || request !== this.#extensionsRequest) return;
+      this.extensionsError = null;
+      if (!sameExtensions(this.extensions, found)) this.extensions = found;
+    } catch (error) {
+      if (this.#destroyed || request !== this.#extensionsRequest) return;
+      this.extensionsError = toAppError(error);
     }
   }
 
@@ -1445,6 +1620,7 @@ export class LibraryView {
   ): Promise<RangeRead> {
     const sort = this.pages.sort;
     const similarityDistance = this.pages.similarityDistance;
+    const filter = this.pages.filter;
     const total = this.total;
     const images: ImageRef[] = [];
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, not state
@@ -1457,6 +1633,7 @@ export class LibraryView {
         offset,
         limit,
         similarityDistance,
+        filter,
       });
       if (this.#destroyed || op !== this.#op) return { status: "stale" };
       blocks++;
@@ -1467,9 +1644,11 @@ export class LibraryView {
         images.push(image);
       }
     }
-    if (this.total !== total) return { status: "unreliable" };
+    if (this.total !== total || this.pages.filter !== filter) {
+      return { status: "unreliable" };
+    }
     if (blocks > 1) {
-      const stats = await getLibraryStats();
+      const stats = await getLibraryStats(filter);
       if (this.#destroyed || op !== this.#op) return { status: "stale" };
       if (stats.total !== total) return { status: "unreliable" };
     }
@@ -1645,6 +1824,7 @@ export class LibraryView {
       const position = await getImagePosition(id, {
         sort: this.pages.sort,
         similarityDistance: this.pages.similarityDistance,
+        filter: this.pages.filter,
       });
       if (stale()) return;
       if (position !== null) {
