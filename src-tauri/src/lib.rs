@@ -109,6 +109,7 @@ pub fn run() {
             library_commands::scan_cancel,
             library_commands::scan_status,
             library_commands::library_stats,
+            library_commands::library_extensions,
             library_commands::library_list,
             library_commands::library_get,
             library_commands::library_position,

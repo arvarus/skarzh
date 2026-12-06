@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rusqlite::Connection;
 
 use super::*;
-use crate::library::index::{ImageData, SCHEMA_VERSION, SortKey, index_path};
+use crate::library::index::{CheckedFilter, ImageData, SCHEMA_VERSION, SortKey, index_path};
 use crate::library::pipeline::Options;
 use crate::library::testutil::{blob_image, write_jpeg};
 use crate::library::{CancelToken, cluster, query, run_in_dirs};
@@ -208,7 +208,10 @@ fn the_queries_see_the_removal() {
     let thumbnails = fixture.thumbnails();
     // a, b and c are the same picture: one group of three.
     assert_eq!(query::duplicate_groups(&cache, None).unwrap().len(), 1);
-    assert_eq!(query::stats(&cache).unwrap().total, 4);
+    assert_eq!(
+        query::stats(&cache, &CheckedFilter::none()).unwrap().total,
+        4
+    );
 
     let (a, b, c, other) = (
         fixture.id_of("a.jpg"),
@@ -217,7 +220,7 @@ fn the_queries_see_the_removal() {
         fixture.id_of("other.jpg"),
     );
     remove(&cache, &[b, other]).unwrap();
-    let stats = query::stats(&cache).unwrap();
+    let stats = query::stats(&cache, &CheckedFilter::none()).unwrap();
     assert_eq!((stats.total, stats.failed, stats.hashed), (2, 0, 2));
     let mut group = query::duplicate_groups(&cache, None).unwrap();
     assert_eq!(group.len(), 1);
@@ -226,16 +229,28 @@ fn the_queries_see_the_removal() {
     assert!(query::get(&cache, &thumbnails, b).unwrap().is_none());
     assert!(query::get(&cache, &thumbnails, a).unwrap().is_some());
     assert_eq!(
-        query::list(&cache, &thumbnails, SortKey::Path, 0, 10)
+        query::list(
+            &cache,
+            &thumbnails,
+            SortKey::Path,
+            &CheckedFilter::none(),
+            0,
+            10
+        )
+        .unwrap()
+        .len(),
+        2
+    );
+    assert_eq!(
+        query::ids(&cache, SortKey::Cluster, &CheckedFilter::none(), 0, 10)
             .unwrap()
             .len(),
         2
     );
     assert_eq!(
-        query::ids(&cache, SortKey::Cluster, 0, 10).unwrap().len(),
-        2
+        query::position(&cache, SortKey::Path, &CheckedFilter::none(), b).unwrap(),
+        None
     );
-    assert_eq!(query::position(&cache, SortKey::Path, b).unwrap(), None);
 
     // Removing one more of the group leaves no duplicates.
     remove(&cache, &[a]).unwrap();
@@ -587,11 +602,16 @@ fn an_index_of_schema_2_reads_as_empty_until_a_scan_migrates_it_without_losing_a
     );
     assert_eq!(code(remove(&fixture.cache(), &[1])), "image_not_found");
     assert_eq!(restore(&fixture.cache(), 1).unwrap().restored, 0);
-    assert_eq!(query::stats(&fixture.cache()).unwrap().total, 0);
+    assert_eq!(
+        query::stats(&fixture.cache(), &CheckedFilter::none())
+            .unwrap()
+            .total,
+        0
+    );
 
     let store = fixture.store();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
     let records = store.list(SortKey::Cluster, 0, 10).unwrap();
     assert_eq!(records.len(), 2);
     assert!(

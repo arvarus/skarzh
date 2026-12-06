@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::SessionState;
 use crate::library::cluster::{self, ClusterError, ClusterMembers};
 use crate::library::deletion::{self, Deleted, DeletionError};
-use crate::library::index::ClusterInfo;
+use crate::library::index::{ClusterInfo, ExtensionCount, ImageFilter, Stats};
 use crate::library::job::{
     EventSink, JobError, LibraryJob, RESET_TIMEOUT, ScanEvent, ScanRequest, ScanStatus,
 };
@@ -32,7 +32,7 @@ use crate::library::query::{self, IdenticalImage, ImageRef, ImageView, QueryErro
 use crate::library::recycle_bin::{RecycleBin, Trash};
 use crate::library::removal::{self, RemovalError, Removed, Restored};
 use crate::library::similarity;
-use crate::library::{Counts, LibraryError, Options};
+use crate::library::{LibraryError, Options};
 use crate::session::{ErrorContext, Session, SessionConfig, SessionError, serialize_error};
 
 pub const PROGRESS_EVENT: &str = "scan://progress";
@@ -171,14 +171,32 @@ pub fn reset_session(
     Ok(result?)
 }
 
-pub fn stats_in(job: &LibraryJob, dirs: &Dirs) -> Result<Counts, CommandError> {
+/// The counts of the images that pass `filter` and the size of the whole library (see [`Stats`]);
+/// `invalid_argument` for a filter that is not valid.
+pub fn stats_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    filter: Option<&ImageFilter>,
+) -> Result<Stats, CommandError> {
+    let filter = query::parse_filter(filter)?;
     let _access = job.read_access();
-    Ok(query::stats(&dirs.cache)?)
+    Ok(query::stats(&dirs.cache, &filter)?)
+}
+
+/// The extensions of the visible images with their number of images (see [`query::extensions`]),
+/// by extension: what the front end offers as checkboxes of the filter. Holds the read side of the
+/// gate for the whole read, like [`stats_in`]; always the whole library.
+pub fn extensions_in(job: &LibraryJob, dirs: &Dirs) -> Result<Vec<ExtensionCount>, CommandError> {
+    let _access = job.read_access();
+    Ok(query::extensions(&dirs.cache)?)
 }
 
 /// A page of images. `similarity_distance` (0 to 64, default 5, `invalid_argument` otherwise) is
 /// only read for [`Sort::Similarity`], which takes the gate itself (see
-/// [`similarity::list_page`]); the other sorts hold it for the whole read.
+/// [`similarity::list_page`]); the other sorts hold it for the whole read. `filter` keeps only the
+/// images that pass it (`invalid_argument` when it is not valid): `offset` and `limit` are
+/// positions of the filtered order, for every sort (the similarity order is still made for the
+/// whole library, and cut, so its page can be shorter than `limit` while a scan runs).
 pub fn list_in(
     job: &LibraryJob,
     dirs: &Dirs,
@@ -186,7 +204,9 @@ pub fn list_in(
     offset: u64,
     limit: u64,
     similarity_distance: Option<i64>,
+    filter: Option<&ImageFilter>,
 ) -> Result<Vec<ImageView>, CommandError> {
+    let filter = query::parse_filter(filter)?;
     let Some(key) = sort.sql_key() else {
         let distance = query::parse_distance("similarityDistance", similarity_distance)?;
         return Ok(similarity::list_page(
@@ -194,6 +214,7 @@ pub fn list_in(
             &dirs.cache,
             &dirs.thumbnails,
             distance,
+            &filter,
             offset,
             limit,
         )?);
@@ -203,6 +224,7 @@ pub fn list_in(
         &dirs.cache,
         &dirs.thumbnails,
         key,
+        &filter,
         offset,
         limit,
     )?)
@@ -218,21 +240,32 @@ pub fn get_in(job: &LibraryJob, dirs: &Dirs, id: i64) -> Result<Option<ImageView
 /// changed under the request: ask `library_get` before concluding it is gone). The front end uses
 /// it to find a selected image again when its page is not loaded.
 ///
-/// The `path` and `dateTaken` sorts hold the read side of the gate for the whole read, `similarity`
-/// takes it itself (see [`similarity::position`]).
+/// With a `filter` the position is in the filtered order, and `None` also means that the image does
+/// not pass it (`invalid_argument` when it is not valid).
+///
+/// The `path`, `dateTaken` and `cluster` sorts hold the read side of the gate for the whole read,
+/// `similarity` takes it itself (see [`similarity::position`]).
 pub fn position_in(
     job: &LibraryJob,
     dirs: &Dirs,
     id: i64,
     sort: Sort,
     similarity_distance: Option<i64>,
+    filter: Option<&ImageFilter>,
 ) -> Result<Option<u64>, CommandError> {
+    let filter = query::parse_filter(filter)?;
     let Some(key) = sort.sql_key() else {
         let distance = query::parse_distance("similarityDistance", similarity_distance)?;
-        return Ok(similarity::position(job, &dirs.cache, distance, id)?);
+        return Ok(similarity::position(
+            job,
+            &dirs.cache,
+            distance,
+            &filter,
+            id,
+        )?);
     };
     let _access = job.read_access();
-    Ok(query::position(&dirs.cache, key, id)?)
+    Ok(query::position(&dirs.cache, key, &filter, id)?)
 }
 
 /// The other visible images whose file is byte for byte the same as the image `id` (same SHA-256 of
@@ -256,8 +289,11 @@ pub fn identical_in(
 /// way, without loading their records. Empty past the end of the order; a `similarity` answer can
 /// be shorter than `limit` while a scan runs, like a page.
 ///
-/// Gate rules of [`list_in`]: `path` and `dateTaken` hold the read side for the whole read,
-/// `similarity` takes it itself (see [`similarity::list_ids`]).
+/// The same `filter` as [`list_in`] cuts the order, so the ranges are positions of the filtered
+/// order (and agree with [`list_in`] and [`position_in`]).
+///
+/// Gate rules of [`list_in`]: `path`, `dateTaken` and `cluster` hold the read side for the whole
+/// read, `similarity` takes it itself (see [`similarity::list_ids`]).
 pub fn ids_in(
     job: &LibraryJob,
     dirs: &Dirs,
@@ -265,19 +301,22 @@ pub fn ids_in(
     offset: u64,
     limit: u64,
     similarity_distance: Option<i64>,
+    filter: Option<&ImageFilter>,
 ) -> Result<Vec<ImageRef>, CommandError> {
+    let filter = query::parse_filter(filter)?;
     let Some(key) = sort.sql_key() else {
         let distance = query::parse_distance("similarityDistance", similarity_distance)?;
         return Ok(similarity::list_ids(
             job,
             &dirs.cache,
             distance,
+            &filter,
             offset,
             limit,
         )?);
     };
     let _access = job.read_access();
-    Ok(query::ids(&dirs.cache, key, offset, limit)?)
+    Ok(query::ids(&dirs.cache, key, &filter, offset, limit)?)
 }
 
 /// The preview of an image (see [`preview`]): the absolute path of a JPEG of at most 1600 px under
@@ -468,21 +507,40 @@ pub fn scan_status(job: State<'_, LibraryJob>) -> ScanStatus {
     job.status()
 }
 
-/// Number of images in the index: `{ total, failed, hashed }` (all zero before the first scan).
+/// Number of images in the index: `{ total, failed, hashed, libraryTotal }` (all zero before the
+/// first scan). `total`, `failed` and `hashed` are the ones of the images that pass `filter` (all of
+/// them without one), `libraryTotal` the size of the whole library ("N of M"). `invalid_argument`
+/// for a filter that is not valid.
 #[tauri::command]
 pub async fn library_stats(
     session: State<'_, SessionState>,
     job: State<'_, LibraryJob>,
-) -> Result<Counts, CommandError> {
+    filter: Option<ImageFilter>,
+) -> Result<Stats, CommandError> {
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
-    blocking(move || stats_in(&job, &dirs)).await
+    blocking(move || stats_in(&job, &dirs, filter.as_ref())).await
+}
+
+/// The extensions of the images of the library with their number of images:
+/// `[{ extension, count }]`, lower case without the dot, by extension; what the front end lists as
+/// checkboxes of the filter. The whole library, removed images excluded.
+#[tauri::command]
+pub async fn library_extensions(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+) -> Result<Vec<ExtensionCount>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let job = job.inner().clone();
+    blocking(move || extensions_in(&job, &dirs)).await
 }
 
 /// A page of images, `sort` being `path` (default), `dateTaken`, `similarity` or `cluster`; at most 1000 per
 /// call. `similarityDistance` (0 to 64, default 5) is the Hamming distance under which two images
 /// count as similar, only used by the `similarity` sort (near-duplicates grouped first, see
-/// [`similarity`]); a page of that sort can be shorter than `limit` while a scan runs.
+/// [`similarity`]); a page of that sort can be shorter than `limit` while a scan runs. `filter`
+/// (see [`ImageFilter`]) keeps only the images that pass it, whatever the sort: `offset` and
+/// `limit` are positions of the filtered order.
 #[tauri::command]
 pub async fn library_list(
     session: State<'_, SessionState>,
@@ -491,6 +549,7 @@ pub async fn library_list(
     offset: Option<u64>,
     limit: Option<u64>,
     similarity_distance: Option<i64>,
+    filter: Option<ImageFilter>,
 ) -> Result<Vec<ImageView>, CommandError> {
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
@@ -502,6 +561,7 @@ pub async fn library_list(
             offset.unwrap_or(0),
             limit.unwrap_or(query::MAX_PAGE_SIZE),
             similarity_distance,
+            filter.as_ref(),
         )
     })
     .await
@@ -519,9 +579,9 @@ pub async fn library_get(
     blocking(move || get_in(&job, &dirs, id)).await
 }
 
-/// Where an image is in the order of `library_list` (same `sort` and `similarityDistance`), as
-/// the `offset` that returns it, or `null` when it is not in the library. Lets the front end keep
-/// a selected image when the order changes under it.
+/// Where an image is in the order of `library_list` (same `sort`, `similarityDistance` and
+/// `filter`), as the `offset` that returns it, or `null` when it is not in the library or does not
+/// pass the filter. Lets the front end keep a selected image when the order changes under it.
 #[tauri::command]
 pub async fn library_position(
     session: State<'_, SessionState>,
@@ -529,6 +589,7 @@ pub async fn library_position(
     id: i64,
     sort: Option<Sort>,
     similarity_distance: Option<i64>,
+    filter: Option<ImageFilter>,
 ) -> Result<Option<u64>, CommandError> {
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
@@ -539,14 +600,15 @@ pub async fn library_position(
             id,
             sort.unwrap_or(Sort::Path),
             similarity_distance,
+            filter.as_ref(),
         )
     })
     .await
 }
 
 /// The ids and sizes (`[{ id, size }]`) of `limit` images (at most 50 000) after the first `offset`
-/// in the order of `library_list` (same `sort` and `similarityDistance`): what the front end needs
-/// to select a range of images, or all of them, without loading their records.
+/// in the order of `library_list` (same `sort`, `similarityDistance` and `filter`): what the front
+/// end needs to select a range of images, or all of them, without loading their records.
 #[tauri::command]
 pub async fn library_ids(
     session: State<'_, SessionState>,
@@ -555,6 +617,7 @@ pub async fn library_ids(
     offset: Option<u64>,
     limit: Option<u64>,
     similarity_distance: Option<i64>,
+    filter: Option<ImageFilter>,
 ) -> Result<Vec<ImageRef>, CommandError> {
     let dirs = Dirs::of(&session);
     let job = job.inner().clone();
@@ -566,6 +629,7 @@ pub async fn library_ids(
             offset.unwrap_or(0),
             limit.unwrap_or(query::MAX_IDS_PAGE),
             similarity_distance,
+            filter.as_ref(),
         )
     })
     .await

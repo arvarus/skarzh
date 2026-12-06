@@ -794,13 +794,16 @@ fn stored_hashes(fixture: &Fixture) -> Vec<Option<String>> {
         .collect()
 }
 
-/// Turns an index of the current schema into what a version 3 index looked like: no column, no
-/// index of the hashes, `user_version = 3` (what an older application left on the disk).
+/// Turns an index of the current schema into what a version 3 index looked like: no hash column, no
+/// index of the hashes, no name columns, `user_version = 3` (what an older application left on the
+/// disk).
 fn downgrade_to_version_3(fixture: &Fixture) {
     let conn = rusqlite::Connection::open(fixture.paths.cache_dir().join("index.db")).unwrap();
     conn.execute_batch(
         "DROP INDEX images_content_hash; \
          ALTER TABLE images DROP COLUMN content_hash; \
+         ALTER TABLE images DROP COLUMN name_key; \
+         ALTER TABLE images DROP COLUMN extension; \
          PRAGMA user_version = 3;",
     )
     .unwrap();

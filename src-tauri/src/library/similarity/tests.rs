@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use super::*;
-use crate::library::index::ImageData;
+use crate::library::index::{ImageData, ImageFilter};
 use crate::library::testutil::Lcg;
 
 /// Rows already in path order: ids 1 to n, hashes as given.
@@ -434,7 +434,15 @@ impl Fixture {
 
     /// The ids of a range of the order, as `list_ids` serves them.
     fn range(&self, distance: u32, offset: u64, limit: u64) -> Vec<ImageRef> {
-        list_ids(&self.job, &self.cache, distance, offset, limit).unwrap()
+        list_ids(
+            &self.job,
+            &self.cache,
+            distance,
+            &CheckedFilter::none(),
+            offset,
+            limit,
+        )
+        .unwrap()
     }
 
     fn page(&self, distance: u32, offset: u64, limit: u64) -> Vec<String> {
@@ -443,6 +451,7 @@ impl Fixture {
             &self.cache,
             &self.thumbnails,
             distance,
+            &CheckedFilter::none(),
             offset,
             limit,
         )
@@ -493,7 +502,16 @@ fn a_page_is_the_similarity_order_of_the_index() {
     let fixture = Fixture::new();
     sample(&fixture);
     assert_eq!(fixture.page(5, 0, 100), SAMPLE_ORDER);
-    let views = list_page(&fixture.job, &fixture.cache, &fixture.thumbnails, 5, 0, 1).unwrap();
+    let views = list_page(
+        &fixture.job,
+        &fixture.cache,
+        &fixture.thumbnails,
+        5,
+        &CheckedFilter::none(),
+        0,
+        1,
+    )
+    .unwrap();
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].record.data.dhash, Some(0));
 }
@@ -593,6 +611,7 @@ fn a_reset_is_not_blocked_by_the_computation_and_the_order_is_computed_again() {
         &fixture.cache,
         &fixture.thumbnails,
         5,
+        &CheckedFilter::none(),
         0,
         100,
         &order_of,
@@ -620,6 +639,7 @@ fn an_order_one_progress_generation_old_is_served_without_computing_again() {
         &fixture.cache,
         &fixture.thumbnails,
         5,
+        &CheckedFilter::none(),
         0,
         100,
         &order_of,
@@ -633,6 +653,7 @@ fn an_order_one_progress_generation_old_is_served_without_computing_again() {
         &fixture.cache,
         &fixture.thumbnails,
         5,
+        &CheckedFilter::none(),
         0,
         100,
         &order_of,
@@ -656,6 +677,7 @@ fn a_page_is_empty_when_the_epoch_moves_twice_during_the_request() {
         &fixture.cache,
         &fixture.thumbnails,
         5,
+        &CheckedFilter::none(),
         0,
         100,
         &order_of,
@@ -675,6 +697,7 @@ fn page_ids(fixture: &Fixture, distance: u32, offset: u64, limit: u64) -> Vec<i6
         &fixture.cache,
         &fixture.thumbnails,
         distance,
+        &CheckedFilter::none(),
         offset,
         limit,
     )
@@ -748,7 +771,16 @@ fn the_ids_are_empty_when_the_epoch_moves_twice_and_wait_for_a_reset() {
         fixture.job.similarity().bump_epoch();
         order(rows, distance)
     };
-    let range = list_ids_using(&fixture.job, &fixture.cache, 5, 0, 100, &order_of).unwrap();
+    let range = list_ids_using(
+        &fixture.job,
+        &fixture.cache,
+        5,
+        &CheckedFilter::none(),
+        0,
+        100,
+        &order_of,
+    )
+    .unwrap();
     assert!(range.is_empty(), "no id of a previous epoch is served");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(fixture.range(5, 0, 100).len(), 9);
@@ -778,7 +810,16 @@ fn a_reset_is_not_blocked_by_the_computation_of_the_ids() {
         }
         order(rows, distance)
     };
-    let range = list_ids_using(&fixture.job, &fixture.cache, 5, 0, 100, &order_of).unwrap();
+    let range = list_ids_using(
+        &fixture.job,
+        &fixture.cache,
+        5,
+        &CheckedFilter::none(),
+        0,
+        100,
+        &order_of,
+    )
+    .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(range.len(), 9);
 }
@@ -795,6 +836,7 @@ fn the_position_of_an_image_is_its_offset_in_the_similarity_pages() {
             &fixture.cache,
             &fixture.thumbnails,
             distance,
+            &CheckedFilter::none(),
             0,
             100,
         )
@@ -805,7 +847,14 @@ fn the_position_of_an_image_is_its_offset_in_the_similarity_pages() {
         assert_eq!(order.len(), ids.len());
         for (offset, id) in order.iter().enumerate() {
             assert_eq!(
-                position(&fixture.job, &fixture.cache, distance, *id).unwrap(),
+                position(
+                    &fixture.job,
+                    &fixture.cache,
+                    distance,
+                    &CheckedFilter::none(),
+                    *id
+                )
+                .unwrap(),
                 Some(offset as u64),
                 "distance {distance}"
             );
@@ -813,11 +862,21 @@ fn the_position_of_an_image_is_its_offset_in_the_similarity_pages() {
     }
     // An unknown id, and an empty library that has no index at all.
     assert_eq!(
-        position(&fixture.job, &fixture.cache, 5, 9999).unwrap(),
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            9999
+        )
+        .unwrap(),
         None
     );
     let empty = Fixture::new();
-    assert_eq!(position(&empty.job, &empty.cache, 5, 1).unwrap(), None);
+    assert_eq!(
+        position(&empty.job, &empty.cache, 5, &CheckedFilter::none(), 1).unwrap(),
+        None
+    );
     assert!(!empty.cache.exists());
 }
 
@@ -827,7 +886,14 @@ fn a_position_moves_with_the_order_and_a_new_image_is_found() {
     let ids = sample(&fixture);
     let singleton = ids[2]; // "m-single.jpg", after the three pairs
     assert_eq!(
-        position(&fixture.job, &fixture.cache, 5, singleton).unwrap(),
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            singleton
+        )
+        .unwrap(),
         Some(6)
     );
     // A new pair that sorts first, seen from the next generation: the singleton moves down.
@@ -837,20 +903,40 @@ fn a_position_moves_with_the_order_and_a_new_image_is_found() {
     ]);
     fixture.job.similarity().bump();
     assert_eq!(
-        position(&fixture.job, &fixture.cache, 5, singleton).unwrap(),
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            singleton
+        )
+        .unwrap(),
         Some(8)
     );
     assert_eq!(
-        position(&fixture.job, &fixture.cache, 5, added[0]).unwrap(),
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            added[0]
+        )
+        .unwrap(),
         Some(0)
     );
     // An image the cached order does not know yet (added after it) is found at once: the order is
     // computed again.
     let later = fixture.add(&[("0-later.jpg", None)]);
     assert!(
-        position(&fixture.job, &fixture.cache, 5, later[0])
-            .unwrap()
-            .is_some()
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            later[0]
+        )
+        .unwrap()
+        .is_some()
     );
 }
 
@@ -866,16 +952,29 @@ fn an_image_the_order_does_not_know_never_bumps_the_generation_more_than_once_pe
     // The first request marks the cache (it bumps at once: nothing was bumped before) and finds
     // the image in the order made again.
     assert!(
-        position(&fixture.job, &fixture.cache, 5, first[0])
-            .unwrap()
-            .is_some()
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            first[0]
+        )
+        .unwrap()
+        .is_some()
     );
     let second = fixture.add(&[("0-second.jpg", None)]);
     let generation = cache.generation();
     // Within the interval, requests for images added since are not answered and bump nothing.
     for _ in 0..5 {
         assert_eq!(
-            position(&fixture.job, &fixture.cache, 5, second[0]).unwrap(),
+            position(
+                &fixture.job,
+                &fixture.cache,
+                5,
+                &CheckedFilter::none(),
+                second[0]
+            )
+            .unwrap(),
             None
         );
     }
@@ -887,18 +986,38 @@ fn a_deleted_image_has_no_position_even_when_the_cached_order_has_it() {
     let fixture = Fixture::new();
     let ids = sample(&fixture);
     assert!(
-        position(&fixture.job, &fixture.cache, 5, ids[0])
-            .unwrap()
-            .is_some()
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            ids[0]
+        )
+        .unwrap()
+        .is_some()
     );
     fixture.store().delete(&[ids[0]]).unwrap();
     assert_eq!(
-        position(&fixture.job, &fixture.cache, 5, ids[0]).unwrap(),
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            ids[0]
+        )
+        .unwrap(),
         None
     );
     // The others keep the position of the cached order, like the offsets of the pages.
     assert_eq!(
-        position(&fixture.job, &fixture.cache, 5, ids[6]).unwrap(),
+        position(
+            &fixture.job,
+            &fixture.cache,
+            5,
+            &CheckedFilter::none(),
+            ids[6]
+        )
+        .unwrap(),
         Some(0)
     );
 }
@@ -909,7 +1028,15 @@ fn a_position_waits_for_a_reset_in_progress() {
     let ids = sample(&fixture);
     let guard = fixture.job.begin_reset(Duration::from_secs(5)).unwrap();
     thread::scope(|scope| {
-        let query = scope.spawn(|| position(&fixture.job, &fixture.cache, 5, ids[0]));
+        let query = scope.spawn(|| {
+            position(
+                &fixture.job,
+                &fixture.cache,
+                5,
+                &CheckedFilter::none(),
+                ids[0],
+            )
+        });
         thread::sleep(Duration::from_millis(100));
         assert!(!query.is_finished(), "the gate is closed during the reset");
         drop(guard);
@@ -929,6 +1056,287 @@ fn a_query_waits_for_a_reset_in_progress() {
         drop(guard);
         assert_eq!(query.join().unwrap(), SAMPLE_ORDER);
     });
+}
+
+// --- A filter -------------------------------------------------------------------------------
+
+fn named(pattern: &str) -> CheckedFilter {
+    ImageFilter {
+        name: Some(pattern.to_string()),
+        ..ImageFilter::default()
+    }
+    .check()
+    .unwrap()
+}
+
+fn filtered_page(
+    fixture: &Fixture,
+    filter: &CheckedFilter,
+    distance: u32,
+    offset: u64,
+    limit: u64,
+) -> Vec<i64> {
+    list_page(
+        &fixture.job,
+        &fixture.cache,
+        &fixture.thumbnails,
+        distance,
+        filter,
+        offset,
+        limit,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|view| view.record.id)
+    .collect()
+}
+
+fn filtered_range(
+    fixture: &Fixture,
+    filter: &CheckedFilter,
+    distance: u32,
+    offset: u64,
+    limit: u64,
+) -> Vec<i64> {
+    list_ids(
+        &fixture.job,
+        &fixture.cache,
+        distance,
+        filter,
+        offset,
+        limit,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|image| image.id)
+    .collect()
+}
+
+#[test]
+fn a_filter_cuts_the_similarity_order_and_the_offsets_count_the_images_that_pass() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let filters = [
+        named("*-a.jpg"),
+        named("*pair*"),
+        named("zzz"),
+        named("*"),
+        named("b*"),
+        ImageFilter {
+            extensions: Some(vec!["JPG".into()]),
+            ..ImageFilter::default()
+        }
+        .check()
+        .unwrap(),
+    ];
+    for distance in [0, 5, 64] {
+        let whole = page_ids(&fixture, distance, 0, 100);
+        for filter in &filters {
+            let matching = fixture.store().matching_ids(filter).unwrap();
+            // The order of the whole library, only the images that pass.
+            let expected: Vec<i64> = whole
+                .iter()
+                .copied()
+                .filter(|id| matching.contains(id))
+                .collect();
+            assert_eq!(
+                filtered_page(&fixture, filter, distance, 0, 100),
+                expected,
+                "distance {distance}"
+            );
+            assert_eq!(filtered_range(&fixture, filter, distance, 0, 100), expected);
+            // `offset` and `limit` are positions of the filtered order, whatever is cut: a page
+            // is as long as it can be, never short because of the images that are out.
+            for (offset, limit) in [(0, 1), (1, 2), (2, 100), (3, 2), (100, 5)] {
+                let from = offset.min(expected.len());
+                let to = (offset + limit).min(expected.len());
+                assert_eq!(
+                    filtered_page(&fixture, filter, distance, offset as u64, limit as u64),
+                    expected[from..to],
+                    "distance {distance}, offset {offset}, limit {limit}"
+                );
+                assert_eq!(
+                    filtered_range(&fixture, filter, distance, offset as u64, limit as u64),
+                    expected[from..to]
+                );
+            }
+            // The position of an image is its offset in the filtered pages; the others have none.
+            for id in &whole {
+                assert_eq!(
+                    position(&fixture.job, &fixture.cache, distance, filter, *id).unwrap(),
+                    expected
+                        .iter()
+                        .position(|candidate| candidate == id)
+                        .map(|n| n as u64),
+                    "distance {distance}"
+                );
+            }
+            assert_eq!(
+                position(&fixture.job, &fixture.cache, distance, filter, 9999).unwrap(),
+                None
+            );
+        }
+    }
+}
+
+#[test]
+fn the_filtered_similarity_pages_keep_the_groups_and_the_unhashed_last() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let names = |filter: &CheckedFilter, offset, limit| -> Vec<String> {
+        list_page(
+            &fixture.job,
+            &fixture.cache,
+            &fixture.thumbnails,
+            5,
+            filter,
+            offset,
+            limit,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|view| {
+            view.record
+                .data
+                .path
+                .trim_start_matches(r"C:\photos\")
+                .to_string()
+        })
+        .collect()
+    };
+    let seconds = named("*-a.jpg");
+    assert_eq!(
+        names(&seconds, 0, 100),
+        ["a-pair1-a.jpg", "b-pair3-a.jpg", "Z-pair2-a.jpg"]
+    );
+    assert_eq!(names(&seconds, 1, 1), ["b-pair3-a.jpg"]);
+    assert_eq!(
+        names(&named("*r*"), 0, 100),
+        [
+            "a-pair1-a.jpg",
+            "a-pair1-b.jpg",
+            "b-pair3-a.jpg",
+            "b-pair3-b.jpg",
+            "Z-pair2-a.jpg",
+            "z-pair2-b.jpg",
+            "corrupt.jpg"
+        ]
+    );
+    assert_eq!(names(&named("*m*"), 0, 100), ["m-single.jpg"]);
+    assert_eq!(names(&named("*o*"), 0, 100), ["corrupt.jpg"]);
+    assert_eq!(
+        names(&named("*.jpg"), 6, 100),
+        ["m-single.jpg", "bad.jpg", "corrupt.jpg"]
+    );
+}
+
+#[test]
+fn the_filter_does_not_enter_the_cache() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let computed = AtomicUsize::new(0);
+    let counting: OrderFn<'_> = &|rows, distance| {
+        computed.fetch_add(1, Ordering::SeqCst);
+        order(rows, distance)
+    };
+    for filter in [
+        CheckedFilter::none(),
+        named("*-a.jpg"),
+        named("zzz"),
+        named("*"),
+    ] {
+        list_page_using(
+            &fixture.job,
+            &fixture.cache,
+            &fixture.thumbnails,
+            5,
+            &filter,
+            0,
+            100,
+            counting,
+        )
+        .unwrap();
+        list_ids_using(&fixture.job, &fixture.cache, 5, &filter, 0, 100, counting).unwrap();
+    }
+    // One order of the whole library served every request, and the cache holds that one.
+    assert_eq!(computed.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.job.similarity().len(), 1);
+}
+
+#[test]
+fn an_image_that_disappeared_is_not_a_hole_in_a_filtered_page() {
+    let fixture = Fixture::new();
+    let ids = sample(&fixture);
+    let filter = named("*-a.jpg");
+    assert_eq!(filtered_page(&fixture, &filter, 5, 0, 100).len(), 3);
+    // "b-pair3-a" is deleted behind the cache's back: the filtered order is the live one, so the
+    // pages are not short and the positions follow.
+    fixture.store().delete(&[ids[5]]).unwrap();
+    let page = filtered_page(&fixture, &filter, 5, 0, 100);
+    assert_eq!(page, [ids[6], ids[4]]);
+    assert_eq!(filtered_page(&fixture, &filter, 5, 1, 1), [ids[4]]);
+    assert_eq!(filtered_range(&fixture, &filter, 5, 1, 1), [ids[4]]);
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, &filter, ids[4]).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, &filter, ids[5]).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_new_image_that_passes_the_filter_is_served_with_the_next_order() {
+    let fixture = Fixture::new();
+    sample(&fixture);
+    let filter = named("*-a.jpg");
+    let before = filtered_page(&fixture, &filter, 5, 0, 100);
+    let added = fixture.add(&[("0-new-a.jpg", Some(0)), ("0-new-b.jpg", Some(0))]);
+    // The cached order does not know them yet, whether they pass the filter or not.
+    assert_eq!(filtered_page(&fixture, &filter, 5, 0, 100), before);
+    // Once the order is made again they are in it, and only the one that passes is served.
+    fixture.job.similarity().bump();
+    // One that does not pass has no position, whatever the order.
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, &filter, added[1]).unwrap(),
+        None
+    );
+    let after = filtered_page(&fixture, &filter, 5, 0, 100);
+    assert_eq!(after.len(), 4);
+    assert!(after.contains(&added[0]) && !after.contains(&added[1]));
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, &filter, added[0]).unwrap(),
+        after
+            .iter()
+            .position(|id| *id == added[0])
+            .map(|n| n as u64)
+    );
+}
+
+#[test]
+fn a_filter_that_keeps_everything_is_the_unfiltered_read_and_a_removed_image_is_never_served() {
+    let fixture = Fixture::new();
+    let ids = sample(&fixture);
+    let all = page_ids(&fixture, 5, 0, 100);
+    assert_eq!(filtered_page(&fixture, &named("*"), 5, 0, 100), all);
+    assert_eq!(
+        filtered_page(&fixture, &CheckedFilter::none(), 5, 0, 100),
+        all
+    );
+    // Removed from the session behind the cache's back: out of the filtered reads too.
+    let store = fixture.store();
+    let removal = store.exclude_images(&[ids[4]]).unwrap().unwrap();
+    drop(store);
+    let kept: Vec<i64> = all.iter().copied().filter(|id| *id != ids[4]).collect();
+    assert_eq!(filtered_page(&fixture, &named("*"), 5, 0, 100), kept);
+    assert_eq!(filtered_range(&fixture, &named("*"), 5, 0, 100), kept);
+    assert_eq!(
+        position(&fixture.job, &fixture.cache, 5, &named("*"), ids[4]).unwrap(),
+        None
+    );
+    fixture.store().restore_removal(removal.id).unwrap();
+    assert_eq!(filtered_page(&fixture, &named("*"), 5, 0, 100), all);
 }
 
 /// About 20 000 images: `cargo test --release --lib perf_similarity -- --ignored --nocapture`.

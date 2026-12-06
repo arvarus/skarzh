@@ -19,6 +19,17 @@
 //! the ordered ids, whose rows are then read ([`list_page`]), or only their ids and sizes
 //! ([`list_ids`], for a selection range).
 //!
+//! # Filter
+//!
+//! A filter (see [`ImageFilter`](super::index::ImageFilter)) does **not** enter the cache: the order
+//! is always the one of the whole library. A page, a range of ids or a position cuts the cached
+//! order down to the images that pass the filter ([`IndexStore::matching_ids`], read under the same
+//! gate as the rows), and `offset` counts the images of that **filtered** order, exactly as it does
+//! for the other sorts, so `list_page`, `list_ids` and `position` agree under a filter. The images
+//! the order does not know yet (added by a scan since it was computed) are not in it, whether they
+//! pass or not, as without a filter. Cost of a filtered request: one `SELECT id` of the matching
+//! images and one pass over the order, linear in the library, on top of the page itself.
+//!
 //! # Cache validity
 //!
 //! The cache holds the orders of the last [`MAX_CACHED`] distances, keyed by `(distance,
@@ -80,7 +91,7 @@ use std::time::{Duration, Instant};
 
 use super::error::LibraryError;
 use super::hash;
-use super::index::IndexStore;
+use super::index::{CheckedFilter, IndexStore};
 use super::job::LibraryJob;
 use super::query::{self, ImageRef, ImageView, MAX_IDS_PAGE, MAX_PAGE_SIZE};
 
@@ -427,6 +438,7 @@ pub fn list_page(
     cache_dir: &Path,
     thumbnails_dir: &Path,
     max_distance: u32,
+    filter: &CheckedFilter,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<ImageView>, LibraryError> {
@@ -435,17 +447,20 @@ pub fn list_page(
         cache_dir,
         thumbnails_dir,
         max_distance,
+        filter,
         offset,
         limit,
         &order,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_page_using(
     job: &LibraryJob,
     cache_dir: &Path,
     thumbnails_dir: &Path,
     max_distance: u32,
+    filter: &CheckedFilter,
     offset: u64,
     limit: u64,
     order_of: OrderFn<'_>,
@@ -454,6 +469,7 @@ fn list_page_using(
         job,
         cache_dir,
         max_distance,
+        filter,
         offset,
         limit.min(MAX_PAGE_SIZE),
         order_of,
@@ -481,16 +497,18 @@ pub fn list_ids(
     job: &LibraryJob,
     cache_dir: &Path,
     max_distance: u32,
+    filter: &CheckedFilter,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<ImageRef>, LibraryError> {
-    list_ids_using(job, cache_dir, max_distance, offset, limit, &order)
+    list_ids_using(job, cache_dir, max_distance, filter, offset, limit, &order)
 }
 
 fn list_ids_using(
     job: &LibraryJob,
     cache_dir: &Path,
     max_distance: u32,
+    filter: &CheckedFilter,
     offset: u64,
     limit: u64,
     order_of: OrderFn<'_>,
@@ -499,6 +517,7 @@ fn list_ids_using(
         job,
         cache_dir,
         max_distance,
+        filter,
         offset,
         limit.min(MAX_IDS_PAGE),
         order_of,
@@ -513,12 +532,15 @@ fn list_ids_using(
 }
 
 /// What [`list_page`] and [`list_ids`] share: the positions `offset..offset + limit` of the cached
-/// order for `max_distance`, read from the index by `read` under the gate (empty when there is no
-/// index, or when the epoch moved twice during the request).
+/// order for `max_distance` (of the images that pass `filter`, see the module doc), read from the
+/// index by `read` under the gate (empty when there is no index, or when the epoch moved twice
+/// during the request).
+#[allow(clippy::too_many_arguments)]
 fn page_of_order<T>(
     job: &LibraryJob,
     cache_dir: &Path,
     max_distance: u32,
+    filter: &CheckedFilter,
     offset: u64,
     limit: u64,
     order_of: OrderFn<'_>,
@@ -536,12 +558,26 @@ fn page_of_order<T>(
         if cache.epoch() != epoch {
             continue;
         }
-        let start = usize::try_from(offset).map_or(ids.len(), |offset| offset.min(ids.len()));
-        let count = usize::try_from(limit).unwrap_or(usize::MAX);
-        let ids = &ids[start..start.saturating_add(count).min(ids.len())];
         let Some(index) = IndexStore::open_read_only(cache_dir)? else {
             return Ok(Vec::new());
         };
+        // Under a filter the positions are those of the images that pass it, read in the same
+        // snapshot as the rows of the page.
+        let filtered;
+        let ids: &[i64] = if filter.is_empty() {
+            &ids
+        } else {
+            let matching = index.matching_ids(filter)?;
+            filtered = ids
+                .iter()
+                .copied()
+                .filter(|id| matching.contains(id))
+                .collect::<Vec<_>>();
+            &filtered
+        };
+        let start = usize::try_from(offset).map_or(ids.len(), |offset| offset.min(ids.len()));
+        let count = usize::try_from(limit).unwrap_or(usize::MAX);
+        let ids = &ids[start..start.saturating_add(count).min(ids.len())];
         return read(&index, ids);
     }
     // The epoch moved twice during one request: give nothing rather than ids of the past.
@@ -549,8 +585,9 @@ fn page_of_order<T>(
 }
 
 /// The position of an image in the similarity order for `max_distance`: the `offset` at which
-/// [`list_page`] serves it (the offsets of a page are positions of the cached order). `None` when
-/// the image is not in the library.
+/// [`list_page`] serves it (the offsets of a page are positions of the cached order, of the images
+/// that pass `filter` when there is one). `None` when the image is not in the library or does not
+/// pass the filter.
 ///
 /// Uses the same cache, generation and epoch rules as [`list_page`] (it shares the order with the
 /// pages of the same moment), takes the read side of the gate itself, once to check the image
@@ -566,6 +603,7 @@ pub fn position(
     job: &LibraryJob,
     cache_dir: &Path,
     max_distance: u32,
+    filter: &CheckedFilter,
     id: i64,
 ) -> Result<Option<u64>, LibraryError> {
     let cache = job.similarity();
@@ -582,11 +620,28 @@ pub fn position(
             return Ok(None);
         };
         // The order may be a progress generation old: an image deleted since is not there any
-        // more, whatever the order says.
-        if index.get(id)?.is_none() {
+        // more, whatever the order says. Under a filter, an image that does not pass it is not
+        // there either, and the others are counted among the images that pass.
+        let matching = if filter.is_empty() {
+            None
+        } else {
+            Some(index.matching_ids(filter)?)
+        };
+        let present = match &matching {
+            Some(matching) => matching.contains(&id),
+            None => index.get(id)?.is_some(),
+        };
+        if !present {
             return Ok(None);
         }
-        if let Some(position) = ids.iter().position(|candidate| *candidate == id) {
+        let position = match &matching {
+            Some(matching) => ids
+                .iter()
+                .filter(|candidate| matching.contains(candidate))
+                .position(|candidate| *candidate == id),
+            None => ids.iter().position(|candidate| *candidate == id),
+        };
+        if let Some(position) = position {
             return Ok(Some(position as u64));
         }
         // A row the order does not know yet (added after it was computed): it is reported like
