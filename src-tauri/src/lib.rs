@@ -123,6 +123,8 @@ pub fn run() {
             library_commands::library_remove,
             library_commands::library_restore,
             library_commands::library_delete,
+            library_commands::library_transfer_plan,
+            library_commands::library_transfer,
             library_commands::duplicate_groups
         ])
         .run(tauri::generate_context!())

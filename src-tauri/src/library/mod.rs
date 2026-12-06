@@ -29,6 +29,10 @@
 //! - [`removal`]: the images the user removed from the session (hidden by path, undoable once).
 //! - [`deletion`] and [`recycle_bin`]: the one action that changes the user's files, moving the
 //!   files of chosen images to the Windows Recycle Bin (never a permanent delete).
+//! - [`transfer`]: copies, or moves, the files of chosen images to the output folder of the
+//!   session, laid out by the path template (the only code that creates user files, never
+//!   overwriting or deleting anything there; a move sends the source to the Recycle Bin through
+//!   [`deletion`]).
 //! - [`query`]: the reads behind the commands (statistics, pages of images with their thumbnail
 //!   path, duplicate groups) on short-lived read-only connections.
 //!
@@ -36,7 +40,7 @@
 //!
 //! Everything is derived data and lives under the session directory (see
 //! [`SessionPaths`](crate::session::SessionPaths)): the index in `cache/index.db`, the thumbnails
-//! in `thumbnails/<key>.jpg`, the previews made on demand in `previews/<key>.jpg`. The input folders are only ever read, except by [`deletion`] (the Recycle Bin, on an explicit user action). The index must be closed
+//! in `thumbnails/<key>.jpg`, the previews made on demand in `previews/<key>.jpg`. The input folders are only ever read, except by [`deletion`] (the Recycle Bin, on an explicit user action); the output folder is only written by [`transfer`]. The index must be closed
 //! ([`index::IndexStore::close`] or dropped) before the session is reset, and the pipeline must
 //! be cancelled and finished first, otherwise they would recreate files in the directory being
 //! wiped.
@@ -69,6 +73,7 @@ pub mod removal;
 pub mod scan;
 pub mod similarity;
 pub mod thumbnail;
+pub mod transfer;
 
 #[cfg(test)]
 pub(crate) mod testutil;

@@ -41,6 +41,12 @@ export type KnownErrorCode =
   | "recycle_bin_unavailable"
   | "trash_failed"
   | "delete_cancelled"
+  | "copy_failed"
+  | "copy_verification_failed"
+  | "copy_permission_denied"
+  | "disk_full"
+  | "outside_output_folder"
+  | "transfer_cancelled"
   | "unsupported_format"
   | "too_large"
   | "decode"
@@ -98,6 +104,12 @@ export const ERROR_MESSAGE_KEYS: Record<KnownErrorCode, SimpleKey> = {
   recycle_bin_unavailable: "error.recycle_bin_unavailable",
   trash_failed: "error.trash_failed",
   delete_cancelled: "error.delete_cancelled",
+  copy_failed: "error.copy_failed",
+  copy_verification_failed: "error.copy_verification_failed",
+  copy_permission_denied: "error.copy_permission_denied",
+  disk_full: "error.disk_full",
+  outside_output_folder: "error.outside_output_folder",
+  transfer_cancelled: "error.transfer_cancelled",
   unsupported_format: "error.unsupported_format",
   too_large: "error.too_large",
   decode: "error.decode",

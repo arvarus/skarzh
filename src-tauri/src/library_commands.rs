@@ -12,6 +12,7 @@
 //!   cancelled job (`cancelled: true`);
 //! - [`FAILED_EVENT`] `scan://failed`: [`JobFailure`](crate::library::job::JobFailure) `{ code, message }`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +33,10 @@ use crate::library::query::{self, IdenticalImage, ImageRef, ImageView, QueryErro
 use crate::library::recycle_bin::{RecycleBin, Trash};
 use crate::library::removal::{self, RemovalError, Removed, Restored};
 use crate::library::similarity;
+use crate::library::transfer::{
+    self, ConflictChoice, Effects, FileCopier, Operation, PlannedImage, Request, Transfer,
+    TransferError,
+};
 use crate::library::{LibraryError, Options};
 use crate::session::{ErrorContext, Session, SessionConfig, SessionError, serialize_error};
 
@@ -60,6 +65,8 @@ pub enum CommandError {
     Removal(#[from] RemovalError),
     #[error(transparent)]
     Deletion(#[from] DeletionError),
+    #[error(transparent)]
+    Transfer(#[from] TransferError),
     /// Something that should not happen (a blocking task that did not complete...).
     #[error("internal error: {0}")]
     Internal(String),
@@ -77,6 +84,7 @@ impl CommandError {
             Self::Cluster(error) => error.code(),
             Self::Removal(error) => error.code(),
             Self::Deletion(error) => error.code(),
+            Self::Transfer(error) => error.code(),
             Self::Internal(_) => "internal_error",
         }
     }
@@ -428,7 +436,7 @@ pub fn restore_in(
 }
 
 /// Moves the files of images to the Windows Recycle Bin and forgets the images (see
-/// [`deletion::delete`]): **the one command that changes a file of the user**, never a permanent
+/// [`deletion::delete`]): **the one command that removes a file of the user**, never a permanent
 /// delete. `inputs` are the input folders of the current session; the paths come from the index
 /// only. It holds the read side of the query gate **only** around the index (never while a file
 /// moves, which may hang on a slow disk or share: a reset never waits for it), so the caller must
@@ -447,6 +455,54 @@ pub fn delete_in(
         previews: &dirs.previews,
     };
     Ok(deletion::delete(job, &folders, inputs, ids, trash)?)
+}
+
+/// Says, for each image, where it would go in the destination folder and what is there (see
+/// [`transfer::plan`]): `ready`, `alreadyThere`, `conflict` or `error` with a code. **Writes
+/// nothing**, not even the output folder. `config` is the session's (input folders, output folder,
+/// path template). Takes the read side of the query gate only around the index, never while a file
+/// is read or hashed, so the caller must not hold it.
+pub fn transfer_plan_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    config: &transfer::Config,
+    ids: &[i64],
+    operation: Operation,
+) -> Result<Vec<PlannedImage>, CommandError> {
+    Ok(transfer::plan(job, &dirs.cache, config, ids, operation)?)
+}
+
+/// Copies, or moves, the files of images to the destination folder of the session (see
+/// [`transfer::transfer`]): **the one command that writes in the output folder**; it never
+/// overwrites or deletes anything there, and a `move` sends the source to the Recycle Bin through
+/// [`deletion`], never for good. The gate is held only around the index (never while a file is read
+/// or written, which may hang on a slow disk or card: a reset never waits for it), so the caller must
+/// not hold it. A reset that begins meanwhile stops it between two files and makes it write nothing
+/// in the session. Bumps the similarity cache after the commit of a `move`.
+pub fn transfer_in(
+    job: &LibraryJob,
+    dirs: &Dirs,
+    config: &transfer::Config,
+    request: Request<'_>,
+    effects: Effects<'_>,
+) -> Result<Transfer, CommandError> {
+    let folders = deletion::Folders {
+        cache: &dirs.cache,
+        thumbnails: &dirs.thumbnails,
+        previews: &dirs.previews,
+    };
+    Ok(transfer::transfer(job, &folders, config, request, effects)?)
+}
+
+/// What a transfer needs of the current session: the input folders, the output folder and the path
+/// template. A command reads them from the session just before the call.
+fn transfer_config(session: &SessionState) -> Result<transfer::Config, CommandError> {
+    let config = session.lock().get()?.config;
+    Ok(transfer::Config {
+        inputs: config.input_folders,
+        output_folder: config.output_folder,
+        path_template: config.path_template,
+    })
 }
 
 pub fn duplicates_in(
@@ -770,6 +826,68 @@ pub async fn library_delete(
     let inputs = session.lock().get()?.config.input_folders;
     let job = job.inner().clone();
     blocking(move || delete_in(&job, &dirs, &inputs, &ids, &RecycleBin)).await
+}
+
+/// The plan of sending images to the destination folder: for each image (in the order of the ids,
+/// repeated ids count once; at most 1000, `invalid_argument` for none or more) its target path,
+/// built by the session's path template under the output folder, and a status: `ready`,
+/// `alreadyThere` (the very same file, same SHA-256, is already there), `conflict` (another file
+/// sits there) or `error` with a `code` (`image_not_found`, `file_not_found`,
+/// `outside_input_folders`, `not_a_regular_file`, `outside_output_folder`, ...). `dateFallback`
+/// is true when the date of the path is the modification date of the file (no date taken).
+/// `operation` is `copy` or `move`. Read only: nothing is written, not even the output folder.
+#[tauri::command]
+pub async fn library_transfer_plan(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    ids: Vec<i64>,
+    operation: Operation,
+) -> Result<Vec<PlannedImage>, CommandError> {
+    let dirs = Dirs::of(&session);
+    let config = transfer_config(&session)?;
+    let job = job.inner().clone();
+    blocking(move || transfer_plan_in(&job, &dirs, &config, &ids, operation)).await
+}
+
+/// Copies (`operation` `copy`) or moves (`move`: the file is copied and verified, then the source
+/// goes to the Windows Recycle Bin and the image leaves the library) the images to the destination
+/// folder, each at the path the plan gave it. **Never overwrites or deletes anything in the
+/// destination.** `conflictChoices` maps an image id to `skip` or `keepBoth` (the copy is written
+/// as `IMG_0042 (1).jpg`); a conflict without a choice is skipped. Resolves with
+/// `{ transferred: [{ id, target, existing, sourceError }], skipped: [{ id, reason }], failed: [{ id,
+/// code }] }`, each in the order of the ids; a copied file is never in `failed` (a `move` whose
+/// source could not go to the bin says why in `sourceError` and the image stays in the library).
+/// At most 1000 ids (`invalid_argument` for none or more). Fails as a whole only when nothing was
+/// done: `invalid_argument`, `no_session`, the index codes, `transfer_cancelled`.
+#[tauri::command]
+pub async fn library_transfer(
+    session: State<'_, SessionState>,
+    job: State<'_, LibraryJob>,
+    ids: Vec<i64>,
+    operation: Operation,
+    conflict_choices: Option<HashMap<i64, ConflictChoice>>,
+) -> Result<Transfer, CommandError> {
+    let dirs = Dirs::of(&session);
+    let config = transfer_config(&session)?;
+    let job = job.inner().clone();
+    let choices = conflict_choices.unwrap_or_default();
+    blocking(move || {
+        transfer_in(
+            &job,
+            &dirs,
+            &config,
+            Request {
+                ids: &ids,
+                operation,
+                conflict_choices: &choices,
+            },
+            Effects {
+                trash: &RecycleBin,
+                copier: &FileCopier,
+            },
+        )
+    })
+    .await
 }
 
 /// The groups of duplicate images (ids), for a Hamming distance of at most `maxDistance`

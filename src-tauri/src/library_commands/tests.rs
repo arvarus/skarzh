@@ -2629,3 +2629,362 @@ fn a_filtered_similarity_page_follows_a_removal_without_a_hole() {
         None
     );
 }
+
+// --- Sending images to the destination folder -----------------------------------------------
+
+/// A copier that holds its first call (before it reads anything, the temporary file being empty)
+/// until released: a slow disk, a card, a share.
+struct SlowCopier {
+    reached: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl SlowCopier {
+    fn holding() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached_tx, reached) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let copier = Self {
+            reached: Mutex::new(Some(reached_tx)),
+            release: Mutex::new(Some(release_rx)),
+        };
+        (copier, reached, release)
+    }
+}
+
+impl transfer::Copier for SlowCopier {
+    fn copy(&self, source: &Path, temp: &mut fs::File) -> std::io::Result<transfer::Copied> {
+        if let Some(reached) = self.reached.lock().unwrap().take() {
+            let _ = reached.send(());
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = release.recv();
+            }
+        }
+        FileCopier.copy(source, temp)
+    }
+}
+
+fn send_in(
+    fixture: &Fixture,
+    ids: &[i64],
+    operation: Operation,
+    trash: &dyn Trash,
+    copier: &dyn transfer::Copier,
+) -> Result<Transfer, CommandError> {
+    let config = transfer_config(&fixture.session)?;
+    transfer_in(
+        &fixture.job,
+        &fixture.dirs(),
+        &config,
+        Request {
+            ids,
+            operation,
+            conflict_choices: &HashMap::new(),
+        },
+        Effects { trash, copier },
+    )
+}
+
+/// The names of the files the transfers wrote in the output folder (`<year>/<name>`).
+fn sorted_files(fixture: &Fixture) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(fixture.tmp.path().join("sorted"))
+        .map(|years| {
+            years
+                .flat_map(|year| fs::read_dir(year.unwrap().path()).unwrap())
+                .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_plan_and_the_transfer_use_the_template_and_output_folder_of_the_session() {
+    let (fixture, ids) = scanned(3);
+    let config = transfer_config(&fixture.session).unwrap();
+    assert_eq!(config.output_folder, fixture.tmp.path().join("sorted"));
+    assert_eq!(config.path_template, "{year}/{filename}");
+    let plan = transfer_plan_in(
+        &fixture.job,
+        &fixture.dirs(),
+        &config,
+        &ids,
+        Operation::Copy,
+    )
+    .unwrap();
+    assert!(
+        plan.iter()
+            .all(|entry| entry.status == transfer::PlanStatus::Ready)
+    );
+    assert!(
+        plan.iter().all(|entry| entry.date_fallback),
+        "no EXIF date: the day of the file"
+    );
+    // (The session made the output folder: it is still empty.)
+    assert!(
+        fs::read_dir(fixture.tmp.path().join("sorted"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "a plan writes nothing"
+    );
+
+    let answer = send_in(
+        &fixture,
+        &ids,
+        Operation::Copy,
+        &SlowTrash::instant(),
+        &FileCopier,
+    )
+    .unwrap();
+    assert_eq!(answer.transferred.len(), 3);
+    assert_eq!(
+        sorted_files(&fixture),
+        ["img000.jpg", "img001.jpg", "img002.jpg"]
+    );
+    // The wire shape of the answer.
+    let json = serde_json::to_value(&answer).unwrap();
+    assert_eq!(json["transferred"][0]["id"], ids[0]);
+    assert_eq!(json["transferred"][0]["existing"], false);
+    assert_eq!(
+        json["transferred"][0]["sourceError"],
+        serde_json::Value::Null
+    );
+    assert!(
+        json["transferred"][0]["target"]
+            .as_str()
+            .unwrap()
+            .ends_with("img000.jpg")
+    );
+    assert_eq!(json["skipped"], serde_json::json!([]));
+    assert_eq!(json["failed"], serde_json::json!([]));
+    // A second plan finds them there.
+    let plan = transfer_plan_in(
+        &fixture.job,
+        &fixture.dirs(),
+        &config,
+        &ids,
+        Operation::Move,
+    )
+    .unwrap();
+    assert!(
+        plan.iter()
+            .all(|entry| entry.status == transfer::PlanStatus::AlreadyThere)
+    );
+    // A copy changes nothing in the library.
+    assert_eq!(names_of(&fixture, Sort::Path, None).len(), 3);
+}
+
+#[test]
+fn a_move_removes_the_images_from_every_read_and_the_similarity_cache_follows() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    assert_eq!(similar_names(&fixture, 0, 100, None), SIMILAR_ORDER);
+    let generation = fixture.job.similarity().generation();
+    let epoch = fixture.job.similarity().epoch();
+    let gone = ids_named(&fixture, &["img000.jpg", "img001.jpg"]);
+    let trash = SlowTrash::instant();
+
+    let answer = send_in(&fixture, &gone, Operation::Move, &trash, &FileCopier).unwrap();
+
+    assert_eq!(answer.transferred.len(), 2);
+    assert!(answer.transferred.iter().all(|t| t.source_error.is_none()));
+    assert_eq!(trash.moved().len(), 2);
+    assert_eq!(sorted_files(&fixture), ["img000.jpg", "img001.jpg"]);
+    assert!(fixture.job.similarity().generation() > generation);
+    assert_eq!(fixture.job.similarity().epoch(), epoch);
+    for sort in [Sort::Path, Sort::DateTaken, Sort::Cluster] {
+        assert_eq!(names_of(&fixture, sort, None).len(), 4, "{sort:?}");
+    }
+    let after = similar_names(&fixture, 0, 100, None);
+    assert!(!after.contains(&"img000.jpg".to_string()));
+    assert!(!after.contains(&"img001.jpg".to_string()));
+    assert_eq!(stats_in(&fixture.job, &dirs, None).unwrap().total, 4);
+    for id in &gone {
+        assert!(get_in(&fixture.job, &dirs, *id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn an_undo_of_a_removal_does_not_bring_a_moved_image_back() {
+    let fixture = similarity_fixture();
+    let dirs = fixture.dirs();
+    let removed_ids = ids_named(&fixture, &["img000.jpg", "img001.jpg"]);
+    let sent = ids_named(&fixture, &["img001.jpg", "img002.jpg"]);
+    let removed = remove_in(&fixture.job, &dirs, &removed_ids).unwrap();
+    // A removed image is not sent (the user does not see it), a visible one is.
+    let trash = SlowTrash::instant();
+    let answer = send_in(&fixture, &sent, Operation::Move, &trash, &FileCopier).unwrap();
+    assert_eq!(
+        answer.transferred.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [sent[1]]
+    );
+    assert_eq!(answer.failed.len(), 1);
+    assert_eq!(answer.failed[0].code, "image_not_found");
+    assert_eq!(sorted_files(&fixture), ["img002.jpg"]);
+
+    let restored = restore_in(&fixture.job, &dirs, removed.removal_id).unwrap();
+    assert_eq!(restored.restored, 2);
+    assert!(!names_of(&fixture, Sort::Path, None).contains(&"img002.jpg".to_string()));
+}
+
+#[test]
+fn sending_checks_its_arguments_and_needs_a_session() {
+    let fixture = Fixture::new(1);
+    assert_eq!(error_code(transfer_config(&fixture.session)), "no_session");
+    let (fixture, _) = scanned(1);
+    let trash = SlowTrash::instant();
+    assert_eq!(
+        error_code(send_in(&fixture, &[], Operation::Copy, &trash, &FileCopier)),
+        "invalid_argument"
+    );
+    let config = transfer_config(&fixture.session).unwrap();
+    assert_eq!(
+        error_code(transfer_plan_in(
+            &fixture.job,
+            &fixture.dirs(),
+            &config,
+            &[],
+            Operation::Move
+        )),
+        "invalid_argument"
+    );
+    assert_eq!(
+        CommandError::from(TransferError::Cancelled).code(),
+        "transfer_cancelled"
+    );
+    // Unknown ids are a per-image answer, and a call that wrote nothing bumps nothing.
+    let generation = fixture.job.similarity().generation();
+    let answer = send_in(&fixture, &[9999], Operation::Move, &trash, &FileCopier).unwrap();
+    assert_eq!(answer.failed[0].code, "image_not_found");
+    assert_eq!(fixture.job.similarity().generation(), generation);
+}
+
+#[test]
+fn a_reset_and_the_queries_do_not_wait_for_a_stuck_copy() {
+    let (fixture, ids) = scanned(3);
+    let (copier, reached, release) = SlowCopier::holding();
+    let copier = Arc::new(copier);
+    let (job, dirs) = (fixture.job.clone(), fixture.dirs());
+    let config = transfer_config(&fixture.session).unwrap();
+    let call = thread::spawn({
+        let copier = copier.clone();
+        let ids = ids.clone();
+        move || {
+            transfer_in(
+                &job,
+                &dirs,
+                &config,
+                Request {
+                    ids: &ids,
+                    operation: Operation::Copy,
+                    conflict_choices: &HashMap::new(),
+                },
+                Effects {
+                    trash: &SlowTrash::instant(),
+                    copier: &*copier,
+                },
+            )
+        }
+    });
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // The queries and the reset do not wait for the copy that is stuck.
+    let queries = within_five_seconds({
+        let (job, dirs) = (fixture.job.clone(), fixture.dirs());
+        move || {
+            (
+                stats_in(&job, &dirs, None).map(|counts| counts.total),
+                list_in(&job, &dirs, Sort::Path, 0, 10, None, None).map(|views| views.len()),
+            )
+        }
+    });
+    let reset = within_five_seconds({
+        let (session, job) = (fixture.session.clone(), fixture.job.clone());
+        move || reset_session(&session, &job, Duration::from_secs(10))
+    });
+    // Let it go in any case, so that a failure does not leave a thread stuck.
+    release.send(()).unwrap();
+
+    let queries = queries.expect("a query waited for the file that was being copied");
+    assert_eq!(queries.0, Ok(3));
+    assert_eq!(queries.1, Ok(3));
+    assert_eq!(
+        reset.expect("the reset waited for the file that was being copied"),
+        Ok(())
+    );
+    // The file in progress is finished (a copy is never cut in the middle) and reported; no
+    // further file is started, and the session folder is not recreated.
+    let answer = call.join().unwrap().unwrap();
+    assert_eq!(answer.transferred.len(), 1);
+    assert_eq!(answer.skipped.len(), 2);
+    assert!(
+        answer
+            .skipped
+            .iter()
+            .all(|skipped| skipped.reason == "cancelled")
+    );
+    assert_eq!(sorted_files(&fixture).len(), 1);
+    assert!(!fixture.session_dir().exists(), "nothing was recreated");
+}
+
+#[test]
+fn a_move_that_ends_after_a_reset_and_a_new_session_leaves_the_new_one_alone() {
+    let (fixture, ids) = scanned(2);
+    let (copier, reached, release) = SlowCopier::holding();
+    let copier = Arc::new(copier);
+    let trash = Arc::new(SlowTrash::instant());
+    let (job, dirs) = (fixture.job.clone(), fixture.dirs());
+    let config = transfer_config(&fixture.session).unwrap();
+    let call = thread::spawn({
+        let (copier, trash) = (copier.clone(), trash.clone());
+        let first = ids[..1].to_vec();
+        move || {
+            transfer_in(
+                &job,
+                &dirs,
+                &config,
+                Request {
+                    ids: &first,
+                    operation: Operation::Move,
+                    conflict_choices: &HashMap::new(),
+                },
+                Effects {
+                    trash: &*trash,
+                    copier: &*copier,
+                },
+            )
+        }
+    });
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    reset_session(&fixture.session, &fixture.job, Duration::from_secs(10)).unwrap();
+    // A new session over the folder is already scanned when the old call ends.
+    fixture.create();
+    fixture.start().unwrap();
+    assert!(matches!(fixture.wait(), ScanStatus::Finished { .. }));
+    let dirs = fixture.dirs();
+    let listed = |fixture: &Fixture, dirs: &Dirs| -> Vec<i64> {
+        list_in(&fixture.job, dirs, Sort::Path, 0, 100, None, None)
+            .unwrap()
+            .iter()
+            .map(|view| view.record.id)
+            .collect()
+    };
+    let before = listed(&fixture, &dirs);
+    let files_before = fs::read_dir(&dirs.thumbnails).unwrap().count();
+    release.send(()).unwrap();
+
+    // The file was copied and its source moved, which is what the answer says...
+    let answer = call.join().unwrap().unwrap();
+    assert_eq!(answer.transferred.len(), 1);
+    assert_eq!(trash.moved().len(), 1);
+    assert_eq!(sorted_files(&fixture).len(), 1);
+    // ...and the new index and its files stand (its row for that file goes at the next scan).
+    assert_eq!(listed(&fixture, &dirs), before);
+    assert_eq!(
+        fs::read_dir(&dirs.thumbnails).unwrap().count(),
+        files_before
+    );
+    assert!(!dirs.previews.exists());
+}

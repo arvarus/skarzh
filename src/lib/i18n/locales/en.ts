@@ -539,6 +539,18 @@ export const en = {
     "The file could not be moved to the Recycle Bin. It was not deleted.",
   "error.delete_cancelled":
     "The session was reset while the files were being moved. The files already moved are in the Recycle Bin.",
+  "error.copy_failed":
+    "The file could not be copied to the destination folder. Nothing was left there.",
+  "error.copy_verification_failed":
+    "The copy could not be checked against the original (it did not match, or the original changed while it was copied). The original was not touched.",
+  "error.copy_permission_denied":
+    "Windows does not allow reading this file or writing in the destination folder.",
+  "error.disk_full":
+    "There is no space left in the destination folder. Nothing was left there.",
+  "error.outside_output_folder":
+    "The destination of this file is not inside the output folder (or the output folder overlaps an input folder), so nothing was written.",
+  "error.transfer_cancelled":
+    "The session was reset before the files were sent. Nothing was written.",
   "error.unsupported_format": "This file format is not supported.",
   "error.too_large": "The image is too large to be previewed.",
   "error.decode": "The image is damaged and could not be decoded.",
