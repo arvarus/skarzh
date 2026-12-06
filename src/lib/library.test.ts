@@ -25,6 +25,7 @@ import {
   getLibraryStats,
   getPreview,
   getScanStatus,
+  getTransferPlan,
   isEmptyFilter,
   listExtensions,
   listImageIds,
@@ -32,6 +33,7 @@ import {
   MAX_DELETED_IMAGES,
   MAX_IDENTICAL_IMAGES,
   MAX_REMOVED_IMAGES,
+  MAX_TRANSFERRED_IMAGES,
   normaliseFilter,
   onScanFailed,
   onScanFinished,
@@ -45,6 +47,7 @@ import {
   SIMILARITY_LEVELS,
   startScan,
   thumbnailUrl,
+  transferImages,
   type ImageRecord,
   type ScanProgress,
   type ScanStatus,
@@ -352,6 +355,74 @@ describe("command wrappers", () => {
     const error = await deleteImages([9]).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(AppFailure);
     expect((error as AppFailure).code).toBe("delete_cancelled");
+  });
+
+  it("asks for the plan of a transfer by ids and operation, nothing else", async () => {
+    const plan = [
+      {
+        id: 4,
+        status: "ready",
+        code: null,
+        target: "E:\\sorted\\2024\\img.jpg",
+        dateFallback: false,
+      },
+      {
+        id: 5,
+        status: "error",
+        code: "file_not_found",
+        target: null,
+        dateFallback: false,
+      },
+    ];
+    invokeMock.mockResolvedValue(plan);
+    expect(await getTransferPlan([4, 5], "copy")).toEqual(plan);
+    expect(invokeMock).toHaveBeenLastCalledWith("library_transfer_plan", {
+      ids: [4, 5],
+      operation: "copy",
+    });
+    expect(MAX_TRANSFERRED_IMAGES).toBe(1000);
+  });
+
+  it("sends the ids, the operation and the choices of the conflicts (an object by id)", async () => {
+    const result = {
+      transferred: [
+        { id: 4, target: "E:\\a.jpg", existing: false, sourceError: null },
+        {
+          id: 5,
+          target: "E:\\b (1).jpg",
+          existing: false,
+          sourceError: "file_in_use",
+        },
+      ],
+      skipped: [{ id: 6, reason: "skip" }],
+      failed: [{ id: 7, code: "disk_full" }],
+    };
+    invokeMock.mockResolvedValue(result);
+    expect(
+      await transferImages([4, 5, 6, 7], "move", { 5: "keepBoth" }),
+    ).toEqual(result);
+    expect(invokeMock).toHaveBeenLastCalledWith("library_transfer", {
+      ids: [4, 5, 6, 7],
+      operation: "move",
+      conflictChoices: { 5: "keepBoth" },
+    });
+    // Without a choice an empty object goes: a conflict is then skipped, never overwritten.
+    await transferImages([4], "copy");
+    expect(invokeMock).toHaveBeenLastCalledWith("library_transfer", {
+      ids: [4],
+      operation: "copy",
+      conflictChoices: {},
+    });
+  });
+
+  it("throws the failure of a transfer call as AppFailure with its code", async () => {
+    invokeMock.mockRejectedValue(backendError("transfer_cancelled"));
+    const error = await transferImages([9], "copy").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AppFailure);
+    expect((error as AppFailure).code).toBe("transfer_cancelled");
+    invokeMock.mockRejectedValue(backendError("invalid_argument"));
+    const plan = await getTransferPlan([], "move").catch((e: unknown) => e);
+    expect((plan as AppFailure).code).toBe("invalid_argument");
   });
 
   it("the similarity levels are the documented Hamming distances", () => {

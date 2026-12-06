@@ -30,6 +30,8 @@
   import ScanHeader from "./ScanHeader.svelte";
   import SessionDetails from "./SessionDetails.svelte";
   import ThumbnailGrid from "./ThumbnailGrid.svelte";
+  import TransferActions from "./TransferActions.svelte";
+  import TransferNotice from "./TransferNotice.svelte";
   import ViewerDialog from "./ViewerDialog.svelte";
 
   let { session }: { session: Session } = $props();
@@ -113,6 +115,23 @@
 
   function dismissDeleteNotice(): void {
     view.dismissDeleteNotice();
+    void focusLibrary();
+  }
+
+  // A copy leaves the panel as it is (the dialog gives the focus back to the button that opened
+  // it). A move that took images out of the library is like a deletion: the panel is gone (or
+  // shows the next image), the keyboard goes back to the library, never to a button.
+  async function sendSelected(): Promise<boolean> {
+    const left = await view.transferSelection();
+    if (left) {
+      await focusLibrary();
+      focusImagesAfterQuestion();
+    }
+    return left;
+  }
+
+  function dismissTransferNotice(): void {
+    view.dismissTransferNotice();
     void focusLibrary();
   }
 
@@ -277,7 +296,8 @@
   />
 {/snippet}
 
-<!-- What both side panels offer for the selection: the clusters, removing it, deleting its files. -->
+<!-- What both side panels offer for the selection: the clusters, removing it, deleting its files,
+     sending them to the destination. -->
 {#snippet selectionActions(
   cluster: { id: number; name: string | null } | null,
   showSelect: boolean,
@@ -296,6 +316,23 @@
     busy={view.commandBusy}
     onDelete={deleteSelected}
     onStop={() => view.stopDeleting()}
+  />
+  <TransferActions
+    count={view.selection.count}
+    steps={view.transferSteps}
+    operation={view.transferOperation}
+    plan={view.transferPlan}
+    choices={view.transferChoices}
+    actionable={view.transferActionable}
+    progress={view.transferProgress}
+    busy={view.commandBusy}
+    onOperation={(operation) => view.setTransferOperation(operation)}
+    onPlan={() => view.planTransfer()}
+    onDiscardPlan={() => view.discardTransferPlan()}
+    onChoose={(id, choice) => view.setTransferChoice(id, choice)}
+    onChooseAll={(choice) => view.setAllTransferChoices(choice)}
+    onSend={sendSelected}
+    onStop={() => view.stopTransfer()}
   />
 {/snippet}
 
@@ -420,6 +457,11 @@
   />
 
   <DeleteNotice outcome={view.deleteOutcome} onDismiss={dismissDeleteNotice} />
+
+  <TransferNotice
+    outcome={view.transferOutcome}
+    onDismiss={dismissTransferNotice}
+  />
 
   {#if total > 0 && view.displayMode === "image"}
     <div class="main" bind:this={imageDisplay}>
