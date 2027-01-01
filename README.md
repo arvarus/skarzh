@@ -45,7 +45,7 @@ npm run tauri build -- --no-bundle
 - **Metadata**: publisher and copyright `arvarus`, short and long description, category `Photography`, licence `MIT` with `LICENSE` shown by the installer (all in `bundle` of `tauri.conf.json`). The version comes from `tauri.conf.json`, kept in sync by release-please: do not edit it by hand. The identifier stays `com.arvarus.skarzh`.
 - **Not signed**: there is no code signing yet, so Windows SmartScreen warns when the installer is downloaded ("Windows protected your PC": More info, Run anyway). There is no auto-update either.
 - **Prerequisite**: the first bundling downloads NSIS and a Tauri NSIS plugin (checked by hash) from GitHub into `%LOCALAPPDATA%\tauri`, so it needs internet access once; nothing is installed system-wide.
-- **Release**: when release-please creates a release, the `installer` job of `release-please.yml` builds the installer from the tag and attaches it to the GitHub release (see [Continuous integration and releases](#continuous-integration-and-releases)).
+- **Release**: when release-please creates a release, the `installer` job of `release-please.yml` builds the installer from the tag and attaches it to the GitHub release, then the release is announced on Discord (see [Continuous integration and releases](#continuous-integration-and-releases)).
 
 ## Checks
 
@@ -589,6 +589,8 @@ GitHub Actions workflows (`.github/workflows/`):
 - `release-please.yml`: [release-please](https://github.com/googleapis/release-please) keeps a release pull request open on `main`, built from the Conventional Commits merged since the last release. It bumps the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json` and writes `CHANGELOG.md`. Merging that pull request creates the `vX.Y.Z` tag and the GitHub release; a second job (`installer`, on `windows-latest`) then checks out the tag, runs `npm run tauri build` and attaches the NSIS installer (`skarzh_<version>_x64-setup.exe`) to that release with `gh release upload --clobber`, using the built-in `GITHUB_TOKEN` (`contents: write` on that job only). It only runs when a release was created.
 
 The release workflow needs a `RELEASE_PLEASE_TOKEN` repository secret (a fine-grained token on this repository with read and write access to Contents and Pull requests), so that the checks run on the release pull request.
+
+Once the installer is attached, a last job (`notify`) announces the release on Discord (title, link and release notes, in English, on the English and French channels; long notes are cut after a whole line and end with "…"). The webhook URLs are the optional repository secrets `DISCORD_WEBHOOK_URL_EN` and `DISCORD_WEBHOOK_URL_FR` (Settings > Secrets and variables > Actions): a missing one is skipped, and with neither nothing is announced.
 
 ## Project layout
 

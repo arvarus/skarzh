@@ -9,6 +9,11 @@ name: Release
 # GITHUB_TOKEN don't trigger workflows, so with it the required checks wouldn't run on the release
 # pull request without a manual approval. Uploading the installer needs no such token: the
 # built-in GITHUB_TOKEN with `contents: write` is enough to add an asset to a release.
+#
+# Once the installer is attached, the `notify` job announces the release on Discord (English and
+# French channels, message in English in both). It reads the webhook URLs from the repository secrets
+# DISCORD_WEBHOOK_URL_EN and DISCORD_WEBHOOK_URL_FR (Settings > Secrets and variables > Actions).
+# Both are optional: a missing one is skipped, and with neither nothing is announced.
 on:
   push:
     branches: [main]
@@ -77,3 +82,34 @@ jobs:
             exit 1
           fi
           gh release upload "$TAG" "${files[0]}" --clobber
+
+  notify:
+    name: Announce on Discord
+    # Skipped unless both succeed: `installer` itself only runs when a release was created.
+    needs: [release-please, installer]
+    runs-on: ubuntu-latest
+    # Reads the release only.
+    permissions:
+      contents: read
+    steps:
+      - name: Post the release on Discord
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          DISCORD_WEBHOOK_URLS: ${{ secrets.DISCORD_WEBHOOK_URL_EN }} ${{ secrets.DISCORD_WEBHOOK_URL_FR }}
+        run: |
+          if [ -z "${DISCORD_WEBHOOK_URLS// /}" ]; then
+            echo "No Discord webhook is set: nothing to announce."
+            exit 0
+          fi
+          url="$(gh release view "$TAG" --json url --jq .url)"
+          body="$(gh release view "$TAG" --json body --jq .body)"
+          # An embed description holds 4096 characters at most. Keep whole lines only (no link or
+          # character cut in half) up to 3500 bytes, then "…": the title links to the full notes.
+          notes="$(printf '%s\n' "$body" | LC_ALL=C awk '{ size += length($0) + 1 } size > 3500 { print "…"; exit } { print }')"
+          payload="$(jq -n --arg title "skarzh $TAG" --arg url "$url" --arg notes "$notes" \
+            '{embeds: [{title: $title, url: $url, description: $notes, color: 5814783}]}')"
+          for webhook in $DISCORD_WEBHOOK_URLS; do
+            curl -fsS -H 'Content-Type: application/json' -d "$payload" "$webhook"
+          done
